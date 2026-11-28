@@ -492,10 +492,11 @@ class SettingsWindow(QWidget):
             THINK_BUDGET_MIN, THINK_BUDGET_MAX, DEFAULT_THINK_BUDGET, 128,
         ))
         token_body.addLayout(self._int_setting_block(
-            "Context window (Ollama)",
-            "num_ctx for local models. Default 8192. Bigger uses more VRAM.",
-            "ollama_num_ctx",
-            NUM_CTX_MIN, NUM_CTX_MAX, DEFAULT_NUM_CTX, 1024,
+            "Context window",
+            f"Tokens of prompt plus reply for local models (llama.cpp and Ollama). "
+            f"Default {DEFAULT_NUM_CTX}, {NUM_CTX_MIN} to {NUM_CTX_MAX}. Bigger uses more VRAM.",
+            "chat_ctx",
+            NUM_CTX_MIN, NUM_CTX_MAX, DEFAULT_NUM_CTX, 256,
         ))
         layout.addWidget(self._card(
             "Output tokens",
@@ -683,7 +684,10 @@ class SettingsWindow(QWidget):
             "Episodic memory is separate. Admin tools stay on the Security page.",
             prompt_body,
         ))
-        layout.addWidget(self._context_caps_card())
+        from core.context_caps import caps_enabled
+
+        if caps_enabled():
+            layout.addWidget(self._context_caps_card())
         layout.addWidget(self._memory_access_card())
         layout.addWidget(self._reset_memory_card())
         layout.addWidget(self._content_card())
@@ -1911,16 +1915,16 @@ class SettingsWindow(QWidget):
         if hasattr(self, "channel_token_spin"):
             payload["channel_completion_tokens"] = str(self.channel_token_spin.value())
             payload["thread_completion_tokens"] = str(self.thread_token_spin.value())
-        for key in ("reasoning_budget", "ollama_num_ctx"):
+        for key in ("reasoning_budget", "chat_ctx"):
             spins = getattr(self, "_int_spins", {})
             if key in spins:
                 payload[key] = str(spins[key][0].value())
             else:
                 payload[key] = str(self.data.get(key) or "").strip()
-        from core.context_caps import KEYS as CAP_KEYS
+        from core.context_caps import KEYS as CAP_KEYS, caps_enabled
 
         controls = getattr(self, "_cap_controls", {})
-        for key in CAP_KEYS:
+        for key in (CAP_KEYS if caps_enabled() else ()):
             if key in controls:
                 payload[key] = str(controls[key][1].value())
             else:
