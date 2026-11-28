@@ -1,16 +1,34 @@
 """GPU memory math for the llama.cpp checker and chat servers.
 
+``mutate`` (thread owner) and ``amutate`` (task owner) are **not mutually
+reentrant**. Never nest one inside the other, never call a sync
+``with mutate()`` on the event-loop thread while that task holds
+``amutate``, and never call ``mutate()`` from a worker thread spawned
+inside an ``amutate`` section — each of those deadlocks. Code that runs
+inside the gate must take an "already holding the gate" parameter instead
+of re-entering. Do not hold the gate across user-visible waits other than
+a model load/stop.
+
 ``mutate`` is the in-process exclusive gate. Every fit-check, prepare,
 evict, stop, load, and start of a managed server happens inside it, one at
 a time. Inference itself stays outside the gate and may run concurrently
 once both servers are up and the budget has been agreed. Chat must not
 evict the checker while that checker is loading (``ensure``) or inferring.
 
-``gpu.resident.json`` is advisory. It never replaces ``mutate`` or the
-cross-process GPU lock. A file that was never written is unknown. A
-corrupt, unreadable, or unparseable file is unknown. Unknown is not empty:
-keep the reserve and treat the GPU as possibly busy. A dead pid's entry is
-ignored.
+Each app writes only its own advisory file beside the GPU lock:
+``gpu.resident.<app>.json``. Those files never replace ``mutate`` or the
+cross-process lock.
+
+``read_resident_file`` (one path): a missing file is unknown, and a corrupt
+or unreadable file is unknown. Unknown is not empty. Keep the reserve and
+treat the GPU as possibly busy. A dead pid's entry is ignored.
+
+``read_all_resident_files`` (a list of paths): a path that is absent
+contributes nothing. No paths at all is a known-empty union, not unknown.
+Any present file that cannot be trusted makes the whole union unknown, and
+the models from the readable files are still returned. A dead pid
+contributes nothing and stays known. The real cross-app protection is the
+OS lock and the sidecar; these files are advisory.
 """
 
 from __future__ import annotations
@@ -20,6 +38,8 @@ import json
 import os
 import struct
 import threading
+import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -255,7 +275,13 @@ class GpuBudget:
         return cls(int(total_gb * GIB), int(reserve_gb * GIB))
 
     def fits(self, needed: int, resident_bytes_list) -> bool:
-        """True when ``needed`` plus known residents plus the reserve fit on the card."""
+        """True when ``needed`` plus known residents plus the reserve fit on the card.
+
+        ``None`` is unknown and fails closed (returns False). ``[]`` is a
+        known-empty card, not unknown.
+        """
+        if resident_bytes_list is None:
+            return False
         try:
             need = int(needed)
         except (TypeError, ValueError):
@@ -263,7 +289,7 @@ class GpuBudget:
         if need < 0:
             return False
         used = 0
-        for item in resident_bytes_list or []:
+        for item in resident_bytes_list:
             try:
                 size = int(item)
             except (TypeError, ValueError):
@@ -273,14 +299,44 @@ class GpuBudget:
             used += size
         return need + used + int(self.reserve_bytes) <= int(self.total_bytes)
 
+    def fits_view(self, needed, own_bytes, view: "ResidentView") -> bool:
+        """False when ``view`` is unknown. Otherwise ``fits(needed, own + residents)``.
+
+        B2 and C use this. Do not pass ``resident_bytes(view)`` straight to
+        ``fits``: that helper is ``None`` when the view is unknown, and
+        ``fits`` then fails closed. ``own_bytes`` is an int or a sequence of
+        footprints this process already counts.
+        """
+        if view is None or view.unknown:
+            return False
+        others = resident_bytes(view)
+        if others is None:
+            return False
+        if isinstance(own_bytes, int):
+            owned = [own_bytes]
+        elif own_bytes is None:
+            return False
+        else:
+            try:
+                owned = [int(item) for item in own_bytes]
+            except (TypeError, ValueError):
+                return False
+        return self.fits(needed, owned + others)
+
     def plan_evictions(self, resident, needed: int) -> list:
         """LRU of evictable entries only, oldest first, until ``needed`` fits.
 
         A model that is in flight, still loading, or was not started by this
         process is never evictable. Returns the models to evict. If they are
         not enough, the list is every evictable model and ``fits`` is still false.
+
+        ``resident is None`` means the resident set is unknown. The return is
+        every evictable model (there are none to list) and it is not a
+        successful fit: ``fits(needed, None)`` stays False.
         """
-        rows = list(resident or [])
+        if resident is None:
+            return []
+        rows = list(resident)
         victims = sorted((row for row in rows if _evictable(row)), key=lambda row: float(getattr(row, "since", 0.0)))
         dropped: list = []
         dropped_ids: set[int] = set()
@@ -325,11 +381,15 @@ def _evictable(row) -> bool:
 
 @dataclass(frozen=True)
 class ResidentView:
-    """What ``gpu.resident.json`` contributed.
+    """Advisory resident models from one file or from a union of per-app files.
 
-    ``unknown`` means the file was missing or could not be parsed. That is
-    not an empty card. ``models`` is empty when the pid is dead (ignored)
-    or when a live pid listed nothing.
+    For ``read_resident_file``, ``unknown`` means that one file was missing
+    or could not be parsed. That is not an empty card. ``models`` is empty
+    when the pid is dead (ignored) or when a live pid listed nothing.
+
+    For ``read_all_resident_files``, ``unknown`` means at least one present
+    file could not be trusted. ``models`` still lists what the readable
+    files contributed. An empty path list is known and empty.
     """
 
     unknown: bool
@@ -403,39 +463,155 @@ def write_resident_file(path, *, app: str, pid: int, models, updated: float) -> 
         "updated": float(updated),
     }
     text = json.dumps(payload, sort_keys=True)
-    _atomic_write(path, text)
+    _atomic_write_text(path, text)
 
 
-def _atomic_write(path, text: str) -> None:
-    parent = os.path.dirname(os.path.abspath(path))
+def read_all_resident_files(paths, *, pid_alive, exclude_app: str | None = None) -> ResidentView:
+    """Union of per-app resident files addressed by ``paths``.
+
+    An absent path contributes nothing (a missing file is not corruption).
+    No paths at all is ``ResidentView(False, ())``. A dead pid contributes
+    nothing and stays known. Any present file that is unreadable, not JSON,
+    the wrong shape, has negative bytes, is missing a pid, or whose pid
+    liveness check raises makes the whole view unknown. Models already
+    parsed from the good files are kept. ``exclude_app`` drops that app's
+    models (this process lists its own residents separately). Names ending
+    in ``.tmp`` are leftover atomic writes and are ignored. This does not
+    scan a directory; :func:`read_resident_directory` does that.
+    """
+    models: list = []
+    unknown = False
+    for path in list(paths or []):
+        name = os.path.basename(os.fspath(path))
+        if name.endswith(".tmp"):
+            continue
+        try:
+            present = os.path.isfile(path)
+        except OSError:
+            unknown = True
+            continue
+        if not present:
+            continue
+        view = read_resident_file(path, pid_alive=pid_alive)
+        if view.unknown:
+            unknown = True
+            continue
+        if exclude_app is not None and _payload_app(path) == exclude_app:
+            continue
+        models.extend(view.models)
+    return ResidentView(unknown, tuple(models))
+
+
+def read_resident_directory(*, pid_alive, exclude_app: str | None = None) -> ResidentView:
+    """Union every ``gpu.resident.*.json`` beside the lock file.
+
+    A directory-listing error is unknown, not an empty card. Tests pass a
+    path list to :func:`read_all_resident_files` instead of scanning.
+    """
+    from core.gpu_lock import resident_json_paths
+
+    try:
+        paths = resident_json_paths()
+    except OSError:
+        return ResidentView(True, ())
+    return read_all_resident_files(paths, pid_alive=pid_alive, exclude_app=exclude_app)
+
+
+def _payload_app(path) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    app = data.get("app")
+    if not isinstance(app, str):
+        return None
+    return app
+
+
+def _atomic_write_text(path, text: str) -> None:
+    """Atomically replace ``path`` with ``text``.
+
+    Each attempt uses a unique temp name in the same directory so concurrent
+    writers (heartbeat, preempt, another app) do not share one ``.tmp``.
+    ``os.replace`` is retried a few times. On failure the temp file is removed.
+    Leftover ``*.tmp`` files are not resident data.
+    """
+    dest = os.path.abspath(os.fspath(path))
+    parent = os.path.dirname(dest)
     os.makedirs(parent, exist_ok=True)
-    tmp = os.path.abspath(path) + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    tmp = os.path.join(
+        parent,
+        f"{os.path.basename(dest)}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp",
+    )
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        last: Exception | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp, dest)
+                return
+            except OSError as exc:
+                last = exc
+                if attempt < 4:
+                    time.sleep(0.02)
+        if last is not None:
+            raise last
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 class _Gate:
-    """Reentrant exclusive gate. The owner token is a thread or a task, not an OS mutex."""
+    """Reentrant exclusive gate. The owner token is a thread or a task, not an OS mutex.
+
+    ``mutate`` (thread owner) and ``amutate`` (task owner) are not mutually
+    reentrant. Never nest one inside the other, never call a sync
+    ``with mutate()`` on the event-loop thread while that task holds
+    ``amutate``, and never call ``mutate()`` from a worker thread spawned
+    inside an ``amutate`` section — each of those deadlocks. Code that runs
+    inside the gate must take an "already holding the gate" parameter instead
+    of re-entering. Do not hold the gate across user-visible waits other than
+    a model load/stop.
+    """
 
     def __init__(self):
         self._cv = threading.Condition(threading.Lock())
         self._owner = None
         self._depth = 0
 
-    def acquire(self, owner) -> None:
+    def acquire(self, owner, cancelled=None) -> bool:
+        """Take the gate. Return False when ``cancelled`` fires before ownership.
+
+        Waits in short slices so a cancelled waiter leaves its worker thread
+        instead of sitting until the current holder releases.
+        """
         with self._cv:
             while self._owner is not None and self._owner != owner:
-                self._cv.wait()
+                if cancelled is not None and cancelled():
+                    return False
+                self._cv.wait(timeout=0.05)
+            if cancelled is not None and cancelled() and self._owner != owner:
+                return False
             if self._owner == owner:
                 self._depth += 1
-            else:
-                self._owner = owner
-                self._depth = 1
+                return True
+            if cancelled is not None and cancelled():
+                return False
+            self._owner = owner
+            self._depth = 1
+            return True
 
     def release(self, owner) -> None:
+        """Drop one hold. A short non-blocking notify. Safe on the loop thread."""
         with self._cv:
             if self._owner != owner or self._depth <= 0:
                 raise RuntimeError("residency.mutate released by a non-owner")
@@ -453,6 +629,15 @@ class mutate:
 
     Reentrant on the same thread. Do not call this from the asyncio loop;
     use ``amutate`` there so the wait runs on a worker thread.
+
+    ``mutate`` (thread owner) and ``amutate`` (task owner) are not mutually
+    reentrant. Never nest one inside the other, never call a sync
+    ``with mutate()`` on the event-loop thread while that task holds
+    ``amutate``, and never call ``mutate()`` from a worker thread spawned
+    inside an ``amutate`` section — each of those deadlocks. Code that runs
+    inside the gate must take an "already holding the gate" parameter instead
+    of re-entering. Do not hold the gate across user-visible waits other than
+    a model load/stop.
     """
 
     def __enter__(self):
@@ -466,42 +651,71 @@ class mutate:
 
 
 class amutate:
-    """``async with`` wrapper. The wait runs on a private executor, never on the loop."""
+    """``async with`` wrapper. The wait runs on a private executor, never on the loop.
+
+    Release runs inline on the loop thread. It must not go through the same
+    executor that blocked waiters are sitting on, or a full pool deadlocks.
+
+    ``mutate`` (thread owner) and ``amutate`` (task owner) are not mutually
+    reentrant. Never nest one inside the other, never call a sync
+    ``with mutate()`` on the event-loop thread while that task holds
+    ``amutate``, and never call ``mutate()`` from a worker thread spawned
+    inside an ``amutate`` section — each of those deadlocks. Code that runs
+    inside the gate must take an "already holding the gate" parameter instead
+    of re-entering. Do not hold the gate across user-visible waits other than
+    a model load/stop.
+    """
 
     async def __aenter__(self):
         task = asyncio.current_task()
         self._owner = ("task", id(task) if task is not None else threading.get_ident())
         self._entered = False
+        self._cancel = threading.Event()
         loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(_mutate_executor, _gate.acquire, self._owner)
+        worker = _mutate_executor.submit(_acquire_for_task, self._owner, self._cancel)
+        future = asyncio.wrap_future(worker, loop=loop)
         try:
-            await future
+            ok = await future
         except asyncio.CancelledError:
-            _release_when_acquired(future, self._owner)
+            self._cancel.set()
+            _release_when_acquired(worker, self._owner)
             raise
+        if not ok:
+            raise asyncio.CancelledError()
         self._entered = True
         return self
 
     async def __aexit__(self, exc_type, exc, tb):
         if not self._entered:
             return False
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(_mutate_executor, _gate.release, self._owner)
+        _gate.release(self._owner)
         return False
 
 
-def _release_when_acquired(future, owner) -> None:
+def _acquire_for_task(owner, cancel: threading.Event) -> bool:
+    ok = _gate.acquire(owner, cancelled=cancel.is_set)
+    if ok and cancel.is_set():
+        _gate.release(owner)
+        return False
+    return bool(ok)
+
+
+def _release_when_acquired(worker, owner) -> None:
+    """If a cancelled wait still takes the gate, drop it when the worker finishes."""
+
     def _done(done) -> None:
         try:
-            done.result()
+            took = bool(done.result())
         except Exception:
+            return
+        if not took:
             return
         try:
             _gate.release(owner)
         except Exception:
             return
 
-    if future.done():
-        _done(future)
+    if worker.done():
+        _done(worker)
     else:
-        future.add_done_callback(_done)
+        worker.add_done_callback(_done)

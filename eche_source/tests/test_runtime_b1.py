@@ -6,7 +6,10 @@ import asyncio
 import hashlib
 import json
 import os
+import random
 import struct
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -32,6 +35,8 @@ from core.gpu_lock import (
     lock_held,
     release,
     reset_for_tests,
+    resident_json_path,
+    resident_json_paths,
     yield_point,
 )
 from core.runtime import checker as checker_mod
@@ -44,6 +49,7 @@ from core.runtime.checker import (
     set_checker_runtime,
 )
 from core.runtime.residency import (
+    _atomic_write_text,
     CHECKER_CTX,
     CHECKER_KV,
     COMPUTE_ALLOWANCE,
@@ -54,7 +60,9 @@ from core.runtime.residency import (
     footprint,
     kv_bytes,
     mutate,
+    read_all_resident_files,
     read_header,
+    read_resident_directory,
     read_resident_file,
     write_resident_file,
 )
@@ -308,13 +316,15 @@ def test_footprints_and_shared_budget():
     budget = GpuBudget(total_bytes=24 * GIB, reserve_bytes=int(1.5 * GIB))
     assert budget.fits(chats[4096], [checker])
     assert budget.fits(chats[8192], [checker])
-    # Exact bytes at 16384 land about 19 MiB under the 22.5 GiB ceiling, so
-    # fits() is true. The published "does not fit" used rounded GiB figures
-    # and does not match this formula. The next 32 MiB does not fit.
+    # 16384 is only a headroom check. Eche's chat_ctx default is 4096 and the
+    # hard max is 8192. The exact formula fits at 16384; one more KV step does not.
     assert budget.fits(chats[16384], [checker])
     margin = budget.total_bytes - budget.reserve_bytes - chats[16384] - checker
-    assert 0 < margin < 32 * 1024 * 1024
-    assert not budget.fits(chats[16384] + margin + 1, [checker])
+    assert margin > 0
+    step = kv_bytes(big, 1024, "q8_0")
+    assert not budget.fits(chats[16384] + step, [checker])
+    assert budget.fits(chats[8192], [checker])
+    assert (budget.total_bytes - budget.reserve_bytes - chats[8192] - checker) > kv_bytes(big, 4096, "q8_0")
 
 
 def test_budget_from_env_uses_the_llama_reserve(monkeypatch):
@@ -427,7 +437,7 @@ def test_amutate_serialises_and_releases_on_cancel():
 
 
 def test_resident_file_unknown_is_not_empty(tmp_path):
-    path = tmp_path / "gpu.resident.json"
+    path = tmp_path / "gpu.resident.eche.json"
     missing = read_resident_file(path, pid_alive=lambda pid: True)
     assert missing.unknown is True
     assert missing.models == ()
@@ -703,6 +713,504 @@ def test_real_file_backend_locks_and_unlocks(tmp_path):
     backend = FileLockBackend(tmp_path / "gpu.lock")
     assert backend.try_lock() is True
     assert backend.try_lock() is True
+    epoch = backend.held_epoch()
+    assert backend.same_hold(epoch)
     backend.unlock()
+    assert not backend.same_hold(epoch)
     assert backend.try_lock() is True
     backend.unlock()
+
+
+def _other_process_can_lock(path: Path) -> bool:
+    """True when a different process can take the file lock right now."""
+    code = (
+        "import os, sys\n"
+        "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+        "try:\n"
+        "    if os.name == 'nt':\n"
+        "        import ctypes, msvcrt\n"
+        "        from ctypes import wintypes\n"
+        "        kernel = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+        "        kernel.LockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]\n"
+        "        kernel.LockFileEx.restype = wintypes.BOOL\n"
+        "        class OVERLAPPED(ctypes.Structure):\n"
+        "            _fields_ = [('Internal', ctypes.c_void_p), ('InternalHigh', ctypes.c_void_p), ('Offset', wintypes.DWORD), ('OffsetHigh', wintypes.DWORD), ('hEvent', wintypes.HANDLE)]\n"
+        "        ov = OVERLAPPED()\n"
+        "        ok = kernel.LockFileEx(msvcrt.get_osfhandle(fd), 0x2 | 0x1, 0, 1, 0, ctypes.byref(ov))\n"
+        "        raise SystemExit(0 if ok else 1)\n"
+        "    import fcntl\n"
+        "    try:\n"
+        "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "    except OSError:\n"
+        "        raise SystemExit(1)\n"
+        "    raise SystemExit(0)\n"
+        "finally:\n"
+        "    os.close(fd)\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code, str(path)],
+        capture_output=True,
+        timeout=15,
+    )
+    return completed.returncode == 0
+
+
+def _sample_locked() -> tuple[int, bool]:
+    with gpu_lock._state.mu:
+        return len(gpu_lock._state.jobs), bool(gpu_lock._state.held)
+
+
+def test_release_acquire_race_keeps_the_os_lock(tmp_path, monkeypatch):
+    """Release blocks inside unlock. Acquire waits on the state lock, then keeps the OS lock.
+
+    The main thread must not take ``_state.mu`` while unlock is gated: that
+    lock is held across teardown, so a probe there deadlocks until the wait
+    times out and the unlock error is swallowed.
+    """
+    lock_path = tmp_path / "gpu.lock"
+    monkeypatch.setenv("ECHE_GPU_LOCK", str(lock_path))
+    reset_for_tests()
+    entered = threading.Event()
+    proceed = threading.Event()
+    taker_started = threading.Event()
+    original = FileLockBackend.unlock
+    original_path = gpu_lock.lock_file_path
+
+    def slow_unlock(self):
+        entered.set()
+        proceed.wait(3)
+        return original(self)
+
+    def mark_path():
+        taker_started.set()
+        return original_path()
+
+    try:
+        first = acquire(CHAT, "chat", 1)
+        assert inflight_count() == 1
+        assert not _other_process_can_lock(lock_path)
+        monkeypatch.setattr(FileLockBackend, "unlock", slow_unlock)
+        monkeypatch.setattr(gpu_lock, "lock_file_path", mark_path)
+        releaser = threading.Thread(target=lambda: release(first))
+        releaser.start()
+        assert entered.wait(3)
+        caught: dict = {}
+
+        def take():
+            try:
+                caught["ticket"] = acquire(SAFETY, "checker", 2)
+            except BaseException as exc:
+                caught["error"] = exc
+
+        taker = threading.Thread(target=take)
+        taker.start()
+        assert taker_started.wait(3)
+        time.sleep(0.02)
+        proceed.set()
+        releaser.join(timeout=3)
+        taker.join(timeout=3)
+        assert not releaser.is_alive()
+        assert not taker.is_alive()
+        assert "error" not in caught
+        assert inflight_count() == 1
+        count, held = _sample_locked()
+        assert count == 1 and held
+        backend = gpu_lock._state.backend
+        assert backend is not None and backend._held
+        assert not _other_process_can_lock(lock_path)
+        release(caught["ticket"])
+        assert inflight_count() == 0
+        assert not lock_held()
+        assert not backend._held
+        assert _other_process_can_lock(lock_path)
+    finally:
+        proceed.set()
+        reset_for_tests()
+
+
+def test_inflight_holds_the_lock_under_stress(gpu):
+    rng = random.Random(0)
+    errors: list[str] = []
+    stop = threading.Event()
+
+    def worker():
+        local = random.Random(rng.randrange(1_000_000))
+        for _ in range(200):
+            priority = local.choice((CHAT, SAFETY, MEDIA))
+            ticket = acquire(priority, "m", 2)
+            with gpu_lock._state.mu:
+                if gpu_lock._state.jobs and not gpu.backend.held:
+                    errors.append("unlocked while in flight")
+                if gpu_lock._state.jobs and not gpu_lock._state.held:
+                    errors.append("state dropped while in flight")
+            release(ticket)
+            if stop.is_set():
+                return
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    assert inflight_count() == 0
+    assert not gpu.backend.held
+    assert not lock_held()
+
+
+def test_sidecar_removed_before_unlock_foreign_pid_kept(gpu, monkeypatch):
+    order: list[str] = []
+    original_remove = gpu_lock._remove_our_sidecar
+    original_unlock = gpu.backend.unlock
+
+    def remove(path):
+        order.append("remove")
+        return original_remove(path)
+
+    def unlock():
+        order.append("unlock")
+        return original_unlock()
+
+    monkeypatch.setattr(gpu_lock, "_remove_our_sidecar", remove)
+    monkeypatch.setattr(gpu.backend, "unlock", unlock)
+
+    ticket = acquire(CHAT, "chat", 1)
+    side_path = gpu.root / "gpu.lock.json"
+    existed = {"at_unlock": None}
+
+    def unlock_seen():
+        existed["at_unlock"] = side_path.exists()
+        order.append("unlock")
+        return original_unlock()
+
+    monkeypatch.setattr(gpu.backend, "unlock", unlock_seen)
+    release(ticket)
+    assert order == ["remove", "unlock"]
+    assert existed["at_unlock"] is False
+    assert not side_path.exists()
+
+    order.clear()
+    ticket = acquire(CHAT, "chat", 1)
+    payload = json.loads(side_path.read_text(encoding="utf-8"))
+    payload["pid"] = 424242
+    side_path.write_text(json.dumps(payload), encoding="utf-8")
+    release(ticket)
+    assert order == ["remove", "unlock"]
+    left = json.loads(side_path.read_text(encoding="utf-8"))
+    assert left["pid"] == 424242
+
+
+def test_atomic_writes_do_not_collide(tmp_path):
+    path = tmp_path / "gpu.lock.json"
+    errors: list[BaseException] = []
+
+    def writer(n: int):
+        try:
+            for i in range(400):
+                _atomic_write_text(path, json.dumps({"writer": n, "i": i}))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(n,)) for n in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert errors == []
+    json.loads(path.read_text(encoding="utf-8"))
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_heartbeat_survives_sidecar_oserror(gpu, monkeypatch):
+    install_test_hooks(heartbeat_s=0.02)
+    from core.runtime import residency as residency_mod
+
+    real = residency_mod._atomic_write_text
+    seen = {"n": 0, "fail": 3}
+    renewed = threading.Event()
+
+    def flaky(path, text):
+        if not str(path).endswith("gpu.lock.json"):
+            return real(path, text)
+        seen["n"] += 1
+        if seen["n"] == 1:
+            return real(path, text)
+        if seen["fail"] > 0:
+            seen["fail"] -= 1
+            gpu.clock.advance(5)
+            raise OSError("busy")
+        renewed.set()
+        return real(path, text)
+
+    monkeypatch.setattr(residency_mod, "_atomic_write_text", flaky)
+    ticket = acquire(CHAT, "chat", 1)
+    assert renewed.wait(2)
+    assert heartbeat_running()
+    assert inflight_count() == 1
+    assert lock_held()
+    side = _sidecar(gpu.root)
+    assert side["lease_until"] == pytest.approx(gpu.clock.now + 60, abs=0.01)
+    release(ticket)
+    assert inflight_count() == 0
+    assert not lock_held()
+
+
+def test_preempt_oserror_does_not_fail_acquire(gpu, monkeypatch):
+    from core.runtime import residency as residency_mod
+
+    def boom(path, text):
+        raise OSError("busy")
+
+    monkeypatch.setattr(residency_mod, "_atomic_write_text", boom)
+    gpu.backend.foreign_pid = 77
+    gpu.pids.alive.add(77)
+    (gpu.root / "gpu.lock.json").write_text(json.dumps({
+        "pid": 77, "exe": "live", "app": "waerhouse", "model": "hero",
+        "priority": 1, "since": 1, "lease_until": 1, "preempt_requested": False,
+    }), encoding="utf-8")
+    with pytest.raises(GpuLockTimeout, match="gpu-lock-timeout"):
+        acquire(SAFETY, "checker", 0)
+    assert inflight_count() == 0
+    assert json.loads((gpu.root / "gpu.lock.json").read_text(encoding="utf-8"))["pid"] == 77
+
+
+def test_amutate_many_waiters_and_cancel_do_not_deadlock():
+    async def scenario():
+        release_holder = asyncio.Event()
+        started = asyncio.Event()
+
+        async def holder():
+            async with amutate():
+                started.set()
+                await release_holder.wait()
+
+        hold_task = asyncio.create_task(holder())
+        await asyncio.wait_for(started.wait(), timeout=2)
+        results: list[int] = []
+
+        async def waiter(number: int):
+            async with amutate():
+                results.append(number)
+
+        tasks = [asyncio.create_task(waiter(i)) for i in range(12)]
+        await asyncio.sleep(0.05)
+        for task in tasks[:3]:
+            task.cancel()
+        release_holder.set()
+        done, pending = await asyncio.wait(tasks, timeout=5)
+        assert pending == set()
+        for task in tasks[:3]:
+            assert task.cancelled()
+        for task in tasks[3:]:
+            assert task in done and not task.cancelled() and task.exception() is None
+        await asyncio.wait_for(hold_task, timeout=2)
+
+        async def again():
+            async with amutate():
+                results.append(99)
+
+        await asyncio.wait_for(again(), timeout=2)
+        assert 99 in results
+        assert len(results) >= 10
+
+    asyncio.run(scenario())
+
+
+def test_mutate_and_amutate_exclude_each_other():
+    async def scenario():
+        thread_in = threading.Event()
+        release_thread = threading.Event()
+
+        def thread_body():
+            with mutate():
+                thread_in.set()
+                release_thread.wait(3)
+
+        worker = threading.Thread(target=thread_body)
+        worker.start()
+        assert thread_in.wait(2)
+        entered = asyncio.Event()
+
+        async def task_body():
+            async with amutate():
+                entered.set()
+
+        job = asyncio.create_task(task_body())
+        await asyncio.sleep(0.05)
+        assert not job.done()
+        release_thread.set()
+        await asyncio.wait_for(job, timeout=3)
+        assert entered.is_set()
+        worker.join(timeout=3)
+
+        task_holds = asyncio.Event()
+        release_task = asyncio.Event()
+        thread_done = threading.Event()
+
+        async def hold_task():
+            async with amutate():
+                task_holds.set()
+                await release_task.wait()
+
+        holder = asyncio.create_task(hold_task())
+        await asyncio.wait_for(task_holds.wait(), timeout=2)
+
+        def other():
+            with mutate():
+                thread_done.set()
+
+        second = threading.Thread(target=other)
+        second.start()
+        await asyncio.sleep(0.05)
+        assert not thread_done.is_set()
+        release_task.set()
+        await asyncio.wait_for(holder, timeout=2)
+        assert thread_done.wait(3)
+        second.join(timeout=3)
+
+    asyncio.run(scenario())
+
+
+def test_fits_none_fails_closed_and_empty_list_does_not():
+    budget = GpuBudget(1000, 0)
+    assert budget.fits(10, None) is False
+    assert budget.fits(10, []) is True
+    assert budget.fits(1001, []) is False
+    unknown = residency_view(True, ())
+    known = residency_view(False, (Resident("a", 50, started_here=False),))
+    assert budget.fits_view(10, [], unknown) is False
+    assert budget.fits_view(10, [20], known) is True
+    assert budget.fits_view(1000, [20], known) is False
+    poisoned = residency_view(True, (Resident("a", 1, started_here=False),))
+    assert budget.fits_view(1, [], poisoned) is False
+    assert budget.plan_evictions(None, 10) == []
+    assert budget.fits(10, None) is False
+    chat = Resident("chat", 100, since=1)
+    assert [row.alias for row in budget.plan_evictions([chat], 950)] == ["chat"]
+
+
+def residency_view(unknown: bool, models: tuple):
+    from core.runtime.residency import ResidentView
+    return ResidentView(unknown, models)
+
+
+def _resident_payload(app: str, pid: int, alias: str, nbytes: int) -> dict:
+    return {
+        "app": app,
+        "pid": pid,
+        "models": [{"alias": alias, "bytes": nbytes, "since": 1.0}],
+        "updated": 1.0,
+    }
+
+
+def test_per_app_resident_union(tmp_path, monkeypatch):
+    monkeypatch.setenv("ECHE_GPU_LOCK", str(tmp_path / "gpu.lock"))
+    reset_for_tests()
+    try:
+        eche = resident_json_path("eche")
+        house = resident_json_path("waerhouse")
+        assert eche.name == "gpu.resident.eche.json"
+        assert house.name == "gpu.resident.waerhouse.json"
+        assert eche.parent == house.parent
+        for bad in ("../x", "A", "", "Eche", "has space", "a" * 33):
+            with pytest.raises(ValueError):
+                resident_json_path(bad)
+
+        write_resident_file(
+            eche, app="eche", pid=10, updated=1,
+            models=[Resident("checker", 100, since=1)],
+        )
+        write_resident_file(
+            house, app="waerhouse", pid=11, updated=2,
+            models=[Resident("hero", 200, since=2)],
+        )
+        eche_before = eche.read_text(encoding="utf-8")
+        write_resident_file(
+            house, app="waerhouse", pid=11, updated=3,
+            models=[Resident("hero", 250, since=3)],
+        )
+        assert eche.read_text(encoding="utf-8") == eche_before
+        assert SECRET not in eche.read_text(encoding="utf-8")
+        assert SECRET not in house.read_text(encoding="utf-8")
+        assert set(json.loads(eche.read_text(encoding="utf-8"))) == {"app", "pid", "models", "updated"}
+
+        alive = lambda pid: pid in {10, 11}
+        both = read_all_resident_files([eche, house], pid_alive=alive)
+        assert both.unknown is False
+        assert {row.alias for row in both.models} == {"checker", "hero"}
+        dropped = read_all_resident_files([eche, house], pid_alive=alive, exclude_app="eche")
+        assert [row.alias for row in dropped.models] == ["hero"]
+
+        dead_path = tmp_path / "gpu.resident.other.json"
+        dead_path.write_text(json.dumps(_resident_payload("other", 99, "gone", 5)), encoding="utf-8")
+        known = read_all_resident_files([eche, dead_path], pid_alive=lambda pid: pid == 10)
+        assert known.unknown is False
+        assert [row.alias for row in known.models] == ["checker"]
+
+        bad = tmp_path / "gpu.resident.bad.json"
+        bad.write_text("{", encoding="utf-8")
+        mixed = read_all_resident_files([eche, bad], pid_alive=lambda pid: True)
+        assert mixed.unknown is True
+        assert [row.alias for row in mixed.models] == ["checker"]
+
+        empty = tmp_path / "gpu.resident.empty.json"
+        empty.write_text("", encoding="utf-8")
+        unread = tmp_path / "gpu.resident.locked.json"
+        unread.write_text(json.dumps(_resident_payload("locked", 11, "x", 1)), encoding="utf-8")
+        real_open = open
+
+        def deny(file, *args, **kwargs):
+            if os.path.basename(os.fspath(file)) == "gpu.resident.locked.json":
+                raise OSError("denied")
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", deny)
+        unreadable = read_all_resident_files([eche, unread], pid_alive=lambda pid: True)
+        assert unreadable.unknown is True
+        monkeypatch.setattr("builtins.open", real_open)
+
+        wrong = tmp_path / "gpu.resident.wrong.json"
+        wrong.write_text(json.dumps({"pid": 10, "models": "nope"}), encoding="utf-8")
+        negative = tmp_path / "gpu.resident.neg.json"
+        negative.write_text(json.dumps({
+            "pid": 10, "app": "neg",
+            "models": [{"alias": "a", "bytes": -1}],
+        }), encoding="utf-8")
+        missing_pid = tmp_path / "gpu.resident.nopid.json"
+        missing_pid.write_text(json.dumps({"app": "nopid", "models": []}), encoding="utf-8")
+        for path in (empty, wrong, negative, missing_pid):
+            view = read_all_resident_files([eche, path], pid_alive=lambda pid: True)
+            assert view.unknown is True
+            assert [row.alias for row in view.models] == ["checker"]
+
+        def explode(pid):
+            raise RuntimeError("pid check failed")
+
+        raised = read_all_resident_files([eche], pid_alive=explode)
+        assert raised.unknown is True
+
+        absent = tmp_path / "gpu.resident.missing.json"
+        only = read_all_resident_files([eche, absent], pid_alive=lambda pid: pid == 10)
+        assert only.unknown is False
+        assert [row.alias for row in only.models] == ["checker"]
+        assert read_all_resident_files([], pid_alive=lambda pid: True) == residency_view(False, ())
+        assert read_resident_file(absent, pid_alive=lambda pid: True).unknown is True
+
+        leftover = tmp_path / "gpu.resident.eche.json.1.2.abcd.tmp"
+        leftover.write_text(json.dumps(_resident_payload("eche", 10, "tmp-model", 9)), encoding="utf-8")
+        listed = resident_json_paths()
+        assert leftover not in listed
+        assert eche in listed and house in listed
+        ignored = read_all_resident_files([eche, leftover], pid_alive=lambda pid: pid == 10)
+        assert [row.alias for row in ignored.models] == ["checker"]
+
+        def listing(_path):
+            raise OSError("listing failed")
+
+        monkeypatch.setattr(os, "listdir", listing)
+        broken = read_resident_directory(pid_alive=lambda pid: True)
+        assert broken.unknown is True
+        assert broken.models == ()
+    finally:
+        reset_for_tests()

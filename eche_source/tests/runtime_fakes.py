@@ -83,8 +83,11 @@ class FakeLockBackend:
         self.pid_alive = pid_alive or FakePids()
         self.foreign_pid: int | None = None
         self.held = False
+        self._epoch = 0
         self.calls: list[str] = []
         self.block: threading.Event | None = None
+        self.unlock_gate: threading.Event | None = None
+        self.unlock_entered = threading.Event()
         self._mu = threading.Lock()
 
     def try_lock(self) -> bool:
@@ -92,6 +95,8 @@ class FakeLockBackend:
             self.block.wait(timeout=2)
         with self._mu:
             self.calls.append("try")
+            if self.held:
+                return True
             foreign = self.foreign_pid
             if foreign is not None and self.pid_alive(foreign):
                 return False
@@ -99,7 +104,23 @@ class FakeLockBackend:
             self.held = True
             return True
 
+    def held_epoch(self) -> int:
+        with self._mu:
+            if not self.held:
+                return -1
+            return self._epoch
+
+    def same_hold(self, epoch: int) -> bool:
+        with self._mu:
+            return bool(self.held) and self._epoch == epoch
+
     def unlock(self) -> None:
+        gate = self.unlock_gate
+        if gate is not None:
+            self.unlock_entered.set()
+            gate.wait(timeout=3)
         with self._mu:
             self.calls.append("unlock")
+            if self.held:
+                self._epoch += 1
             self.held = False

@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -42,6 +43,8 @@ HEARTBEAT_S = 5.0
 LEASE_S = 60.0
 CHECKER_LOCK_MARGIN_S = 15.0
 APP_NAME = "eche"
+_APP_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_RESIDENT_NAME_RE = re.compile(r"^gpu\.resident\.([a-z0-9_-]{1,32})\.json$")
 _POLL_S = 0.05
 _LOCK_BYTES = 1
 
@@ -157,9 +160,36 @@ def lock_file_path() -> Path:
     return path
 
 
-def resident_json_path() -> Path:
-    """Advisory ``gpu.resident.json`` beside the lock file."""
-    return lock_file_path().parent / "gpu.resident.json"
+def _check_app(app: str) -> str:
+    if not isinstance(app, str) or _APP_NAME_RE.fullmatch(app) is None:
+        raise ValueError("app must match [a-z0-9_-]{1,32}")
+    return app
+
+
+def resident_json_path(app: str = APP_NAME) -> Path:
+    """This app's advisory resident file beside the lock. Not a shared file."""
+    name = _check_app(app)
+    return lock_file_path().parent / f"gpu.resident.{name}.json"
+
+
+def resident_json_paths() -> list[Path]:
+    """Every ``gpu.resident.<app>.json`` beside the lock.
+
+    ``*.tmp`` leftovers and names that are not a valid app are ignored.
+    ``OSError`` from the directory listing propagates so the reader can
+    treat it as unknown.
+    """
+    directory = lock_file_path().parent
+    names = os.listdir(directory)
+    found: list[Path] = []
+    for name in names:
+        if name.endswith(".tmp"):
+            continue
+        if _RESIDENT_NAME_RE.fullmatch(name) is None:
+            continue
+        found.append(directory / name)
+    found.sort(key=lambda item: item.name)
+    return found
 
 
 def sidecar_path(lock_path: Path | None = None) -> Path:
@@ -183,37 +213,56 @@ class FileLockBackend:
         self.path = Path(path)
         self._fd = None
         self._held = False
+        self._epoch = 0
+        self._mu = threading.Lock()
 
     def try_lock(self) -> bool:
-        if self._held:
+        with self._mu:
+            if self._held:
+                return True
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self._fd is None:
+                    self._fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT, 0o644)
+            except OSError:
+                return False
+            ok = _try_file_lock(self._fd)
+            if not ok:
+                self._close_locked()
+                return False
+            self._held = True
             return True
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            if self._fd is None:
-                self._fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT, 0o644)
-        except OSError:
-            return False
-        ok = _try_file_lock(self._fd)
-        self._held = bool(ok)
-        if not ok:
-            self._close()
-        return bool(ok)
+
+    def held_epoch(self) -> int:
+        """Epoch of the current hold, or -1 when this process does not hold it."""
+        with self._mu:
+            if not self._held:
+                return -1
+            return self._epoch
+
+    def same_hold(self, epoch: int) -> bool:
+        """True when ``epoch`` is still the hold ``try_lock`` just observed."""
+        with self._mu:
+            return bool(self._held) and self._epoch == epoch
 
     def unlock(self) -> None:
-        fd = self._fd
-        held = self._held
-        self._held = False
-        self._fd = None
-        if fd is None:
-            return
-        if held:
-            _unlock_file(fd)
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        with self._mu:
+            fd = self._fd
+            held = self._held
+            self._held = False
+            self._fd = None
+            if held:
+                self._epoch += 1
+            if fd is None:
+                return
+            if held:
+                _unlock_file(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
-    def _close(self) -> None:
+    def _close_locked(self) -> None:
         fd = self._fd
         self._fd = None
         if fd is not None:
@@ -302,8 +351,10 @@ class _State:
         self.jobs: dict[int, tuple[int, str]] = {}
         self.seq = 0
         self.held = False
+        self.stopping = False
         self.since = 0.0
         self.preempt_seen = False
+        self.heartbeat_warned = False
         self.stop = threading.Event()
         self.thread: threading.Thread | None = None
         self.backend = None
@@ -347,7 +398,9 @@ def reset_for_tests() -> None:
     with _state.mu:
         _state.jobs.clear()
         _state.held = False
+        _state.stopping = False
         _state.preempt_seen = False
+        _state.heartbeat_warned = False
         _state.stop.set()
         thread = _state.thread
         _state.thread = None
@@ -404,35 +457,47 @@ def acquire(priority: int, model: str, wait_s: float):
     while True:
         with _state.mu:
             _observe_preempt_locked()
-            if _state.held:
+            if _state.held and not _state.stopping:
                 if priority < SAFETY and _state.preempt_seen:
                     raise GpuLockTimeout("preempt-requested")
                 return _add_job_locked(priority, model)
             backend = _state.backend_for(path)
-        if backend.try_lock():
+            busy_stopping = _state.stopping
+        if busy_stopping:
+            if _now() >= deadline:
+                raise GpuLockTimeout("gpu-lock-timeout")
+            remaining = deadline - _now()
+            _hooks.poll(min(_POLL_S, max(0.0, remaining)))
+            continue
+        # Non-blocking. Never wait on the OS lock while holding ``_state.mu``.
+        # ``_state.held`` is the only "already ours" signal. A backend fast
+        # path is accepted only when its epoch is still current under ``mu``.
+        try:
+            got = bool(backend.try_lock())
+        except OSError:
+            got = False
+        epoch = backend.held_epoch() if got else -1
+        if got:
             with _state.mu:
-                if _state.held:
+                if _state.stopping:
+                    pass
+                elif _state.held:
+                    if priority < SAFETY and _state.preempt_seen:
+                        raise GpuLockTimeout("preempt-requested")
                     return _add_job_locked(priority, model)
-                _state.held = True
-                _state.since = _now()
-                _state.preempt_seen = False
-                ticket = _add_job_locked(priority, model, clear_preempt=True)
-                _start_heartbeat_locked()
-                return ticket
-        side = _read_sidecar(path)
-        alive = _sidecar_alive(side)
-        if side is not None and not alive:
-            if backend.try_lock():
-                with _state.mu:
+                elif backend.same_hold(epoch):
                     _state.held = True
+                    _state.stopping = False
                     _state.since = _now()
                     _state.preempt_seen = False
                     ticket = _add_job_locked(priority, model, clear_preempt=True)
                     _start_heartbeat_locked()
-                    dprint(f"[gpu-lock] recovered dead pid app={APP_NAME} model={model}")
                     return ticket
-        elif side is not None and alive and priority > int(side.get("priority") or 0):
-            _request_preempt(path, side)
+        else:
+            side = _read_sidecar(path)
+            alive = _sidecar_alive(side)
+            if side is not None and alive and priority > int(side.get("priority") or 0):
+                _request_preempt(path, side)
         if _now() >= deadline:
             raise GpuLockTimeout("gpu-lock-timeout")
         remaining = deadline - _now()
@@ -440,30 +505,40 @@ def acquire(priority: int, model: str, wait_s: float):
 
 
 def release(ticket) -> None:
-    """Drop one in-flight job. The last job releases the file lock. Any thread may call this."""
+    """Drop one in-flight job. The last job releases the file lock. Any thread may call this.
+
+    The last-job teardown stays under ``_state.mu``: mark stopping, remove
+    our sidecar, unlock, then ``held = False``. The heartbeat is joined only
+    after that, because the heartbeat also takes ``mu``.
+    """
     thread = None
     with _state.mu:
         if ticket not in _state.jobs:
             return
         del _state.jobs[ticket]
         if _state.jobs:
-            _write_sidecar_locked(clear_preempt=False)
+            try:
+                _write_sidecar_locked(clear_preempt=False)
+            except OSError:
+                dprint("[gpu-lock] sidecar write failed")
             return
-        _state.held = False
+        _state.stopping = True
         _state.stop.set()
         thread = _state.thread
         _state.thread = None
-        backend = _state.backend
         path = _state.path
+        backend = _state.backend
+        if path is not None:
+            _remove_our_sidecar(path)
+        if backend is not None:
+            try:
+                backend.unlock()
+            except Exception:
+                pass
+        _state.held = False
+        _state.stopping = False
     if thread is not None and thread is not threading.current_thread():
         thread.join(timeout=2)
-    if backend is not None:
-        try:
-            backend.unlock()
-        except Exception:
-            pass
-    if path is not None:
-        _remove_sidecar(path)
     dprint(f"[gpu-lock] release pid={os.getpid()} app={APP_NAME}")
 
 
@@ -561,7 +636,10 @@ def _add_job_locked(priority: int, model: str, *, clear_preempt: bool = False):
     _state.seq += 1
     ticket = _state.seq
     _state.jobs[ticket] = (priority, model)
-    _write_sidecar_locked(clear_preempt=clear_preempt)
+    try:
+        _write_sidecar_locked(clear_preempt=clear_preempt)
+    except OSError:
+        dprint("[gpu-lock] sidecar write failed")
     dprint(
         f"[gpu-lock] acquire pid={os.getpid()} app={APP_NAME} "
         f"model={model} priority={priority}"
@@ -573,6 +651,7 @@ def _start_heartbeat_locked() -> None:
     if _state.thread is not None and _state.thread.is_alive():
         return
     _state.stop = threading.Event()
+    _state.heartbeat_warned = False
     thread = threading.Thread(target=_heartbeat_loop, name="eche-gpu-lock-heartbeat", daemon=True)
     _state.thread = thread
     thread.start()
@@ -582,16 +661,18 @@ def _heartbeat_loop() -> None:
     while True:
         interval = float(_hooks.heartbeat_s)
         if _hooks.sleep is time.sleep:
-            if _state.stop.wait(interval):
-                return
+            _state.stop.wait(interval)
         else:
             _hooks.sleep(interval)
-            if _state.stop.is_set():
-                return
         with _state.mu:
-            if _state.stop.is_set() or not _state.held:
+            if _state.stop.is_set() or not _state.held or _state.stopping:
                 return
-            _write_sidecar_locked(clear_preempt=False)
+            try:
+                _write_sidecar_locked(clear_preempt=False)
+            except OSError:
+                if not _state.heartbeat_warned:
+                    _state.heartbeat_warned = True
+                    dprint("[gpu-lock] heartbeat sidecar write failed")
 
 
 def _observe_preempt_locked() -> None:
@@ -615,9 +696,16 @@ def _sidecar_alive(side) -> bool:
 
 
 def _request_preempt(path: Path, side: dict) -> None:
+    """Ask the holder to yield. A failed write does not fail ``acquire``."""
     updated = dict(side)
     updated["preempt_requested"] = True
-    _atomic_json(sidecar_path(path), updated)
+    try:
+        _atomic_json(sidecar_path(path), updated)
+    except OSError:
+        dprint("[gpu-lock] preempt sidecar write failed")
+        with _state.mu:
+            if _state.held:
+                _state.preempt_seen = True
 
 
 def _write_sidecar_locked(*, clear_preempt: bool) -> None:
@@ -661,7 +749,17 @@ def _read_sidecar(lock_path: Path):
     return data
 
 
-def _remove_sidecar(lock_path: Path) -> None:
+def _remove_our_sidecar(lock_path: Path) -> None:
+    """Remove the sidecar only when its pid is this process. Call before unlock."""
+    side = _read_sidecar(lock_path)
+    if not isinstance(side, dict):
+        return
+    try:
+        pid = int(side.get("pid"))
+    except (TypeError, ValueError):
+        return
+    if pid != os.getpid():
+        return
     try:
         os.remove(sidecar_path(lock_path))
     except OSError:
@@ -669,11 +767,6 @@ def _remove_sidecar(lock_path: Path) -> None:
 
 
 def _atomic_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, sort_keys=True)
-    tmp = Path(str(path) + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    from core.runtime.residency import _atomic_write_text
+
+    _atomic_write_text(path, json.dumps(payload, sort_keys=True))
