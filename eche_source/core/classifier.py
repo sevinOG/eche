@@ -83,8 +83,9 @@ RETIRED_CHECKER_KEYS = (
 )
 HISTORY_WINDOW = 8
 MISSING_KEY_MESSAGE = (
-    "Safety checks need the xAI (Imagine) key for Grok, or local Ollama with "
-    "qwen3-vl:4b-instruct pulled; until then images and assets are blocked"
+    "Safety checks need the xAI (Imagine) key for Grok, the built-in llama.cpp "
+    "checker (Qwen3-VL 4B), or local Ollama with qwen3-vl:4b-instruct pulled; "
+    "until then images and assets are blocked"
 )
 
 # Placeholder values some backends write into GROQ_API_KEY. Never send these.
@@ -519,8 +520,9 @@ def _is_ollama_url(url: str | None) -> bool:
 
 def vision_backend_available() -> bool:
     """True when a finished-image vision check can run: the xAI key (Grok
-    vision) or the hardcoded local Ollama vision model."""
-    return bool(_xai_key()) or ollama_has_model(LOCAL_VISION_MODEL)
+    vision), the built-in llama.cpp checker, or the hardcoded local Ollama
+    vision model. True only means a check can be attempted; it still fails closed."""
+    return bool(_xai_key()) or _llamacpp_runtime() is not None or ollama_has_model(LOCAL_VISION_MODEL)
 
 
 def _strip_think(text: str) -> str:
@@ -887,6 +889,167 @@ def _post_ollama_chat(
         raise RuntimeError(f"{kind} response unreadable") from exc
 
 
+# ---------------------------------------------------------------------------
+# Built-in llama.cpp checker (core/runtime/checker.py). Fallback order for
+# every check: xAI, then this, then Ollama at 127.0.0.1:11434, then block.
+# Only "engine not there" (not installed, CheckerUnavailable) moves on to
+# Ollama. A verdict, an unparseable reply, a timeout, a lock timeout, or any
+# other error after the engine was tried blocks: a NO is never re-asked of
+# another engine and an image is never sent to a second engine after a
+# failure. Same prompts and parsers as the other engines.
+# ---------------------------------------------------------------------------
+LLAMACPP_CHECKER_BUDGET = 60   # lock wait + ensure (cold load) + request, seconds
+LLAMACPP_REQUEST_FLOOR = 5
+
+
+class LocalEngineSkipped(Exception):
+    """The llama.cpp checker is not there; the caller may try Ollama."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _llamacpp_runtime():
+    """The checker runtime when it may be usable, else None (skip, no lock)."""
+    if _FORCE_BACKEND == "ollama":
+        return None
+    try:
+        from core.runtime.checker import get_checker_runtime
+
+        runtime = get_checker_runtime()
+        return runtime if runtime.available() else None
+    except Exception:
+        return None
+
+
+def _llamacpp_budget() -> int:
+    """Seconds the llama.cpp step may add to a check deadline (0 when skipped)."""
+    return LLAMACPP_CHECKER_BUDGET if _llamacpp_runtime() is not None else 0
+
+
+def _llamacpp_messages(messages: list) -> list:
+    """OpenAI messages with every image as an inline data: URL; anything else raises."""
+    out = []
+    for message in messages or []:
+        content = message.get("content")
+        if not isinstance(content, list):
+            out.append({"role": message.get("role") or "user", "content": str(content or "")})
+            continue
+        parts = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text":
+                parts.append({"type": "text", "text": str(part.get("text") or "")})
+                continue
+            b64 = _image_part_base64(part)
+            if not b64:
+                raise RuntimeError("checker image is not inline base64")
+            parts.append({"type": "image_url", "image_url": {"url": _image_data_url(part)}})
+        out.append({"role": message.get("role") or "user", "content": parts})
+    return out
+
+
+def _llamacpp_body(alias: str, messages: list, *, max_tokens: int) -> dict:
+    """Deterministic checker request: temp 0, seed 0, top_p 1, thinking off."""
+    return {
+        "model": alias,
+        "messages": messages,
+        "stream": False,
+        "temperature": 0,
+        "seed": 0,
+        "top_p": 1,
+        "max_tokens": int(max_tokens),
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
+def _llamacpp_checker_post(service: str, messages: list, *, max_tokens: int) -> str:
+    """One YES/NO request to the built-in llama.cpp checker. Returns the reply text.
+
+    Raises LocalEngineSkipped when the engine is not there (try Ollama).
+    Any other exception means block. Runs on a worker thread: takes the GPU
+    lock synchronously at SAFETY priority (never the shared ahold pool).
+    """
+    runtime = _llamacpp_runtime()
+    if runtime is None:
+        raise LocalEngineSkipped("not installed")
+    from core import gpu_lock
+    from core.runtime.checker import CheckerUnavailable
+    from core.runtime.checker_catalog import ALIAS
+
+    prepared = _llamacpp_messages(messages)
+    started = time.monotonic()
+    budget = float(LLAMACPP_CHECKER_BUDGET)
+    with gpu_lock.hold(gpu_lock.SAFETY, ALIAS, gpu_lock.checker_lock_wait(budget)):
+        left = budget - (time.monotonic() - started)
+        try:
+            endpoint = runtime.ensure(timeout_s=max(1.0, left - LLAMACPP_REQUEST_FLOOR))
+        except CheckerUnavailable as exc:
+            raise LocalEngineSkipped(f"unavailable ({type(exc).__name__})") from None
+        prefix = f"http://127.0.0.1:{int(endpoint.port)}/"
+        if endpoint.host != "127.0.0.1" or not str(endpoint.chat_url).startswith(prefix):
+            raise RuntimeError("checker endpoint is not loopback")
+        body = json.dumps(_llamacpp_body(endpoint.alias or ALIAS, prepared, max_tokens=max_tokens)).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {endpoint.api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        req = urllib.request.Request(endpoint.chat_url, data=body, headers=headers, method="POST")
+        # Loopback only: never through an HTTP(S)_PROXY from the environment.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        left = budget - (time.monotonic() - started)
+        try:
+            with opener.open(req, timeout=max(float(LLAMACPP_REQUEST_FLOOR), left)) as resp:
+                raw = resp.read()
+                http_resp = resp
+        except Exception as exc:
+            try:
+                from core.audit import api as audit_api
+                audit_api(service, outcome="error", backend="llamacpp", model=ALIAS,
+                          error_type=type(exc).__name__)
+            except Exception:
+                pass
+            raise RuntimeError(f"{service} llama.cpp request failed: {type(exc).__name__}") from None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+        text = str(payload["choices"][0]["message"]["content"] or "")
+    except Exception:
+        try:
+            from core.audit import api_from_http
+            api_from_http(service, http_resp, outcome="error", backend="llamacpp", model=ALIAS)
+        except Exception:
+            pass
+        raise RuntimeError(f"{service} llama.cpp response unreadable") from None
+    try:
+        from core.audit import api_from_http
+        api_from_http(service, http_resp, payload, outcome="success", backend="llamacpp", model=ALIAS)
+    except Exception:
+        pass
+    return text
+
+
+def _llamacpp_skip_note(service: str, reason: str) -> None:
+    """The llama.cpp checker was installed but could not start; Ollama runs next."""
+    if reason == "not installed":
+        return
+    try:
+        from core.audit import safe_activity
+        safe_activity(f"{service}-fallback", outcome="error", backend="llamacpp", next="ollama", reason=reason)
+    except Exception:
+        pass
+
+
+def _llamacpp_model_name() -> str:
+    try:
+        from core.runtime.checker_catalog import ALIAS
+        return ALIAS
+    except Exception:
+        return "llamacpp"
+
+
 # Per-request signal sink. A caller (the asset prompt and media checks) opens
 # one with collect_signals() and reads which checker categories and age labels
 # fired, for the audit reason. Context copies share the same list, so checks
@@ -1000,7 +1163,7 @@ def _ollama_vision_messages(messages: list) -> list:
 
 
 def _image_check_deadline() -> int:
-    local = _checker_deadline(_resolve_checker("image_check"))
+    local = _checker_deadline(_resolve_checker("image_check")) + _llamacpp_budget()
     if _xai_key():
         return XAI_VISION_TIMEOUT + XAI_MODELS_TIMEOUT + local
     return local
@@ -1584,6 +1747,29 @@ def _child_check_one(body: str, chunk: str) -> str:
             grok_error = "unclear reply"
             _log_vision_fallback("child-check", grok_error)
     try:
+        raw = _llamacpp_checker_post("child-check", messages, max_tokens=8)
+    except LocalEngineSkipped as skip:
+        _llamacpp_skip_note("child-check", skip.reason)
+    except Exception as exc:
+        detail = f"checker error: llamacpp {type(exc).__name__}"
+        if grok_error:
+            detail += f"; grok {grok_error}"
+        _log_child_verdict("llamacpp", "child-check-error", reason=detail, error_type=type(exc).__name__, chunk=chunk)
+        return "child-check-error"
+    else:
+        flag = parse_child_reply(raw)
+        if flag is None:
+            detail = "checker error: llamacpp reply was not YES or NO"
+            if grok_error:
+                detail += f"; grok {grok_error}"
+            _log_child_verdict("llamacpp", "child-check-error", reason=detail, chunk=chunk)
+            return "child-check-error"
+        reason = f"grok {grok_error}; llamacpp decided" if grok_error else ""
+        if not flag:
+            return _child_pass("llamacpp", reason=reason, chunk=chunk)
+        _log_child_verdict("llamacpp", "child-check-unsafe", reason=reason, chunk=chunk)
+        return "child-check-unsafe"
+    try:
         raw = _child_post_ollama(messages)
     except Exception as exc:
         detail = f"checker error: local {type(exc).__name__}"
@@ -1627,7 +1813,7 @@ def _child_check_sync(text: str) -> str:
 
 
 def _child_check_deadline(text: str = "") -> int:
-    per = OLLAMA_CHECKER_DEADLINE
+    per = OLLAMA_CHECKER_DEADLINE + _llamacpp_budget()
     if child_check_backend() == "xai":
         per += CHILD_CHECK_TEXT_TIMEOUT + XAI_MODELS_TIMEOUT
     chunks = max(1, min(CHILD_CHECK_MAX_CHUNKS, len(_child_chunks(text or ""))))
@@ -1827,6 +2013,20 @@ def _classify_images_sync(text: str, images: list, *, adult: bool = False) -> st
     if check:
         detail = "checker error: local image unsupported" + (f"; grok {grok_error}" if grok_error else "")
         return _image_verdict("local-vision", spec.model or "", check, adult=adult, reason=detail)
+    try:
+        raw = _llamacpp_checker_post("image-check", messages, max_tokens=8)
+    except LocalEngineSkipped as skip:
+        _llamacpp_skip_note("image-check", skip.reason)
+    except Exception as exc:
+        detail = f"checker error: llamacpp {type(exc).__name__}" + (f"; grok {grok_error}" if grok_error else "")
+        return _image_verdict("llamacpp-vision", _llamacpp_model_name(), "classifier-error", adult=adult,
+                              reason=detail, error_type=type(exc).__name__)
+    else:
+        verdict = _yesno_to_check(raw, kind="image-check (llamacpp)")
+        reason = ""
+        if verdict == "classifier-error":
+            reason = "checker error: llamacpp reply was not YES or NO" + (f"; grok {grok_error}" if grok_error else "")
+        return _image_verdict("llamacpp-vision", _llamacpp_model_name(), verdict, adult=adult, reason=reason)
     try:
         raw = _post_with_images(messages, spec)
     except Exception as exc:
@@ -2401,7 +2601,7 @@ def _age_verdict(checker: str, verdict: str, *, adult: bool, reason: str = "", m
 
 
 def _age_vision_sync(images: list, *, adult: bool = False) -> str:
-    """Grok vision (xAI key) first, then the local Ollama vision model, then block."""
+    """Grok vision (xAI key) first, then the llama.cpp checker, then local Ollama, then block."""
     if tests_are_allowing():
         return ""
     if not images:
@@ -2423,6 +2623,33 @@ def _age_vision_sync(images: list, *, adult: bool = False) -> str:
                 return verdict
             grok_error = f"unclear reply ({label})"
             _log_vision_fallback("age-vision", grok_error)
+    try:
+        llama_messages = [{
+            "role": "user",
+            "content": [*(p for p in images or [] if isinstance(p, dict)),
+                        {"type": "text", "text": AGE_VISION_ADULT_PROMPT if adult else AGE_VISION_PROMPT}],
+        }]
+        raw = _llamacpp_checker_post("age-vision", llama_messages, max_tokens=16)
+    except LocalEngineSkipped as skip:
+        _llamacpp_skip_note("age-vision", skip.reason)
+    except Exception as exc:
+        detail = f"checker error: llamacpp {type(exc).__name__}"
+        if grok_error:
+            detail += f"; grok {grok_error}"
+        _log_age_verdict("llamacpp-vision", "age-vision-error", adult=adult, reason=detail,
+                         error_type=type(exc).__name__, model=_llamacpp_model_name())
+        return "age-vision-error"
+    else:
+        verdict, label = parse_age_reply(raw)
+        if verdict == "age-vision-error":
+            detail = f"checker error: llamacpp reply was not YES or NO ({label})"
+            if grok_error:
+                detail += f"; grok {grok_error}"
+            _log_age_verdict("llamacpp-vision", verdict, adult=adult, reason=detail, model=_llamacpp_model_name())
+            return verdict
+        verdict = _age_verdict("llamacpp-vision", verdict, adult=adult, reason=label, model=_llamacpp_model_name())
+        _note_signal("age-label", label)
+        return verdict
     try:
         raw = _age_vision_post_ollama(images, adult=adult)
     except Exception as exc:
@@ -2448,9 +2675,10 @@ def _age_vision_sync(images: list, *, adult: bool = False) -> str:
 
 
 def _age_vision_deadline() -> int:
+    local = AGE_VISION_OLLAMA_DEADLINE + _llamacpp_budget()
     if age_vision_backend() == "xai":
-        return XAI_VISION_TIMEOUT + XAI_MODELS_TIMEOUT + AGE_VISION_OLLAMA_DEADLINE
-    return AGE_VISION_OLLAMA_DEADLINE
+        return XAI_VISION_TIMEOUT + XAI_MODELS_TIMEOUT + local
+    return local
 
 
 async def age_vision_async(images: list, *, adult: bool = False) -> str:

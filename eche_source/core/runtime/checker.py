@@ -100,6 +100,15 @@ class CheckerRuntime(abc.ABC):
     def inflight(self) -> int:
         """Checker calls currently between ensure and the answer coming back."""
 
+    def available(self) -> bool:
+        """Cheap check, no lock, no launch: could ensure() possibly work?
+
+        False means "not installed" (no executable or no model files): the
+        caller skips this engine without taking the GPU lock, exactly like
+        CheckerUnavailable. True promises nothing; ensure() still decides.
+        """
+        return True
+
 
 class _StubCheckerRuntime(CheckerRuntime):
     """Default until the llama.cpp runtime is installed (PR B2)."""
@@ -115,6 +124,9 @@ class _StubCheckerRuntime(CheckerRuntime):
 
     def inflight(self) -> int:
         return 0
+
+    def available(self) -> bool:
+        return False
 
 
 _runtime: CheckerRuntime | None = None
