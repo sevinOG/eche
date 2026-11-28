@@ -594,15 +594,22 @@ class ahold:
         self.ticket = None
 
     async def __aenter__(self):
-        loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(
-            _executor, lambda: acquire(self.priority, self.model, self.wait_s)
-        )
+        # The concurrent future, not the asyncio wrapper. Cancelling the
+        # wrapper must not drop a ticket the worker obtains afterwards.
+        concurrent = _executor.submit(acquire, self.priority, self.model, self.wait_s)
+        future = asyncio.wrap_future(concurrent)
         try:
-            self.ticket = await future
+            ticket = await future
         except asyncio.CancelledError:
-            _release_later(future)
+            _release_later(concurrent)
             raise
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            # The ticket came back after this task was cancelled, before we resumed.
+            self.ticket = None
+            _executor.submit(release, ticket)
+            raise asyncio.CancelledError()
+        self.ticket = ticket
         return self.ticket
 
     async def __aexit__(self, exc_type, exc, tb):
@@ -616,10 +623,20 @@ class ahold:
 
 
 def _release_later(future) -> None:
+    """Release the ticket a cancelled acquire still returns.
+
+    ``done.result()`` raises ``concurrent.futures.CancelledError`` (a
+    ``BaseException`` on current Python) when the worker never started.
+    That is not a ticket. A real ticket is released once; ``release`` ignores
+    a ticket that was already dropped.
+    """
+
     def _done(done) -> None:
         try:
             ticket = done.result()
-        except Exception:
+        except BaseException:
+            return
+        if not isinstance(ticket, int):
             return
         try:
             release(ticket)
