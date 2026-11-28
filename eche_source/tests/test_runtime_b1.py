@@ -547,23 +547,119 @@ def test_ahold_releases_on_cancel_and_on_executor_failure(gpu):
     asyncio.run(failed())
 
 
+def _wait_until_clear(timeout: float = 5.0) -> None:
+    """Wait until a cancelled acquire has dropped its ticket. No timing race."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if inflight_count() == 0 and not lock_held():
+            return
+        time.sleep(0.01)
+    raise AssertionError("in-flight count did not return to 0")
+
+
 def test_cancel_during_a_blocked_acquire_releases(gpu):
-    gpu.backend.block = threading.Event()
+    """Cancel while acquire is inside the worker, then let it obtain the ticket."""
+    entered = threading.Event()
+    allow = threading.Event()
+
+    def blocking_try_lock():
+        entered.set()
+        assert allow.wait(5)
+        gpu.backend.block = None
+        return FakeLockBackend.try_lock(gpu.backend)
+
+    gpu.backend.try_lock = blocking_try_lock
 
     async def scenario():
-        task = asyncio.create_task(ahold(CHAT, "m", 2).__aenter__())
-        await asyncio.sleep(0.05)
+        task = asyncio.create_task(ahold(CHAT, "m", 5).__aenter__())
+        assert await asyncio.to_thread(entered.wait, 5)
         task.cancel()
-        gpu.backend.block.set()
+        allow.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        for _ in range(50):
-            if inflight_count() == 0 and not lock_held():
-                return
-            await asyncio.sleep(0.02)
-        raise AssertionError("in-flight count did not return to 0")
 
     asyncio.run(scenario())
+    _wait_until_clear()
+
+
+def test_cancel_before_acquire_worker_starts(gpu):
+    """The queued future is cancelled before a pool thread runs acquire."""
+    pool = gpu_lock._executor
+    occupied = threading.Event()
+    release_workers = threading.Event()
+    running = {"n": 0}
+    gate = threading.Lock()
+
+    def block():
+        with gate:
+            running["n"] += 1
+            if running["n"] >= 8:
+                occupied.set()
+        assert release_workers.wait(5)
+
+    fillers = [pool.submit(block) for _ in range(8)]
+    assert occupied.wait(5)
+    entered = threading.Event()
+    real = gpu_lock.acquire
+
+    def watch(priority, model, wait_s):
+        entered.set()
+        return real(priority, model, wait_s)
+
+    gpu_lock.acquire = watch
+    try:
+        async def scenario():
+            task = asyncio.create_task(ahold(CHAT, "m", 5).__aenter__())
+            await asyncio.sleep(0)
+            assert entered.is_set() is False
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(scenario())
+        assert entered.is_set() is False
+        assert inflight_count() == 0
+        assert not lock_held()
+    finally:
+        gpu_lock.acquire = real
+        release_workers.set()
+        for filler in fillers:
+            filler.result(timeout=5)
+
+
+def test_cancel_after_ticket_before_aenter_resumes(gpu, monkeypatch):
+    """The worker already returned a ticket; __aenter__ was cancelled first."""
+    import concurrent.futures
+
+    held = {}
+
+    class Immediate:
+        def submit(self, fn, *args):
+            fut = concurrent.futures.Future()
+            fut.set_result(fn(*args))
+            held["source"] = fut
+            return fut
+
+    def wrap(source, *, loop=None):
+        loop = loop or asyncio.get_running_loop()
+        af = loop.create_future()
+        held["af"] = af
+        return af
+
+    monkeypatch.setattr(gpu_lock, "_executor", Immediate())
+    monkeypatch.setattr(asyncio, "wrap_future", wrap)
+
+    async def scenario():
+        task = asyncio.create_task(ahold(CHAT, "m", 5).__aenter__())
+        await asyncio.sleep(0)
+        assert held["source"].done()
+        assert inflight_count() == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    _wait_until_clear()
 
 
 def test_heartbeat_starts_and_stops_and_renews_the_lease(gpu):
@@ -575,8 +671,13 @@ def test_heartbeat_starts_and_stops_and_renews_the_lease(gpu):
     assert heartbeat_running()
     first = _sidecar(gpu.root)["lease_until"]
     gpu.clock.advance(10)
-    time.sleep(0.08)
-    renewed = _sidecar(gpu.root)["lease_until"]
+    deadline = time.monotonic() + 2.0
+    renewed = first
+    while time.monotonic() < deadline:
+        renewed = _sidecar(gpu.root)["lease_until"]
+        if renewed > first:
+            break
+        time.sleep(0.01)
     assert renewed == pytest.approx(gpu.clock.now + 60, abs=0.01)
     assert renewed > first
     release(other)
