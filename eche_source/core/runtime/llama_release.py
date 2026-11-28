@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import hashlib
 import os
+import secrets
+import shutil
 import stat
 import threading
 import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from core.runtime.download import DownloadResult, _close, _on_loop_thread
 
@@ -37,6 +39,14 @@ _ASSETS = {
     VULKAN_ASSET: ("vulkan", VULKAN_SIZE, VULKAN_SHA256),
     ROCM_ASSET: ("rocm", ROCM_SIZE, ROCM_SHA256),
 }
+_RELEASE_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+})
+_EXTRACT_CAP_BYTES = 4 * 1024 * 1024 * 1024
+_EXTRACT_CAP_ENTRIES = 20_000
 
 
 @dataclass(frozen=True)
@@ -87,21 +97,20 @@ def download_release(asset, dest, confirm, *, session=None, clock=None) -> Downl
     if _complete(folder):
         return DownloadResult("refused", message="install already complete", thread_id=thread_id)
     url = asset_url(name)
-    if urlsplit(url).hostname != "github.com":
+    if not _release_host_ok(url):
         return DownloadResult("refused", message="refusing non-github url", thread_id=thread_id)
     own = session is None
     http = session or _session()
-    blob = folder.parent / f".{name}.part"
+    blob = folder.parent / f".{name}.{os.getpid()}.{secrets.token_hex(8)}.part"
     try:
         folder.parent.mkdir(parents=True, exist_ok=True)
         try:
-            response = http.get(url, headers={"User-Agent": "Eche"}, stream=True, timeout=(15, 120), allow_redirects=False)
+            response = _open_release(http, url)
+        except _ReleaseRefused as exc:
+            return DownloadResult("refused", message=str(exc), thread_id=thread_id)
         except Exception:
             return DownloadResult("failed", message="download failed", thread_id=thread_id)
         status = int(getattr(response, "status_code", 0) or 0)
-        if status in {301, 302, 303, 307, 308}:
-            _close(response)
-            return DownloadResult("refused", message="refusing release redirect", thread_id=thread_id)
         if status != 200:
             _close(response)
             return DownloadResult("failed", message="download failed", thread_id=thread_id)
@@ -119,25 +128,61 @@ def download_release(asset, dest, confirm, *, session=None, clock=None) -> Downl
             _close(response)
         expected = _ASSETS[name][2]
         if digest.hexdigest() != expected:
-            _unlink(blob)
             return DownloadResult("failed", message="checksum did not match", thread_id=thread_id)
         try:
             _extract(blob, folder)
         except _ZipSlip:
-            _unlink(blob)
             return DownloadResult("refused", message="zip slip rejected", thread_id=thread_id)
+        except _ZipBomb:
+            return DownloadResult("refused", message="refusing oversized archive", thread_id=thread_id)
         except (OSError, zipfile.BadZipFile):
-            _unlink(blob)
             return DownloadResult("failed", message="extract failed", thread_id=thread_id)
-        _unlink(blob)
         return DownloadResult("saved", path=str(folder), thread_id=thread_id)
     finally:
+        _unlink(blob)
         if own:
             _close(http)
 
 
 class _ZipSlip(Exception):
     pass
+
+
+class _ZipBomb(Exception):
+    pass
+
+
+class _ReleaseRefused(Exception):
+    pass
+
+
+def _release_host_ok(url: str) -> bool:
+    parts = urlsplit(str(url or ""))
+    if parts.scheme != "https":
+        return False
+    host = str(parts.hostname or "").lower().rstrip(".")
+    return host in _RELEASE_HOSTS
+
+
+def _open_release(http, url):
+    """Follow at most three https hops. No header other than ``User-Agent``."""
+    current = url
+    redirects = 0
+    headers = {"User-Agent": "Eche"}
+    while True:
+        if not _release_host_ok(current):
+            raise _ReleaseRefused("refusing release redirect")
+        response = http.get(current, headers=headers, stream=True, timeout=(15, 120), allow_redirects=False)
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status not in {301, 302, 303, 307, 308}:
+            return response
+        header_map = getattr(response, "headers", {}) or {}
+        location = str(header_map.get("Location") or header_map.get("location") or "")
+        _close(response)
+        redirects += 1
+        if redirects > 3 or not location:
+            raise _ReleaseRefused("refusing release redirect")
+        current = urljoin(current, location)
 
 
 def _confirm_problem(asset: str, confirm, clock) -> str:
@@ -181,25 +226,57 @@ def _complete(folder: Path) -> bool:
 
 
 def _extract(blob: Path, folder: Path) -> None:
-    folder.mkdir(parents=True, exist_ok=True)
-    root = folder.resolve()
-    with zipfile.ZipFile(blob) as archive:
-        infos = archive.infolist()
-        for info in infos:
-            _check_member(info, root)
-        for info in infos:
-            if info.is_dir():
-                target = _member_path(info, root)
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target = _member_path(info, root)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(info, "r") as source, target.open("wb") as handle:
-                while True:
-                    chunk = source.read(_CHUNK)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
+    """Extract into a sibling directory and rename it into place only on success.
+
+    An existing complete install is left untouched. A failure deletes the
+    sibling and leaves ``folder`` absent.
+    """
+    if _complete(folder):
+        raise OSError("install already complete")
+    if folder.exists():
+        raise OSError("install folder exists")
+    temp = folder.parent / f"{folder.name}.extract-{os.getpid()}-{secrets.token_hex(8)}"
+    try:
+        temp.mkdir()
+        root = temp.resolve()
+        with zipfile.ZipFile(blob) as archive:
+            infos = list(archive.infolist())
+            if len(infos) > int(_EXTRACT_CAP_ENTRIES):
+                raise _ZipBomb("too many entries")
+            total = 0
+            for info in infos:
+                _check_member(info, root)
+                total += max(0, int(getattr(info, "file_size", 0) or 0))
+                if total > int(_EXTRACT_CAP_BYTES):
+                    raise _ZipBomb("uncompressed size")
+            for info in infos:
+                _write_member(archive, info, root)
+        os.replace(temp, folder)
+    except Exception:
+        _discard_tree(temp)
+        raise
+
+
+def _write_member(archive, info: zipfile.ZipInfo, root: Path) -> None:
+    target = _member_path(info, root)
+    if info.is_dir():
+        target.mkdir(parents=True, exist_ok=True)
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with archive.open(info, "r") as source, target.open("wb") as handle:
+        while True:
+            chunk = source.read(_CHUNK)
+            if not chunk:
+                break
+            handle.write(chunk)
+
+
+def _discard_tree(path: Path) -> None:
+    try:
+        if path.exists():
+            shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
 
 
 def _check_member(info: zipfile.ZipInfo, root: Path) -> None:

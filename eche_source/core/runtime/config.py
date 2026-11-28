@@ -323,7 +323,7 @@ def _parse_help(text: str) -> ServerFlags:
         ctv="-ctv" in low or "--cache-type-v" in low,
         jinja="--jinja" in low,
         no_webui="--no-webui" in low,
-        reasoning="--reasoning" in low,
+        reasoning=bool(re.search(r"(?:^|\s)(?:-rea,\s*)?--reasoning(?=[\s\[=,])", low)),
     )
 
 

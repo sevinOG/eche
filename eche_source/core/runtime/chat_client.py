@@ -148,23 +148,69 @@ def assert_loopback(url: str) -> str:
     return str(url)
 
 
+_BODY_CAP = 2 * 1024 * 1024
+
+
 def _default_post(url, headers, payload, timeout):
-    import requests
+    """POST on loopback and return the JSON object. The body is capped at 2 MiB.
+
+    A non-200 becomes ``ChatError`` with the status only. The response text is
+    not copied into the message, the log, or the key.
+    """
+    from core.runtime.server import loopback_session
 
     assert_loopback(url)
-    response = requests.post(
-        url,
-        headers=headers,
-        data=json.dumps(payload),
-        timeout=timeout,
-        allow_redirects=False,
-    )
+    session = loopback_session()
     try:
-        return {"status": int(response.status_code)}
+        response = session.post(
+            url,
+            headers=headers,
+            data=json.dumps(payload),
+            timeout=timeout,
+            allow_redirects=False,
+            proxies={"http": None, "https": None},
+        )
+        try:
+            status = int(getattr(response, "status_code", 0) or 0)
+            if status != 200:
+                raise ChatError(f"chat server returned {status}")
+            raw = _read_capped(response, _BODY_CAP)
+            try:
+                parsed = json.loads(raw)
+            except (UnicodeError, json.JSONDecodeError):
+                raise ChatError("chat reply not json") from None
+            if not isinstance(parsed, dict):
+                raise ChatError("chat reply not json")
+            return parsed
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
     finally:
-        close = getattr(response, "close", None)
-        if callable(close):
-            close()
+        session.close()
+
+
+def _read_capped(response, limit: int) -> bytes:
+    iterator = getattr(response, "iter_content", None)
+    if callable(iterator):
+        chunks = []
+        total = 0
+        for chunk in iterator(65536):
+            if not chunk:
+                continue
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", "replace")
+            total += len(chunk)
+            if total > limit:
+                raise ChatError("chat reply too large")
+            chunks.append(bytes(chunk))
+        return b"".join(chunks)
+    raw = getattr(response, "content", b"") or b""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", "replace")
+    if len(raw) > limit:
+        raise ChatError("chat reply too large")
+    return bytes(raw)
 
 
 def _on_loop_thread() -> bool:

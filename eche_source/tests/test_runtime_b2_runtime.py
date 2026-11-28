@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
 
+import core.gpu_lock as gpu_lock
 from core.gpu_lock import (
     MEDIA,
     SAFETY,
@@ -26,9 +29,16 @@ from core.runtime import chat_client, checker_catalog, checker_runtime, config, 
 from core.runtime.chat_client import ChatError, ChatHandle, assert_loopback
 from core.runtime.checker import CheckerUnavailable, CheckerUnsafe, get_checker_runtime, set_checker_runtime
 from core.runtime.checker_catalog import ALIAS, MMPROJ_NAME, WEIGHTS_NAME
-from core.runtime.checker_runtime import LlamaCheckerRuntime, idle_minutes, install_default
+from core.runtime.checker_runtime import LlamaCheckerRuntime, clear_verify_cache, idle_minutes, install_default
 from core.runtime.config import ServerFlags
-from core.runtime.lockguard import LockPathChanged, pinned_lock_path, reset_for_tests as reset_pin
+from core.runtime.lockguard import (
+    LockPathChanged,
+    ahold_chat,
+    ahold_safety,
+    assert_lock_path_unchanged,
+    pinned_lock_path,
+    reset_for_tests as reset_pin,
+)
 from core.runtime.residency import (
     CHECKER_CTX,
     CHECKER_KV,
@@ -38,8 +48,8 @@ from core.runtime.residency import (
     footprint,
     mutate,
 )
-from core.runtime.server import Launch, parse_offload
-from tests.runtime_fakes import FakeClock, FakeLockBackend, FakePids, ScriptedHTTP, ScriptedPopen
+from core.runtime.server import Launch, ManagedServer, parse_offload
+from tests.runtime_fakes import FakeClock, FakeLockBackend, FakePids, PreloadedStream, ScriptedHTTP, ScriptedPopen
 
 ROOT = Path(__file__).resolve().parents[1]
 OK = (
@@ -92,6 +102,7 @@ def box(tmp_path, monkeypatch):
     monkeypatch.setenv("ECHE_LLAMA_RESERVE_GB", "1.5")
     reset_lock()
     reset_pin()
+    clear_verify_cache()
     set_checker_runtime(None)
     clock = FakeClock()
     pids = FakePids()
@@ -150,6 +161,7 @@ def box(tmp_path, monkeypatch):
     finally:
         server.reset_for_tests()
         set_checker_runtime(None)
+        clear_verify_cache()
         reset_pin()
         reset_lock()
         config.clear_help_cache()
@@ -696,19 +708,431 @@ def test_lock_file_is_only_opened_in_gpu_lock_and_comments_are_provenance():
     assert init.strip() == ""
 
 
-def test_parse_offload_fails_closed_without_a_full_line(monkeypatch):
+def test_parse_offload_fails_closed_without_a_full_line():
     assert parse_offload(OK).full
     assert parse_offload("CPU_Mapped buffer\n" + OK).full
     assert not parse_offload("offloaded 36/37 layers to GPU").full
     assert not parse_offload("offloaded 37/37 layers to GPU\nnot offloaded").full
     assert not parse_offload("").full
     assert not parse_offload("garbage").decided
-    from core.runtime.lockguard import assert_lock_path_unchanged
 
+
+def test_lock_pin_uses_absolute_paths(tmp_path, monkeypatch):
+    """Windows-looking paths are not absolute on Linux, so the pin uses tmp_path."""
+    user = tmp_path / "user"
+    user.mkdir()
+    monkeypatch.setenv("ECHE_USER_ROOT", str(user))
     reset_pin()
-    monkeypatch.setenv("ECHE_GPU_LOCK", r"C:\eche-b2-pin\gpu.lock")
-    pinned_lock_path()
-    monkeypatch.setenv("ECHE_GPU_LOCK", r"C:\eche-b2-other\gpu.lock")
-    with pytest.raises(LockPathChanged):
-        assert_lock_path_unchanged()
-    reset_pin()
+    try:
+        monkeypatch.setenv("ECHE_GPU_LOCK", str(tmp_path / "a" / "gpu.lock"))
+        pinned_lock_path()
+        monkeypatch.setenv("ECHE_GPU_LOCK", str(tmp_path / "b" / "gpu.lock"))
+        with pytest.raises(LockPathChanged):
+            assert_lock_path_unchanged()
+    finally:
+        reset_pin()
+
+
+# Lines that are normal on a full GPU load and must stay full=True.
+_OFFLOAD_PASS = (
+    "CPU_Mapped model buffer size",
+    "CPU buffer size",
+    "CLIP using Vulkan0 backend",
+)
+# Reviewer probes plus the same idea in nearby wordings. full must be False.
+_OFFLOAD_FAIL = (
+    "clip_ctx: CLIP using CPU backend",
+    "mtmd ctx using CPU backend for clip",
+    "warning: falling back to CPU for projector",
+    "warning: fallback to CPU for mmproj",
+    "mmproj loaded on CPU",
+    "projector using CPU",
+)
+
+
+def test_cpu_projector_lines_are_not_a_full_offload():
+    for line in _OFFLOAD_PASS:
+        info = parse_offload("offloaded 37/37 layers to GPU\n" + line + "\n")
+        assert info.full, line
+        assert info.cpu_notice is False
+    for line in _OFFLOAD_FAIL:
+        info = parse_offload("offloaded 37/37 layers to GPU\n" + line + "\n")
+        assert info.full is False, line
+        assert info.cpu_notice is True
+
+
+def test_health_retries_loading_503_and_fails_other_statuses(box):
+    box.http.script.extend([ConnectionError("refused"), 503, 503, 200])
+    endpoint = box.runtime.ensure(timeout_s=30)
+    assert endpoint.host == "127.0.0.1"
+    assert len(box.http.calls) == 4
+    box.runtime.release_call()
+    box.runtime.stop("next")
+
+    box.jump["jump"] = 1000
+    box.http.sticky = 503
+    before = len(box.http.calls)
+    with pytest.raises(CheckerUnsafe, match="checker-health"):
+        box.runtime.ensure(timeout_s=30)
+    assert len(box.http.calls) == before + 1
+    assert inflight_count() == 0
+    box.http.sticky = None
+    box.jump["jump"] = 1
+
+    before = len(box.http.calls)
+    box.http.script.append(500)
+    with pytest.raises(CheckerUnsafe, match="checker-health"):
+        box.runtime.ensure(timeout_s=30)
+    assert len(box.http.calls) == before + 1
+
+    before = len(box.http.calls)
+    box.http.script.append(401)
+    with pytest.raises(CheckerUnsafe, match="checker-health"):
+        box.runtime.ensure(timeout_s=30)
+    assert len(box.http.calls) == before + 1
+
+    def die(url, headers, timeout):
+        box.popen.procs[-1].returncode = 1
+        return 503
+
+    box.http.script.append(die)
+    with pytest.raises(CheckerUnavailable, match="llama-server failed to start"):
+        box.runtime.ensure(timeout_s=30)
+    assert inflight_count() == 0
+
+
+def test_audit_keeps_the_last_200_entries(box):
+    for index in range(205):
+        box.manager._note(event=f"e{index}")
+    assert len(box.manager.audit) == 200
+    assert box.manager.audit[0]["event"] == "e5"
+    assert box.manager.audit[-1]["event"] == "e204"
+
+
+def test_key_split_across_chunk_boundaries_never_reaches_the_log(box):
+    key = "eche-launch-key-0123456789abcdef"
+    box.manager._secrets.add(key)
+    log_path = box.user / "logs" / "llama-server.log"
+    for offset in range(1, len(key)):
+        for tail in (b" tail\n", b""):
+            pad = b"A" * (4096 - offset)
+            raw = pad + key.encode() + tail
+            stream = PreloadedStream(raw)
+            managed = ManagedServer("split", "checker", 1, key, None, 0, 0.0)
+            if log_path.is_file():
+                log_path.unlink()
+            box.manager._read_stream(managed, stream)
+            log = log_path.read_text(encoding="utf-8") if log_path.is_file() else ""
+            assert key not in managed.output()
+            assert key not in log
+            assert "***" in managed.output()
+
+
+def test_loopback_health_and_chat_ignore_proxy_env(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
+    seen = []
+
+    class Response:
+        def __init__(self, status, body):
+            self.status_code = status
+            self._body = body
+            self.content = body
+
+        def iter_content(self, chunk):
+            yield self._body
+
+        def close(self):
+            return None
+
+    class Session:
+        def __init__(self):
+            self.trust_env = True
+            self.proxies = {"http": "http://proxy.example", "https": "http://proxy.example"}
+            self.closed = False
+
+        def get(self, url, headers=None, timeout=None, allow_redirects=True, proxies=None):
+            seen.append(("get", self.trust_env, dict(self.proxies), proxies, allow_redirects))
+            return Response(200, b"")
+
+        def post(self, url, headers=None, data=None, timeout=None, allow_redirects=True, proxies=None):
+            seen.append(("post", self.trust_env, dict(self.proxies), proxies, allow_redirects, data))
+            return Response(200, b'{"choices":[{"message":{"content":"ok"}}]}')
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr("requests.Session", Session)
+    assert server._default_http_get("http://127.0.0.1:9/health", {"Authorization": "Bearer secret-key"}, 1.0) == 200
+    parsed = chat_client._default_post(
+        "http://127.0.0.1:9/v1/chat/completions",
+        {"Authorization": "Bearer secret-key"},
+        {"messages": [{"role": "user", "content": "hidden phrase"}]},
+        5,
+    )
+    assert parsed["choices"][0]["message"]["content"] == "ok"
+    assert len(seen) == 2
+    for row in seen:
+        assert row[1] is False
+        assert row[2] == {"http": None, "https": None}
+        assert row[3] == {"http": None, "https": None}
+        assert row[4] is False
+
+
+def test_default_post_returns_json_and_hides_error_bodies(monkeypatch):
+    bodies = {}
+
+    class Response:
+        def __init__(self, status, body):
+            self.status_code = status
+            self._body = body
+
+        def iter_content(self, chunk):
+            yield self._body
+
+        def close(self):
+            return None
+
+    class Session:
+        def __init__(self):
+            self.trust_env = True
+            self.proxies = {}
+
+        def post(self, url, headers=None, data=None, timeout=None, allow_redirects=True, proxies=None):
+            self.trust_env = False
+            return Response(bodies["status"], bodies["body"])
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr("requests.Session", Session)
+    url = "http://127.0.0.1:9/v1/chat/completions"
+    bodies["status"] = 200
+    bodies["body"] = b'{"id":"c"}'
+    assert chat_client._default_post(url, {}, {}, 1) == {"id": "c"}
+    bodies["body"] = b"not-json"
+    with pytest.raises(ChatError, match="chat reply not json") as bad:
+        chat_client._default_post(url, {}, {}, 1)
+    assert "not-json" not in str(bad.value)
+    bodies["status"] = 500
+    bodies["body"] = b"secret-upstream-body"
+    with pytest.raises(ChatError, match="chat server returned 500") as failed:
+        chat_client._default_post(url, {}, {}, 1)
+    assert "secret-upstream-body" not in str(failed.value)
+    bodies["status"] = 200
+    bodies["body"] = b"x" * (2 * 1024 * 1024 + 1)
+    with pytest.raises(ChatError, match="chat reply too large") as huge:
+        chat_client._default_post(url, {}, {}, 1)
+    assert "xxxx" not in str(huge.value)
+
+
+def test_verify_cache_skips_a_second_hash_until_the_file_changes(box, monkeypatch):
+    folder = checker_catalog.checker_dir()
+    folder.mkdir(parents=True)
+    weights = folder / WEIGHTS_NAME
+    mmproj = folder / MMPROJ_NAME
+    weights.write_bytes(b"weights-ok")
+    mmproj.write_bytes(b"mmproj-ok")
+    calls = {"n": 0}
+
+    def verify(path):
+        calls["n"] += 1
+        root = Path(path)
+        blob = (root / WEIGHTS_NAME).read_bytes() if (root / WEIGHTS_NAME).is_file() else b""
+        if not (root / WEIGHTS_NAME).is_file() or not (root / MMPROJ_NAME).is_file():
+            return ["missing model"]
+        if blob != b"weights-ok":
+            return ["wrong sha256 model"]
+        return []
+
+    monkeypatch.setattr(checker_runtime, "verify_files", verify)
+    clear_verify_cache()
+    box.runtime.ensure(timeout_s=30)
+    box.runtime.release_call()
+    assert calls["n"] == 1
+    box.runtime.ensure(timeout_s=30)
+    box.runtime.release_call()
+    assert calls["n"] == 1
+    os.utime(weights, (box.clock.now + 10, box.clock.now + 10))
+    box.runtime.ensure(timeout_s=30)
+    box.runtime.release_call()
+    assert calls["n"] == 2
+    weights.write_bytes(b"weights-ok-x")
+    os.utime(weights, None)
+    with pytest.raises(CheckerUnsafe, match="checker-model-mismatch"):
+        box.runtime.ensure(timeout_s=30)
+    assert calls["n"] == 3
+    weights.write_bytes(b"weights-ok")
+    os.utime(weights, None)
+    clear_verify_cache()
+    box.runtime.stop("drop")
+    weights.unlink()
+    with pytest.raises(CheckerUnavailable, match="model missing"):
+        box.runtime.ensure(timeout_s=30)
+    assert inflight_count() == 0
+
+
+def test_verify_past_the_deadline_does_not_hash(box, monkeypatch):
+    calls = {"n": 0}
+
+    def verify(path):
+        calls["n"] += 1
+        box.clock.advance(1000)
+        return []
+
+    monkeypatch.setattr(checker_runtime, "verify_files", verify)
+    clear_verify_cache()
+    with pytest.raises(CheckerUnsafe, match="checker-unfit"):
+        box.runtime.ensure(timeout_s=0)
+    assert calls["n"] == 0
+    with pytest.raises(CheckerUnsafe, match="checker-unfit"):
+        box.runtime.ensure(timeout_s=30)
+    assert calls["n"] == 1
+
+
+def test_available_never_hashes_or_raises(box, monkeypatch):
+    calls = {"n": 0}
+
+    def verify(path):
+        calls["n"] += 1
+        return ["wrong sha256"]
+
+    monkeypatch.setattr(checker_runtime, "verify_files", verify)
+    assert box.runtime.available() is False
+    folder = checker_catalog.checker_dir()
+    folder.mkdir(parents=True)
+    (folder / WEIGHTS_NAME).write_bytes(b"ab")
+    (folder / MMPROJ_NAME).write_bytes(b"cd")
+    assert box.runtime.available() is False
+    monkeypatch.setattr(checker_catalog, "WEIGHTS_BYTES", 2)
+    monkeypatch.setattr(checker_catalog, "MMPROJ_BYTES", 2)
+    assert box.runtime.available() is True
+    box.runtime.search_dirs = [box.user / "no-such-build"]
+    assert box.runtime.available() is False
+    assert calls["n"] == 0
+    assert inflight_count() == 0
+    assert lock_held() is False
+
+
+def _wait_until_clear(timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if inflight_count() == 0 and not lock_held():
+            return
+        time.sleep(0.01)
+    raise AssertionError("in-flight count did not return to 0")
+
+
+def _cancel_during_blocked_acquire(box, factory):
+    entered = threading.Event()
+    allow = threading.Event()
+
+    def blocking_try_lock():
+        entered.set()
+        assert allow.wait(5)
+        return FakeLockBackend.try_lock(box.backend)
+
+    box.backend.try_lock = blocking_try_lock
+    try:
+        async def scenario():
+            task = asyncio.create_task(factory().__aenter__())
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            allow.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(scenario())
+        _wait_until_clear()
+    finally:
+        if "try_lock" in box.backend.__dict__:
+            del box.backend.try_lock
+
+
+def _cancel_before_worker(box, factory):
+    pool = gpu_lock._executor
+    occupied = threading.Event()
+    release_workers = threading.Event()
+    running = {"n": 0}
+    gate = threading.Lock()
+
+    def block():
+        with gate:
+            running["n"] += 1
+            if running["n"] >= 8:
+                occupied.set()
+        assert release_workers.wait(5)
+
+    fillers = [pool.submit(block) for _ in range(8)]
+    assert occupied.wait(5)
+    entered = threading.Event()
+    real = gpu_lock.acquire
+
+    def watch(priority, model, wait_s):
+        entered.set()
+        return real(priority, model, wait_s)
+
+    gpu_lock.acquire = watch
+    try:
+        async def scenario():
+            task = asyncio.create_task(factory().__aenter__())
+            await asyncio.sleep(0)
+            assert entered.is_set() is False
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(scenario())
+        assert entered.is_set() is False
+        assert inflight_count() == 0
+        assert lock_held() is False
+    finally:
+        gpu_lock.acquire = real
+        release_workers.set()
+        for filler in fillers:
+            filler.result(timeout=5)
+
+
+def _cancel_after_ticket(box, factory):
+    import concurrent.futures
+
+    held = {}
+
+    class Immediate:
+        def submit(self, fn, *args):
+            fut = concurrent.futures.Future()
+            fut.set_result(fn(*args))
+            held["source"] = fut
+            return fut
+
+    def wrap(source, *, loop=None):
+        loop = loop or asyncio.get_running_loop()
+        return loop.create_future()
+
+    original_exec = gpu_lock._executor
+    original_wrap = asyncio.wrap_future
+    gpu_lock._executor = Immediate()
+    asyncio.wrap_future = wrap
+    try:
+        async def scenario():
+            task = asyncio.create_task(factory().__aenter__())
+            await asyncio.sleep(0)
+            assert held["source"].done()
+            assert inflight_count() == 1
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(scenario())
+        _wait_until_clear()
+    finally:
+        gpu_lock._executor = original_exec
+        asyncio.wrap_future = original_wrap
+
+
+def test_ahold_safety_and_chat_release_a_ticket_acquired_after_cancel(box):
+    for factory in (lambda: ahold_safety("checker", 5), lambda: ahold_chat("qwen", 5)):
+        _cancel_during_blocked_acquire(box, factory)
+        _cancel_before_worker(box, factory)
+        _cancel_after_ticket(box, factory)

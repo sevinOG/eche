@@ -14,7 +14,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 _CHUNK = 1024 * 1024
 _CONFIRM_S = 10 * 60
@@ -207,29 +207,54 @@ def _hf_url(repo: str, rev: str, filename: str) -> str | None:
 
 
 def _host_ok(url: str) -> bool:
-    host = str(urlsplit(url).hostname or "").lower()
-    return host == "huggingface.co" or host.endswith(".huggingface.co")
+    """https only, and only huggingface.co or hf.co (including their subdomains)."""
+    parts = urlsplit(str(url or ""))
+    if parts.scheme != "https":
+        return False
+    host = str(parts.hostname or "").lower().rstrip(".")
+    if host == "huggingface.co" or host.endswith(".huggingface.co"):
+        return True
+    if host == "hf.co" or host.endswith(".hf.co"):
+        return True
+    return False
+
+
+def _public_headers(headers) -> dict:
+    """Drop ``Authorization``. ``Range`` and ``User-Agent`` stay on every hop."""
+    clean = {}
+    for key, value in dict(headers or {}).items():
+        if str(key).lower() == "authorization":
+            continue
+        clean[str(key)] = value
+    return clean
+
+
+def _location(response) -> str:
+    header_map = getattr(response, "headers", {}) or {}
+    return str(header_map.get("Location") or header_map.get("location") or "")
 
 
 def _open(session, url, headers):
-    if not _host_ok(url):
-        raise _Refused("refusing non-huggingface url")
+    """Follow at most three https redirects by hand. ``allow_redirects`` stays off."""
     get = getattr(session, "get")
-    response = get(url, headers=headers, stream=True, timeout=(15, 120), allow_redirects=False)
-    status = int(getattr(response, "status_code", 0) or 0)
-    if status in {301, 302, 303, 307, 308}:
-        location = ""
-        header_map = getattr(response, "headers", {}) or {}
-        location = str(header_map.get("Location") or header_map.get("location") or "")
-        _close(response)
-        if not location or not _host_ok(location):
-            raise _Refused("refusing redirect off huggingface")
-        response = get(location, headers=headers, stream=True, timeout=(15, 120), allow_redirects=False)
+    safe = _public_headers(headers)
+    current = url
+    redirects = 0
+    while True:
+        if not _host_ok(current):
+            if redirects:
+                raise _Refused("refusing redirect off huggingface")
+            raise _Refused("refusing non-huggingface url")
+        response = get(current, headers=safe, stream=True, timeout=(15, 120), allow_redirects=False)
         status = int(getattr(response, "status_code", 0) or 0)
-        if status in {301, 302, 303, 307, 308}:
-            _close(response)
+        if status not in {301, 302, 303, 307, 308}:
+            return response
+        redirects += 1
+        location = _location(response)
+        _close(response)
+        if redirects > 3 or not location:
             raise _Refused("refusing redirect off huggingface")
-    return response
+        current = urljoin(current, location)
 
 
 def _chunks(response):

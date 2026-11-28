@@ -3,11 +3,19 @@
 
 ``install_default`` is not called at import or at bot startup. PR D / C wires it.
 The checker never reads a host runtime URL, never downloads, and never calls discovery.
+
+``checker_call`` and ``release_call`` are synchronous worker-thread APIs. PR D
+should hop them with ``asyncio.to_thread``. There is no ``acheck_call``.
+
+``assert_lock_path_unchanged`` and B1's ``acquire`` do not share one resolved
+path: B1 re-reads ``ECHE_GPU_LOCK`` on every call. The window is the pin check
+followed by that re-read.
 """
 
 from __future__ import annotations
 
 import os
+import stat
 import threading
 from contextlib import contextmanager
 
@@ -35,6 +43,14 @@ from core.runtime.residency import CHECKER_CTX, CHECKER_KV, GpuBudget, footprint
 from core.runtime.server import Launch, ServerManager
 
 _ALIAS = ALIAS
+# One successful verification for this process. Not written to disk.
+# The key is (path, size, mtime_ns, inode, device) for both pinned files.
+_verify_cache: dict = {"sig": None}
+
+
+def clear_verify_cache() -> None:
+    """Drop the in-process hash cache. Tests call this. It does not touch disk."""
+    _verify_cache["sig"] = None
 
 
 def idle_minutes() -> float:
@@ -109,9 +125,9 @@ class LlamaCheckerRuntime(CheckerRuntime):
         deadline = float(self.clock()) + max(0.0, timeout)
         ticket = None
         try:
-            self._verify()
             exe = self._exe()
             ticket = self._lock(timeout, deadline)
+            self._verify(deadline)
             with mutate():
                 endpoint = self._load_locked(exe, deadline)
             with self._mu:
@@ -155,6 +171,35 @@ class LlamaCheckerRuntime(CheckerRuntime):
         with self._mu:
             return int(self._calls)
 
+    def available(self) -> bool:
+        """Cheap presence check. Stat the pinned sizes, then the exe.
+
+        No hashing, no GPU lock, no launch. Never raises. A missing file, a
+        symlink, a size mismatch, or an exe ``validate_server_path`` rejects
+        is False.
+        """
+        try:
+            from core.runtime import checker_catalog as catalog
+            from core.runtime.config import find_server_exe, validate_server_path
+
+            folder = catalog.checker_dir()
+            expected = (
+                (catalog.WEIGHTS_NAME, int(catalog.WEIGHTS_BYTES)),
+                (catalog.MMPROJ_NAME, int(catalog.MMPROJ_BYTES)),
+            )
+            for name, size in expected:
+                path = folder / name
+                if path.is_symlink():
+                    return False
+                info = path.stat()
+                if not stat.S_ISREG(info.st_mode):
+                    return False
+                if int(info.st_size) != size:
+                    return False
+            return validate_server_path(find_server_exe(search_dirs=self.search_dirs)) is not None
+        except Exception:
+            return False
+
     def release_call(self) -> None:
         """Drop one ensure. The last call releases the SAFETY ticket and arms idle park."""
         with self._mu:
@@ -175,20 +220,43 @@ class LlamaCheckerRuntime(CheckerRuntime):
 
     @contextmanager
     def checker_call(self, timeout_s: float):
-        """``ensure``, yield the endpoint, then release the ticket on every exit."""
+        """Synchronous worker-thread API. ``ensure``, yield, then ``release_call``.
+
+        PR D hops this with ``asyncio.to_thread``. There is no ``acheck_call``.
+        Do not call it on the event-loop thread: ``ensure`` takes the GPU lock.
+        The pin check and B1's re-read of ``ECHE_GPU_LOCK`` have a tiny TOCTOU.
+        """
         endpoint = self.ensure(timeout_s=timeout_s)
         try:
             yield endpoint
         finally:
             self.release_call()
 
-    def _verify(self) -> None:
-        problems = list(verify_files(checker_dir()) or [])
-        if not problems:
+    def _verify(self, deadline: float) -> None:
+        """Stat first. Hash only when the signature is new, and only inside ``deadline``.
+
+        A failure is never cached. The cache lives in this process only.
+        """
+        if float(self.clock()) >= float(deadline):
+            raise CheckerUnsafe("checker-unfit")
+        sig = _pin_signature()
+        if sig is not None and sig == _verify_cache["sig"]:
             return
-        if any(str(item).startswith("wrong ") for item in problems):
-            raise CheckerUnsafe("checker-model-mismatch")
-        raise CheckerUnavailable("model missing")
+        problems = list(verify_files(checker_dir()) or [])
+        late = float(self.clock()) >= float(deadline)
+        if problems:
+            if any(str(item).startswith("wrong ") for item in problems):
+                raise CheckerUnsafe("checker-model-mismatch")
+            raise CheckerUnavailable("model missing")
+        if late:
+            raise CheckerUnsafe("checker-unfit")
+        if sig is None or _pin_signature() != sig:
+            # Missing files with an empty problem list are a patched verifier.
+            # A signature that moved during the hash is not a success.
+            if sig is not None:
+                raise CheckerUnsafe("checker-model-mismatch")
+            return
+        _verify_cache["sig"] = sig
 
     def _exe(self):
         from core.runtime.config import find_server_exe, validate_server_path
@@ -237,6 +305,7 @@ class LlamaCheckerRuntime(CheckerRuntime):
             mmproj=str(folder / MMPROJ_NAME),
             nbytes=int(needed),
             deadline=float(deadline),
+            before_popen=lambda: self._verify(deadline),
         )
         existing = self.manager.live(_ALIAS)
         if existing is not None:
@@ -394,6 +463,34 @@ def _on_loop_thread() -> bool:
     except RuntimeError:
         return False
     return True
+
+
+def _pin_signature():
+    """``None`` when either pinned file is missing, a symlink, or not a regular file."""
+    folder = checker_dir()
+    left = _file_signature(folder / WEIGHTS_NAME)
+    right = _file_signature(folder / MMPROJ_NAME)
+    if left is None or right is None:
+        return None
+    return (left, right)
+
+
+def _file_signature(path):
+    try:
+        if path.is_symlink():
+            return None
+        info = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return (
+        os.path.normcase(os.path.abspath(os.fspath(path))),
+        int(info.st_size),
+        int(getattr(info, "st_mtime_ns", int(info.st_mtime * 1_000_000_000))),
+        int(getattr(info, "st_ino", 0)),
+        int(getattr(info, "st_dev", 0)),
+    )
 
 
 def _stub_is_default() -> bool:

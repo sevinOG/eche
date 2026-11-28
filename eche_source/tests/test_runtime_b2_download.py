@@ -275,3 +275,208 @@ def test_release_redirect_is_refused(user_root):
     assert result.outcome == "refused"
     assert "redirect" in result.message
     assert session.calls[0][2]["allow_redirects"] is False
+
+
+def _zip_bytes(names, payloads=None):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for index, name in enumerate(names):
+            info = zipfile.ZipInfo(name)
+            if name == "link":
+                info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            payload = b"payload" if payloads is None else payloads[index]
+            archive.writestr(info, payload)
+    return buf.getvalue()
+
+
+def test_hf_cdn_redirects_are_followed_and_other_hosts_are_refused(user_root):
+    body = b"model-bytes"
+    for index, host in enumerate(("us.aws.cdn.hf.co", "cas-bridge.xethub.hf.co")):
+        session = Session([
+            Response(302, headers={"Location": f"https://{host}/blob"}),
+            Response(200, body),
+        ])
+        saved = download.download_model(
+            _confirm(body, filename=f"cdn-{index}.gguf"),
+            session=session,
+            clock=_clock,
+        )
+        assert saved.outcome == "saved", host
+        assert session.calls[1][0] == f"https://{host}/blob"
+        assert session.calls[0][2]["allow_redirects"] is False
+
+    session = Session([
+        Response(302, headers={"Location": "https://us.aws.cdn.hf.co/ranged"}),
+        Response(206, b"rest"),
+    ])
+    opened = download._open(
+        session,
+        "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/file.gguf",
+        {"Range": "bytes=4-", "Authorization": "Bearer secret-token"},
+    )
+    assert opened.status_code == 206
+    for call in session.calls:
+        assert call[1].get("Range") == "bytes=4-"
+        assert "Authorization" not in call[1]
+        assert "Bearer" not in str(call[1])
+        assert call[2]["allow_redirects"] is False
+
+    for location in (
+        "https://evil.example/x",
+        "https://huggingface.co.evil.example/x",
+        "https://hf.co.evil.example/x",
+        "http://huggingface.co/x",
+        "http://us.aws.cdn.hf.co/x",
+    ):
+        session = Session([
+            Response(302, headers={"Location": location}),
+            Response(200, body),
+        ])
+        refused = download.download_model(
+            _confirm(body, filename="bad.gguf"),
+            session=session,
+            clock=_clock,
+        )
+        assert refused.outcome == "refused", location
+        assert len(session.calls) == 1
+
+    hops = [Response(302, headers={"Location": f"https://us.aws.cdn.hf.co/h{i}"}) for i in range(4)]
+    session = Session(hops + [Response(200, body)])
+    fourth = download.download_model(_confirm(body, filename="fourth.gguf"), session=session, clock=_clock)
+    assert fourth.outcome == "refused"
+    assert len(session.calls) == 4
+
+    three = [Response(302, headers={"Location": f"https://cas-bridge.xethub.hf.co/ok{i}"}) for i in range(3)]
+    session = Session(three + [Response(200, body)])
+    followed = download.download_model(_confirm(body, filename="three.gguf"), session=session, clock=_clock)
+    assert followed.outcome == "saved"
+    assert len(session.calls) == 4
+
+
+def test_release_cdn_redirect_atomic_extract_and_caps(user_root, monkeypatch):
+    assert llama_release._EXTRACT_CAP_BYTES == 4 * 1024 * 1024 * 1024
+    assert llama_release._EXTRACT_CAP_ENTRIES == 20_000
+    folder = llama_release.install_dir(llama_release.VULKAN_ASSET)
+    good = _zip_bytes(["llama-server.exe"])
+    digest = hashlib.sha256(good).hexdigest()
+    monkeypatch.setitem(llama_release._ASSETS, llama_release.VULKAN_ASSET, ("vulkan", len(good), digest))
+    confirm = _release_confirm(size=len(good), sha256=digest)
+
+    for location in (
+        "https://evil.example/asset",
+        "http://release-assets.githubusercontent.com/asset",
+        "https://github.com.evil.example/asset",
+    ):
+        session = Session([Response(302, headers={"Location": location}), Response(200, good)])
+        refused = llama_release.download_release(
+            llama_release.VULKAN_ASSET, None, confirm, session=session, clock=_clock,
+        )
+        assert refused.outcome == "refused", location
+        assert len(session.calls) == 1
+        assert not folder.exists()
+
+    hops = [
+        Response(302, headers={"Location": f"https://release-assets.githubusercontent.com/h{i}"})
+        for i in range(4)
+    ]
+    session = Session(hops)
+    fourth = llama_release.download_release(
+        llama_release.VULKAN_ASSET, None, confirm, session=session, clock=_clock,
+    )
+    assert fourth.outcome == "refused"
+    assert len(session.calls) == 4
+
+    session = Session([Response(200, b"not-the-zip")])
+    failed = llama_release.download_release(
+        llama_release.VULKAN_ASSET, None, confirm, session=session, clock=_clock,
+    )
+    assert failed.outcome == "failed"
+    assert not folder.exists()
+    assert not any(path.name.endswith(".part") for path in (user_root / "llama.cpp").rglob("*"))
+
+    session = Session([
+        Response(302, headers={"Location": "https://release-assets.githubusercontent.com/asset"}),
+        Response(200, good),
+    ])
+    saved = llama_release.download_release(
+        llama_release.VULKAN_ASSET, None, confirm, session=session, clock=_clock,
+    )
+    assert saved.outcome == "saved"
+    assert (folder / "llama-server.exe").is_file()
+    assert session.calls[0][1] == {"User-Agent": "Eche"}
+    assert session.calls[1][1] == {"User-Agent": "Eche"}
+    assert session.calls[0][2]["allow_redirects"] is False
+
+    exe = folder / "llama-server.exe"
+    exe.write_bytes(b"leave-me")
+    again = Session([Response(200, good)])
+    repeat = llama_release.download_release(
+        llama_release.VULKAN_ASSET, None, confirm, session=again, clock=_clock,
+    )
+    assert repeat.outcome == "refused"
+    assert exe.read_bytes() == b"leave-me"
+    assert again.calls == []
+
+    import shutil
+    shutil.rmtree(folder)
+    real_write = llama_release._write_member
+
+    def boom(archive, info, root):
+        if str(info.filename).endswith("second.txt"):
+            raise OSError("disk full")
+        return real_write(archive, info, root)
+
+    monkeypatch.setattr(llama_release, "_write_member", boom)
+    broken = _zip_bytes(["llama-server.exe", "second.txt"])
+    broken_digest = hashlib.sha256(broken).hexdigest()
+    monkeypatch.setitem(
+        llama_release._ASSETS,
+        llama_release.VULKAN_ASSET,
+        ("vulkan", len(broken), broken_digest),
+    )
+    session = Session([Response(200, broken)])
+    mid = llama_release.download_release(
+        llama_release.VULKAN_ASSET,
+        None,
+        _release_confirm(size=len(broken), sha256=broken_digest),
+        session=session,
+        clock=_clock,
+    )
+    assert mid.outcome == "failed"
+    assert not folder.exists()
+    assert llama_release._complete(folder) is False
+    root = user_root / "llama.cpp"
+    assert not any(".extract-" in path.name or path.name.endswith(".part") for path in root.rglob("*"))
+
+    monkeypatch.setattr(llama_release, "_write_member", real_write)
+    monkeypatch.setattr(llama_release, "_EXTRACT_CAP_BYTES", 4)
+    tiny = _zip_bytes(["llama-server.exe"], [b"0123456789"])
+    tiny_digest = hashlib.sha256(tiny).hexdigest()
+    monkeypatch.setitem(llama_release._ASSETS, llama_release.VULKAN_ASSET, ("vulkan", len(tiny), tiny_digest))
+    session = Session([Response(200, tiny)])
+    bomb = llama_release.download_release(
+        llama_release.VULKAN_ASSET,
+        None,
+        _release_confirm(size=len(tiny), sha256=tiny_digest),
+        session=session,
+        clock=_clock,
+    )
+    assert bomb.outcome == "refused"
+    assert not folder.exists()
+    assert not any(".extract-" in path.name or path.name.endswith(".part") for path in root.rglob("*"))
+
+    monkeypatch.setattr(llama_release, "_EXTRACT_CAP_BYTES", 4 * 1024 * 1024 * 1024)
+    monkeypatch.setattr(llama_release, "_EXTRACT_CAP_ENTRIES", 1)
+    wide = _zip_bytes(["llama-server.exe", "extra.txt"])
+    wide_digest = hashlib.sha256(wide).hexdigest()
+    monkeypatch.setitem(llama_release._ASSETS, llama_release.VULKAN_ASSET, ("vulkan", len(wide), wide_digest))
+    session = Session([Response(200, wide)])
+    too_many = llama_release.download_release(
+        llama_release.VULKAN_ASSET,
+        None,
+        _release_confirm(size=len(wide), sha256=wide_digest),
+        session=session,
+        clock=_clock,
+    )
+    assert too_many.outcome == "refused"
+    assert not folder.exists()

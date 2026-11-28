@@ -133,6 +133,14 @@ def test_probe_flags_uses_the_import_time_popen_and_caches(tmp_path, monkeypatch
     assert first == ServerFlags(fa=True, fa_value=True, ctk=True, ctv=True, jinja=True, no_webui=True, reasoning=True)
 
 
+def test_reasoning_flag_is_its_own_token():
+    only = "--reasoning-format FORMAT\n--reasoning-budget N\n--jinja\n"
+    assert config._parse_help(only).reasoning is False
+    assert config._parse_help("--reasoning off\n").reasoning is True
+    assert config._parse_help("-rea, --reasoning [on|off]\n").reasoning is True
+    assert config._parse_help("note --reasoning=off\n").reasoning is True
+
+
 def test_catalog_is_the_chat_model_not_the_checker():
     model = catalog.chat_model()
     assert model["repo"] == "Qwen/Qwen3-8B-GGUF"

@@ -8,6 +8,7 @@ The first ``ServerManager`` registers the atexit hook.
 from __future__ import annotations
 
 import atexit
+import codecs
 import os
 import re
 import secrets
@@ -26,6 +27,17 @@ _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _OFFLOAD_LINE = re.compile(r"(?i)offloaded\s+(\d+)\s*/\s*(\d+)\s+layers(?:\s+to\s+gpu)?")
 _CPU_NOTICE = re.compile(
     r"(?i)(assigned to cpu|offload(?:ed|ing)? to cpu|not offloaded|could not offload|cpu offload)"
+)
+# A CPU vision projector is a degraded checker run. These are tolerant of the
+# b12628 wording the reviewer could not pin down, and they stay off the normal
+# "CPU_Mapped" / "CPU buffer size" / "CLIP using Vulkan0 backend" lines.
+_CPU_PROJECTOR = re.compile(
+    r"(?i)("
+    r"\busing cpu backend\b"
+    r"|fall(?:ing)?\s*back to cpu"
+    r"|\bclip\b[^\n]*\bcpu\b"
+    r"|\b(?:mmproj|projector|mtmd)\b[^\n]*\bcpu\b"
+    r")"
 )
 _BIND_RACE = re.compile(r"(?i)(address already in use|eaddrinuse)")
 _MANAGERS: "weakref.WeakSet[ServerManager]" = weakref.WeakSet()
@@ -61,6 +73,7 @@ class Launch:
     mmproj: str = ""
     nbytes: int = 0
     deadline: float = 0.0
+    before_popen: object = None
 
 
 def parse_offload(text: str) -> OffloadInfo:
@@ -69,8 +82,9 @@ def parse_offload(text: str) -> OffloadInfo:
     ``CPU_Mapped`` and ``CPU buffer size`` are normal on a full GPU load and
     are not treated as a CPU-offload notice.
     """
-    pairs = tuple((int(n), int(m)) for n, m in _OFFLOAD_LINE.findall(text or ""))
-    cpu = bool(_CPU_NOTICE.search(text or ""))
+    body = text or ""
+    pairs = tuple((int(n), int(m)) for n, m in _OFFLOAD_LINE.findall(body))
+    cpu = bool(_CPU_NOTICE.search(body) or _CPU_PROJECTOR.search(body))
     if not pairs:
         return OffloadInfo(False, pairs, cpu, False)
     good = any(n == m and n > 0 for n, m in pairs)
@@ -139,6 +153,7 @@ class ServerManager:
         self.bind_port = bind_port or ephemeral_port
         self.log_path = Path(log_path) if log_path is not None else None
         self.audit: list[dict] = []
+        self._audit_cap = 200
         self._servers: dict[str, ManagedServer] = {}
         self._secrets: set[str] = set()
         self._mu = threading.Lock()
@@ -391,6 +406,9 @@ class ServerManager:
         raise ValueError("ephemeral port unavailable")
 
     def _spawn(self, launch: Launch, argv: list[str], key: str, port: int) -> ManagedServer | None:
+        hook = getattr(launch, "before_popen", None)
+        if hook is not None:
+            hook()
         self._secrets.add(key)
         redacted = _redact_argv(argv, key)
         server = ManagedServer(
@@ -438,6 +456,15 @@ class ServerManager:
             server.eof.set()
 
     def _read_stream(self, server: ManagedServer, stream) -> None:
+        """Scrub complete lines so a key split across reads never reaches the log.
+
+        Bytes are decoded with an incremental UTF-8 decoder. A line that has
+        not ended yet stays in memory, including a key cut on a 4096-byte
+        boundary, and is scrubbed before it is written. The remainder is
+        scrubbed at EOF.
+        """
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        pending = ""
         while True:
             try:
                 chunk = stream.read(4096)
@@ -445,11 +472,35 @@ class ServerManager:
                 break
             if not chunk:
                 break
-            text = scrub(chunk.decode("utf-8", "replace"), self._secrets)
-            server.add_output(text)
-            self._write_log(text)
+            if isinstance(chunk, str):
+                pending += chunk
+            else:
+                pending += decoder.decode(chunk, False)
+            pending = self._emit_lines(server, pending)
+        pending += decoder.decode(b"", True)
+        if pending:
+            self._emit_text(server, pending)
+
+    def _emit_lines(self, server: ManagedServer, pending: str) -> str:
+        while True:
+            cut = pending.find("\n")
+            if cut < 0:
+                return pending
+            self._emit_text(server, pending[: cut + 1])
+            pending = pending[cut + 1 :]
+
+    def _emit_text(self, server: ManagedServer, text: str) -> None:
+        cleaned = scrub(text, self._secrets)
+        server.add_output(cleaned)
+        self._write_log(cleaned)
 
     def _wait_health(self, server: ManagedServer, deadline: float) -> str:
+        """Poll until 200, a hard failure, process exit, or the deadline.
+
+        llama-server answers 503 ``Loading model`` until the weights are ready.
+        Connection errors and 503 stay in this loop. Any other status is ``bad``
+        on the first sight of it.
+        """
         while True:
             proc = server.proc
             if proc is not None and proc.poll() is not None:
@@ -464,6 +515,12 @@ class ServerManager:
                 continue
             if code == 200:
                 return "ok"
+            if code == 503:
+                proc = server.proc
+                if proc is not None and proc.poll() is not None:
+                    return "exit"
+                self.sleep(0.01)
+                continue
             return "bad"
 
     def _health_code(self, server: ManagedServer, timeout: float):
@@ -498,6 +555,9 @@ class ServerManager:
         for key, value in fields.items():
             clean[str(key)] = scrub(str(value), self._secrets)
         self.audit.append(clean)
+        extra = len(self.audit) - int(self._audit_cap)
+        if extra > 0:
+            del self.audit[:extra]
 
     def _shutdown(self, proc) -> None:
         if proc is None:
@@ -576,19 +636,41 @@ def _popen_kwargs() -> dict:
     return kwargs
 
 
-def _default_http_get(url, headers, timeout):
+def loopback_session():
+    """A requests session that does not consult ``HTTP_PROXY`` or the environment.
+
+    Health and chat carry the per-launch bearer. A proxy would see that header
+    even when the URL is ``127.0.0.1``.
+    """
     import requests
 
+    session = requests.Session()
+    session.trust_env = False
+    session.proxies = {"http": None, "https": None}
+    return session
+
+
+def _default_http_get(url, headers, timeout):
     host = urlsplit(url).hostname
     if host != _HOST:
         raise RuntimeError("refusing non-loopback host")
-    response = requests.get(url, headers=headers, timeout=timeout, allow_redirects=False)
+    session = loopback_session()
     try:
-        return int(response.status_code)
+        response = session.get(
+            url,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+            proxies={"http": None, "https": None},
+        )
+        try:
+            return int(response.status_code)
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
     finally:
-        close = getattr(response, "close", None)
-        if callable(close):
-            close()
+        session.close()
 
 
 def _monotonic() -> float:

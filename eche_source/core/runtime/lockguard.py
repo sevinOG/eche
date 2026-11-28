@@ -33,7 +33,11 @@ def pinned_lock_path():
 
 
 def assert_lock_path_unchanged() -> None:
-    """Raise ``LockPathChanged`` when the env path no longer matches the pin."""
+    """Raise ``LockPathChanged`` when the env path no longer matches the pin.
+
+    There is a tiny TOCTOU between this check and ``gpu_lock.acquire``.
+    B1 re-reads ``ECHE_GPU_LOCK`` and resolves the path again on every call.
+    """
     from core.gpu_lock import lock_file_path
 
     current = os.path.normcase(os.path.abspath(os.fspath(lock_file_path())))
@@ -112,51 +116,63 @@ class hold_chat:
 
 
 class ahold_safety:
-    """``async with ahold_safety(...)``. The blocking acquire runs off the loop."""
+    """``async with ahold_safety(...)``. Delegates to ``gpu_lock.ahold`` after the pin check.
+
+    The pin check and B1's acquire do not share one resolved path. See
+    ``assert_lock_path_unchanged``.
+    """
 
     def __init__(self, model: str, wait_s: float):
         self.model = model
         self.wait_s = wait_s
         self.ticket = None
+        self._inner = None
 
     async def __aenter__(self):
-        import asyncio
+        assert_lock_path_unchanged()
+        from core.gpu_lock import SAFETY, ahold
 
-        self.ticket = await asyncio.to_thread(acquire_safety, self.model, self.wait_s)
+        self._inner = ahold(SAFETY, str(self.model or ""), self.wait_s)
+        self.ticket = await self._inner.__aenter__()
         return self.ticket
 
     async def __aexit__(self, exc_type, exc, tb):
-        ticket = self.ticket
+        inner = self._inner
+        self._inner = None
         self.ticket = None
-        if ticket is not None:
-            import asyncio
-
-            await asyncio.to_thread(release_ticket, ticket)
-        return False
+        if inner is None:
+            return False
+        return await inner.__aexit__(exc_type, exc, tb)
 
 
 class ahold_chat:
-    """``async with ahold_chat(...)``. The blocking acquire runs off the loop."""
+    """``async with ahold_chat(...)``. Delegates to ``gpu_lock.ahold`` after the pin check.
+
+    The pin check and B1's acquire do not share one resolved path. See
+    ``assert_lock_path_unchanged``.
+    """
 
     def __init__(self, model: str, wait_s: float):
         self.model = model
         self.wait_s = wait_s
         self.ticket = None
+        self._inner = None
 
     async def __aenter__(self):
-        import asyncio
+        assert_lock_path_unchanged()
+        from core.gpu_lock import CHAT, ahold
 
-        self.ticket = await asyncio.to_thread(acquire_chat, self.model, self.wait_s)
+        self._inner = ahold(CHAT, str(self.model or ""), self.wait_s)
+        self.ticket = await self._inner.__aenter__()
         return self.ticket
 
     async def __aexit__(self, exc_type, exc, tb):
-        ticket = self.ticket
+        inner = self._inner
+        self._inner = None
         self.ticket = None
-        if ticket is not None:
-            import asyncio
-
-            await asyncio.to_thread(release_ticket, ticket)
-        return False
+        if inner is None:
+            return False
+        return await inner.__aexit__(exc_type, exc, tb)
 
 
 def write_own_resident(models) -> None:
