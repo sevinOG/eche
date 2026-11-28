@@ -1,0 +1,638 @@
+# Written for Eche; design follows Waerhouse f8f1490. No Waerhouse imports.
+"""One loopback llama-server per model alias. This process stops only what it started.
+
+Importing this module does not spawn a process, open a log, or register atexit.
+The first ``ServerManager`` registers the atexit hook.
+"""
+
+from __future__ import annotations
+
+import atexit
+import os
+import re
+import secrets
+import subprocess
+import threading
+import weakref
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from core.debuglog import dprint
+
+_HOST = "127.0.0.1"
+_FORBIDDEN_PORTS = (11434, 8090)
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_OFFLOAD_LINE = re.compile(r"(?i)offloaded\s+(\d+)\s*/\s*(\d+)\s+layers(?:\s+to\s+gpu)?")
+_CPU_NOTICE = re.compile(
+    r"(?i)(assigned to cpu|offload(?:ed|ing)? to cpu|not offloaded|could not offload|cpu offload)"
+)
+_BIND_RACE = re.compile(r"(?i)(address already in use|eaddrinuse)")
+_MANAGERS: "weakref.WeakSet[ServerManager]" = weakref.WeakSet()
+_ATEXIT = False
+
+# b12628 load_tensors lines. Full offload is N/N with N > 0 and no CPU-offload notice.
+# Accepted samples (the summary line is required; the repeating-layer line is not enough):
+#   load_tensors: offloading 36 repeating layers to GPU
+#   load_tensors: offloading output layer to GPU
+#   load_tensors: offloaded 37/37 layers to GPU
+#   llama_model_load: offloaded 37/37 layers to GPU
+#   llm_load_tensors: offloaded 37/37 layers to GPU
+
+
+@dataclass(frozen=True)
+class OffloadInfo:
+    """What the startup log said about GPU offload. ``full`` is the only pass."""
+
+    full: bool
+    pairs: tuple[tuple[int, int], ...] = ()
+    cpu_notice: bool = False
+    decided: bool = False
+
+
+@dataclass
+class Launch:
+    """One start. ``kind`` is ``checker`` or ``chat``. The checker never retries FA/KV."""
+
+    alias: str
+    kind: str
+    exe: str
+    model: str
+    mmproj: str = ""
+    nbytes: int = 0
+    deadline: float = 0.0
+
+
+def parse_offload(text: str) -> OffloadInfo:
+    """Fail closed. Missing, partial, or a CPU-offload notice is not ``full``.
+
+    ``CPU_Mapped`` and ``CPU buffer size`` are normal on a full GPU load and
+    are not treated as a CPU-offload notice.
+    """
+    pairs = tuple((int(n), int(m)) for n, m in _OFFLOAD_LINE.findall(text or ""))
+    cpu = bool(_CPU_NOTICE.search(text or ""))
+    if not pairs:
+        return OffloadInfo(False, pairs, cpu, False)
+    good = any(n == m and n > 0 for n, m in pairs)
+    bad = any(n != m or n <= 0 or m <= 0 for n, m in pairs)
+    return OffloadInfo(bool(good and not bad and not cpu), pairs, cpu, True)
+
+
+def scrub(text: str, secrets_set) -> str:
+    """Replace every live API key with ``***``."""
+    out = str(text or "")
+    for secret in list(secrets_set or ()):
+        if secret:
+            out = out.replace(str(secret), "***")
+    return out
+
+
+class ManagedServer:
+    """A llama-server this process started. ``repr`` hides the API key."""
+
+    def __init__(self, alias: str, kind: str, port: int, api_key: str, proc, nbytes: int, since: float):
+        self.alias = str(alias)
+        self.kind = str(kind)
+        self.host = _HOST
+        self.port = int(port)
+        self.api_key = str(api_key)
+        self.proc = proc
+        self.nbytes = int(nbytes or 0)
+        self.since = float(since)
+        self.calls = 0
+        self.loading = True
+        self.stopped = False
+        self.argv_redacted: list[str] = []
+        self.offload = OffloadInfo(False)
+        self.eof = threading.Event()
+        self._chunks: list[str] = []
+        self._mu = threading.Lock()
+
+    def output(self) -> str:
+        with self._mu:
+            return "".join(self._chunks)
+
+    def add_output(self, text: str) -> None:
+        if not text:
+            return
+        with self._mu:
+            self._chunks.append(text)
+
+    def __repr__(self) -> str:
+        return (
+            f"ManagedServer(alias={self.alias!r}, host={self.host!r}, port={self.port!r}, "
+            f"api_key='***', kind={self.kind!r})"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+
+class ServerManager:
+    """Starts and stops llama-server children. Methods named ``*_locked`` do not take the gate."""
+
+    def __init__(self, *, popen=None, http_get=None, clock=None, sleep=None, bind_port=None, log_path=None):
+        self.popen = popen or subprocess.Popen
+        self.http_get = http_get or _default_http_get
+        self.clock = clock or _monotonic
+        self.sleep = sleep or _short_sleep
+        self.bind_port = bind_port or ephemeral_port
+        self.log_path = Path(log_path) if log_path is not None else None
+        self.audit: list[dict] = []
+        self._servers: dict[str, ManagedServer] = {}
+        self._secrets: set[str] = set()
+        self._mu = threading.Lock()
+        _remember(self)
+
+    def live(self, alias: str) -> ManagedServer | None:
+        server = self._servers.get(alias)
+        if server is None or server.stopped:
+            return None
+        proc = server.proc
+        if proc is not None and proc.poll() is not None:
+            return None
+        return server
+
+    def get(self, alias: str) -> ManagedServer | None:
+        return self._servers.get(alias)
+
+    def resident_rows(self):
+        """In-memory rows for servers this process has not stopped."""
+        from core.runtime.residency import Resident
+
+        rows = []
+        for server in self._servers.values():
+            if server.stopped:
+                continue
+            rows.append(Resident(
+                alias=server.alias,
+                nbytes=server.nbytes,
+                since=server.since,
+                started_here=True,
+                in_flight=server.calls > 0,
+                loading=bool(server.loading),
+                kind=server.kind,
+            ))
+        return rows
+
+    def publish_locked(self) -> None:
+        """Write our resident file from this thread. Refuses the event-loop thread."""
+        if _on_loop_thread():
+            raise RuntimeError("resident publish on the event loop")
+        from core.runtime.lockguard import write_own_resident
+
+        write_own_resident(self.resident_rows())
+
+    async def apublish_locked(self) -> None:
+        """Hop the atomic write off the loop. Caller already holds ``amutate``."""
+        import asyncio
+
+        from core.runtime.lockguard import write_own_resident
+
+        rows = self.resident_rows()
+        await asyncio.to_thread(write_own_resident, rows)
+
+    def launch_locked(self, launch: Launch) -> tuple[ManagedServer | None, str]:
+        """Spawn or reuse ``launch.alias``. Caller holds the residency gate.
+
+        Returns ``(server, status)`` with status ``ok``, ``exit``, ``timeout``, or ``bad``.
+        A bind race retries the port once. A chat start that dies with FA/KV flags
+        retries once with ``-fa auto`` and f16 KV. The checker never takes that retry.
+        """
+        existing = self.live(launch.alias)
+        if existing is not None:
+            return existing, "ok"
+        flag_retry = False
+        bind_retry = False
+        fa_mode = "on"
+        last: tuple[ManagedServer | None, str] = (None, "exit")
+        while True:
+            if self.clock() >= float(launch.deadline):
+                return last[0], "timeout"
+            try:
+                argv, key, port = self._argv(launch, fa_mode)
+            except ValueError:
+                return None, "exit"
+            server = self._spawn(launch, argv, key, port)
+            if server is None:
+                return None, "exit"
+            self._servers[launch.alias] = server
+            self._absorb(server)
+            status = self._wait_health(server, float(launch.deadline))
+            server.offload = parse_offload(server.output())
+            server.loading = False
+            text = server.output()
+            if status == "exit" and not bind_retry and (_BIND_RACE.search(text) or getattr(server.proc, "bind_failed", False)):
+                bind_retry = True
+                self._shutdown(server.proc)
+                server.stopped = True
+                self._note(event="llama-server-bind-retry", alias=launch.alias, port=port)
+                last = (server, "exit")
+                continue
+            if (
+                status == "exit"
+                and launch.kind == "chat"
+                and not flag_retry
+                and _uses_fa(argv)
+            ):
+                flag_retry = True
+                fa_mode = "auto"
+                self._shutdown(server.proc)
+                server.stopped = True
+                self._note(event="llama-server-retry", alias=launch.alias, port=port)
+                dprint(f"[runtime] llama-server-retry alias={launch.alias}")
+                last = (server, "exit")
+                continue
+            self._note(event="llama-server-start", alias=launch.alias, port=port, status=status, kind=launch.kind)
+            return server, status
+
+    def probe_health(self, server: ManagedServer, timeout: float = 1.0) -> str:
+        """One ``GET /health``. ``ok`` only on 200. Never raises."""
+        try:
+            if server.proc is not None and server.proc.poll() is not None:
+                return "exit"
+            code = self._health_code(server, timeout)
+        except Exception:
+            return "error"
+        if code == 200:
+            return "ok"
+        if code is None:
+            return "error"
+        return "bad"
+
+    def stop_locked(self, alias: str, reason: str) -> bool:
+        """Stop one server this process started. Idempotent. Does not take the gate."""
+        server = self._servers.get(str(alias))
+        if server is None or server.stopped:
+            return False
+        self._shutdown(server.proc)
+        server.stopped = True
+        server.loading = False
+        server.calls = 0
+        self._note(event="llama-server-stop", alias=server.alias, port=server.port, reason=str(reason or ""))
+        return True
+
+    def stop_idle_checker_locked(self) -> bool:
+        """Stop an idle checker. A loading or in-flight checker is left alone."""
+        for server in list(self._servers.values()):
+            if server.kind != "checker" or server.stopped:
+                continue
+            if server.loading or server.calls > 0:
+                return False
+            return self.stop_locked(server.alias, "preempt-idle")
+        return False
+
+    def add_call_locked(self, alias: str) -> None:
+        server = self._servers.get(alias)
+        if server is not None and not server.stopped:
+            server.calls += 1
+
+    def end_call_locked(self, alias: str) -> None:
+        server = self._servers.get(alias)
+        if server is not None and server.calls > 0:
+            server.calls -= 1
+
+    def stop_all(self, reason: str) -> None:
+        """Public stop of every server we started. Takes the gate exactly once."""
+        from core.runtime.residency import mutate
+
+        try:
+            with mutate():
+                for alias in list(self._servers):
+                    self.stop_locked(alias, reason)
+                try:
+                    self.publish_locked()
+                except Exception:
+                    dprint("[runtime] resident publish failed")
+        except Exception:
+            for server in list(self._servers.values()):
+                if not server.stopped:
+                    self._shutdown(server.proc)
+                    server.stopped = True
+
+    def diagnostics(self) -> dict:
+        """Status for tests and logs. The API key is always ``***``."""
+        rows = []
+        for server in self._servers.values():
+            rows.append({
+                "alias": server.alias,
+                "host": _HOST,
+                "port": server.port,
+                "kind": server.kind,
+                "loading": server.loading,
+                "inflight": server.calls,
+                "stopped": server.stopped,
+                "api_key": "***",
+                "argv": list(server.argv_redacted),
+            })
+        return {"servers": rows, "audit": [dict(item) for item in self.audit]}
+
+    def __repr__(self) -> str:
+        names = [server.alias for server in self._servers.values()]
+        return f"ServerManager(servers={names!r})"
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+    def _argv(self, launch: Launch, fa_mode: str) -> tuple[list[str], str, int]:
+        from core.runtime.config import RuntimeConfig, chat_ctx, probe_flags, validate_server_path
+
+        exe = str(validate_server_path(launch.exe))
+        port = self._port()
+        key = secrets.token_urlsafe(24)
+        ctx = 4096 if launch.kind == "checker" else int(chat_ctx())
+        flags = probe_flags(exe)
+        cfg = RuntimeConfig.load()
+        argv = [
+            exe,
+            "-m", str(launch.model),
+            "--alias", str(launch.alias),
+            "--host", _HOST,
+            "--port", str(port),
+            "--api-key", key,
+            "-ngl", str(int(cfg.ngl)),
+            "-c", str(ctx),
+            "--parallel", str(int(cfg.parallel)),
+        ]
+        if launch.mmproj:
+            argv[3:3] = ["--mmproj", str(launch.mmproj)]
+        if launch.kind == "checker":
+            argv.append("--no-mmap")
+        else:
+            self._chat_flags(argv, flags, fa_mode)
+        if flags.jinja:
+            argv.append("--jinja")
+        if flags.no_webui:
+            argv.append("--no-webui")
+        if flags.reasoning:
+            argv.extend(["--reasoning", "off"])
+        if "--no-kv-offload" in argv or "--no-mmproj-offload" in argv:
+            raise ValueError("refusing a degraded offload flag")
+        if _HOST != "127.0.0.1" or "--host" not in argv:
+            raise ValueError("refusing a non-loopback host")
+        return argv, key, port
+
+    def _chat_flags(self, argv: list[str], flags, fa_mode: str) -> None:
+        kv = "q8_0" if fa_mode == "on" and flags.fa else "f16"
+        if fa_mode == "auto":
+            kv = "f16"
+        if flags.fa:
+            argv.extend(["-fa", "auto" if fa_mode == "auto" else "on"])
+        if flags.ctk:
+            argv.extend(["-ctk", kv])
+        if flags.ctv:
+            argv.extend(["-ctv", kv])
+
+    def _port(self) -> int:
+        for _attempt in range(2):
+            port = int(self.bind_port())
+            if port not in _FORBIDDEN_PORTS and port > 0:
+                return port
+        raise ValueError("ephemeral port unavailable")
+
+    def _spawn(self, launch: Launch, argv: list[str], key: str, port: int) -> ManagedServer | None:
+        self._secrets.add(key)
+        redacted = _redact_argv(argv, key)
+        server = ManagedServer(
+            alias=launch.alias,
+            kind=launch.kind,
+            port=port,
+            api_key=key,
+            proc=None,
+            nbytes=launch.nbytes,
+            since=float(self.clock()),
+        )
+        server.argv_redacted = redacted
+        dprint("[runtime] argv " + " ".join(redacted))
+        kwargs = _popen_kwargs()
+        try:
+            proc = self.popen(list(argv), **kwargs)
+        except Exception:
+            dprint(f"[runtime] llama-server-spawn-failed alias={launch.alias}")
+            return None
+        server.proc = proc
+        return server
+
+    def _absorb(self, server: ManagedServer) -> None:
+        stream = getattr(server.proc, "stdout", None)
+        if stream is None:
+            server.eof.set()
+            return
+        if getattr(stream, "preloaded", False):
+            self._read_stream(server, stream)
+            server.eof.set()
+            return
+        thread = threading.Thread(
+            target=self._read_thread,
+            args=(server, stream),
+            name="eche-llama-log",
+            daemon=True,
+        )
+        thread.start()
+        server.eof.wait(0.05)
+
+    def _read_thread(self, server: ManagedServer, stream) -> None:
+        try:
+            self._read_stream(server, stream)
+        finally:
+            server.eof.set()
+
+    def _read_stream(self, server: ManagedServer, stream) -> None:
+        while True:
+            try:
+                chunk = stream.read(4096)
+            except Exception:
+                break
+            if not chunk:
+                break
+            text = scrub(chunk.decode("utf-8", "replace"), self._secrets)
+            server.add_output(text)
+            self._write_log(text)
+
+    def _wait_health(self, server: ManagedServer, deadline: float) -> str:
+        while True:
+            proc = server.proc
+            if proc is not None and proc.poll() is not None:
+                return "exit"
+            now = float(self.clock())
+            if now >= deadline:
+                return "timeout"
+            try:
+                code = self._health_code(server, min(1.0, max(0.01, deadline - now)))
+            except Exception:
+                self.sleep(0.01)
+                continue
+            if code == 200:
+                return "ok"
+            return "bad"
+
+    def _health_code(self, server: ManagedServer, timeout: float):
+        url = f"http://{_HOST}:{int(server.port)}/health"
+        host = urlsplit(url).hostname
+        if host != _HOST:
+            raise RuntimeError("refusing non-loopback host")
+        headers = {"Authorization": f"Bearer {server.api_key}"}
+        return int(self.http_get(url, headers, timeout))
+
+    def _write_log(self, text: str) -> None:
+        cleaned = scrub(text, self._secrets)
+        if not cleaned:
+            return
+        path = self._log_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(cleaned)
+        except OSError:
+            dprint("[runtime] llama-server log write failed")
+
+    def _log_path(self) -> Path:
+        if self.log_path is not None:
+            return self.log_path
+        from core.paths import user_dir
+
+        return Path(user_dir()) / "logs" / "llama-server.log"
+
+    def _note(self, **fields) -> None:
+        clean = {}
+        for key, value in fields.items():
+            clean[str(key)] = scrub(str(value), self._secrets)
+        self.audit.append(clean)
+
+    def _shutdown(self, proc) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is not None:
+                return
+        except Exception:
+            return
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=0.05)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=0.05)
+            except Exception:
+                pass
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def ephemeral_port() -> int:
+    """Bind ``127.0.0.1:0``, read the port, and close. One retry lives with the caller."""
+    import socket
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((_HOST, 0))
+        return int(sock.getsockname()[1])
+    finally:
+        sock.close()
+
+
+def _redact_argv(argv, key: str) -> list[str]:
+    redacted = []
+    skip = False
+    for item in argv:
+        if skip:
+            redacted.append("***")
+            skip = False
+            continue
+        if item == "--api-key":
+            redacted.append(item)
+            skip = True
+            continue
+        text = scrub(str(item), [key])
+        redacted.append(text)
+    return redacted
+
+
+def _uses_fa(argv) -> bool:
+    return any(item in {"-fa", "-ctk", "-ctv"} for item in argv)
+
+
+def _popen_kwargs() -> dict:
+    kwargs = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "creationflags": _CREATE_NO_WINDOW,
+    }
+    if os.name == "nt":
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        kwargs["startupinfo"] = startup
+    return kwargs
+
+
+def _default_http_get(url, headers, timeout):
+    import requests
+
+    host = urlsplit(url).hostname
+    if host != _HOST:
+        raise RuntimeError("refusing non-loopback host")
+    response = requests.get(url, headers=headers, timeout=timeout, allow_redirects=False)
+    try:
+        return int(response.status_code)
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+
+
+def _monotonic() -> float:
+    import time
+
+    return time.monotonic()
+
+
+def _short_sleep(seconds: float) -> None:
+    import time
+
+    time.sleep(0.01 if seconds > 0 else 0)
+
+
+def _on_loop_thread() -> bool:
+    import asyncio
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _remember(manager: ServerManager) -> None:
+    global _ATEXIT
+    _MANAGERS.add(manager)
+    if not _ATEXIT:
+        atexit.register(_stop_ours)
+        _ATEXIT = True
+
+
+def _stop_ours() -> None:
+    """atexit: stop servers this process started. Foreign servers are not in the set."""
+    for manager in list(_MANAGERS):
+        try:
+            manager.stop_all("atexit")
+        except Exception:
+            dprint("[runtime] atexit stop failed")
+
+
+def reset_for_tests() -> None:
+    """Drop managers so a later test does not stop another test's fakes at process exit."""
+    for manager in list(_MANAGERS):
+        for server in list(manager._servers.values()):
+            server.stopped = True
+        _MANAGERS.discard(manager)

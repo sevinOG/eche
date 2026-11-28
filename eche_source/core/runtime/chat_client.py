@@ -1,0 +1,177 @@
+# Written for Eche; design follows Waerhouse f8f1490. No Waerhouse imports.
+"""Chat completions against a llama-server this process started.
+
+Load and evict go through ``mutate`` / ``amutate`` and ``fits_view``. The CHAT
+lock is held only while a completion is in flight, never while the model is warm.
+This module does not edit the queue or the Discord client.
+"""
+
+from __future__ import annotations
+
+import json
+from urllib.parse import urlsplit
+
+from core.debuglog import dprint
+from core.runtime.lockguard import hold_chat, read_other_residents
+from core.runtime.residency import GpuBudget, amutate, mutate
+from core.runtime.server import Launch, ServerManager
+
+_HOST = "127.0.0.1"
+
+
+class ChatError(RuntimeError):
+    """A chat load or call failed. This is not a checker decision."""
+
+
+class ChatHandle:
+    """One chat alias on a shared ``ServerManager``."""
+
+    def __init__(self, manager: ServerManager, alias: str, exe: str, model: str, *, mmproj: str = "", nbytes: int = 0, http_post=None, timeout_s: float = 60.0):
+        self.manager = manager
+        self.alias = str(alias)
+        self.exe = str(exe)
+        self.model = str(model)
+        self.mmproj = str(mmproj or "")
+        self.nbytes = int(nbytes or 0)
+        self.http_post = http_post
+        self.timeout_s = float(timeout_s)
+
+    def prepare(self):
+        """Load on this thread. Refuses the event-loop thread."""
+        if _on_loop_thread():
+            raise ChatError("prepare must run off the event loop")
+        with mutate():
+            server = self._prepare_locked(float(self.manager.clock()) + 60.0)
+            self.manager.publish_locked()
+            return server
+
+    async def aprepare(self):
+        """Load on the loop. The resident write hops to a worker."""
+        async with amutate():
+            server = self._prepare_locked(float(self.manager.clock()) + 60.0)
+            await self.manager.apublish_locked()
+            return server
+
+    def complete(self, messages, timeout_s: float | None = None):
+        """Stop an idle checker, then hold CHAT only around the HTTP call."""
+        timeout = self.timeout_s if timeout_s is None else float(timeout_s)
+        with mutate():
+            self.manager.stop_idle_checker_locked()
+        server = self.manager.live(self.alias)
+        if server is None:
+            raise ChatError("chat server is not running")
+        with hold_chat(self.alias, timeout):
+            with mutate():
+                self.manager.add_call_locked(self.alias)
+                self.manager.publish_locked()
+            try:
+                return post_chat(
+                    server,
+                    messages,
+                    timeout_s=timeout,
+                    http_post=self.http_post,
+                )
+            finally:
+                with mutate():
+                    self.manager.end_call_locked(self.alias)
+                    self.manager.publish_locked()
+
+    def _prepare_locked(self, deadline: float):
+        """Caller holds the residency gate. Does not take it again and does not publish."""
+        existing = self.manager.live(self.alias)
+        if existing is not None:
+            return existing
+        self.manager.stop_idle_checker_locked()
+        view = read_other_residents()
+        if view is None or view.unknown:
+            raise ChatError("resident view unknown")
+        own = [int(row.nbytes) for row in self.manager.resident_rows() if row.alias != self.alias]
+        budget = GpuBudget.from_env()
+        if not budget.fits_view(self.nbytes, own, view):
+            raise ChatError("does not fit")
+        from core.runtime.config import validate_server_path
+
+        try:
+            exe = str(validate_server_path(self.exe))
+        except (ValueError, OSError) as exc:
+            raise ChatError("llama-server not found") from exc
+        launch = Launch(
+            alias=self.alias,
+            kind="chat",
+            exe=exe,
+            model=self.model,
+            mmproj=self.mmproj,
+            nbytes=self.nbytes,
+            deadline=float(deadline),
+        )
+        server, status = self.manager.launch_locked(launch)
+        if status != "ok" or server is None:
+            if server is not None:
+                self.manager.stop_locked(self.alias, "chat-start")
+            raise ChatError("llama-server failed to start")
+        dprint(f"[runtime] chat-ready alias={self.alias} port={server.port}")
+        return server
+
+
+def post_chat(server, messages, *, timeout_s: float = 60.0, http_post=None):
+    """``POST /v1/chat/completions`` on loopback with the bearer token.
+
+    The body turns thinking off. Message text is not logged.
+    """
+    url = f"http://{_HOST}:{int(server.port)}/v1/chat/completions"
+    host = urlsplit(url).hostname
+    if host != _HOST:
+        raise ChatError("refusing non-loopback url")
+    payload = {
+        "model": server.alias,
+        "messages": list(messages or []),
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    headers = {
+        "Authorization": f"Bearer {server.api_key}",
+        "Content-Type": "application/json",
+    }
+    sender = http_post or _default_post
+    try:
+        return sender(url, headers, payload, float(timeout_s))
+    except ChatError:
+        raise
+    except Exception as exc:
+        raise ChatError("chat request failed") from None
+
+
+def assert_loopback(url: str) -> str:
+    """Return ``url`` when its host is ``127.0.0.1``. Otherwise raise ``ChatError``."""
+    host = urlsplit(str(url or "")).hostname
+    if host != _HOST:
+        raise ChatError("refusing non-loopback url")
+    return str(url)
+
+
+def _default_post(url, headers, payload, timeout):
+    import requests
+
+    assert_loopback(url)
+    response = requests.post(
+        url,
+        headers=headers,
+        data=json.dumps(payload),
+        timeout=timeout,
+        allow_redirects=False,
+    )
+    try:
+        return {"status": int(response.status_code)}
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+
+
+def _on_loop_thread() -> bool:
+    import asyncio
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
