@@ -124,3 +124,134 @@ class FakeLockBackend:
             if self.held:
                 self._epoch += 1
             self.held = False
+
+
+class PreloadedStream:
+    """Stdout that already holds the child's text. ``preloaded`` skips the reader thread."""
+
+    def __init__(self, data: bytes):
+        self._data = bytes(data or b"")
+        self._pos = 0
+        self.preloaded = True
+
+    def read(self, n: int = 4096) -> bytes:
+        if self._pos >= len(self._data):
+            return b""
+        chunk = self._data[self._pos:self._pos + int(n)]
+        self._pos += len(chunk)
+        return chunk
+
+    def close(self) -> None:
+        self._pos = len(self._data)
+
+
+class FakeLlamaProcess:
+    """Stand-in for ``subprocess.Popen``. No real process is created."""
+
+    def __init__(self, *, pid: int = 4242, stdout: bytes = b"", alive: bool = True, echo_key: bool = False):
+        self.pid = int(pid)
+        self.returncode = None if alive else 1
+        self.stdout = PreloadedStream(stdout)
+        self.args: list[str] = []
+        self.terminated = False
+        self.killed = False
+        self.bind_failed = False
+        self.echo_key = bool(echo_key)
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if self.returncode is None:
+            self.returncode = 1
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            import subprocess
+
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        return self.returncode
+
+
+_DEFAULT_LOG = (
+    b"load_tensors: offloading 36 repeating layers to GPU\n"
+    b"load_tensors: offloading output layer to GPU\n"
+    b"load_tensors: offloaded 37/37 layers to GPU\n"
+)
+
+
+class ScriptedPopen:
+    """Records argv. Each call consumes one scripted process, or a live default.
+
+    The default log is a full GPU offload, and the child's stdout echoes the
+    per-launch key so tests can prove the log scrubber removed it.
+    """
+
+    def __init__(self):
+        self.calls: list[list[str]] = []
+        self.procs: list[FakeLlamaProcess] = []
+        self.script: list[dict] = []
+        self._mu = threading.Lock()
+
+    def add(self, *, stdout: bytes = _DEFAULT_LOG, alive: bool = True, echo_key: bool = True, pid: int | None = None) -> None:
+        self.script.append({
+            "stdout": stdout,
+            "alive": alive,
+            "echo_key": echo_key,
+            "pid": pid,
+        })
+
+    def __call__(self, argv, **kwargs):
+        with self._mu:
+            args = [str(item) for item in argv]
+            self.calls.append(args)
+            spec = self.script.pop(0) if self.script else {
+                "stdout": _DEFAULT_LOG,
+                "alive": True,
+                "echo_key": True,
+            }
+            text = bytes(spec.get("stdout") or b"")
+            if spec.get("echo_key"):
+                key = ""
+                if "--api-key" in args:
+                    key = args[args.index("--api-key") + 1]
+                text += f"\nargv --api-key {key}\n".encode()
+            proc = FakeLlamaProcess(
+                pid=int(spec.get("pid") or (45000 + len(self.procs))),
+                stdout=text,
+                alive=bool(spec.get("alive", True)),
+                echo_key=bool(spec.get("echo_key")),
+            )
+            proc.args = args
+            self.procs.append(proc)
+            return proc
+
+
+class ScriptedHTTP:
+    """Health and POST stand-in. A sticky result is reused; otherwise the script, else 200."""
+
+    def __init__(self):
+        self.calls: list[tuple] = []
+        self.script: list = []
+        self.sticky = None
+        self._mu = threading.Lock()
+
+    def __call__(self, url, headers, timeout):
+        with self._mu:
+            self.calls.append((str(url), dict(headers or {}), timeout))
+            if self.sticky is not None:
+                item = self.sticky
+            elif self.script:
+                item = self.script.pop(0)
+            else:
+                item = 200
+        if isinstance(item, BaseException):
+            raise item
+        if callable(item):
+            return item(url, headers, timeout)
+        return item
