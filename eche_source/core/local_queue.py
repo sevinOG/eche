@@ -962,29 +962,16 @@ class LocalQueue:
             self._clear_notice()
 
     def _plan_llama(self, needed, job: _Job, rows, uses, view, budget):
-        """Plan a llama swap that keeps both ``resident_key`` and ``chat.alias``.
+        """Plan a llama swap that keeps ``chat.alias``.
 
-        The planner keeps one string. ``resident_key`` is that identity. When
-        it is not the launched server, a plan that would stop ``chat.alias``
-        is redone with the alias kept.
+        That alias is the server this job launches. ``resident_key`` stays a
+        label on the job for status and logs.
         """
-        from core.runtime.swap import SwapPlan, plan_llama_job
+        from core.runtime.swap import plan_llama_job
 
         chat = getattr(job, "chat", None)
         alias = str(getattr(chat, "alias", "") or "")
-        key = str(job.resident_key or alias or job.model)
-        plan = plan_llama_job(needed, rows, uses, view, budget, keep_alias=key)
-        if not alias or alias == key:
-            return plan
-        if not any(item.kind == "chat" and item.key == alias for item in plan.victims):
-            return plan
-        replanned = plan_llama_job(needed, rows, uses, view, budget, keep_alias=alias)
-        victims = tuple(item for item in replanned.victims if item.key != key)
-        if len(victims) == len(tuple(replanned.victims)):
-            return replanned
-        if replanned.fits_now:
-            return replanned
-        return SwapPlan(False, (), replanned.blocked or "no-room")
+        return plan_llama_job(needed, rows, uses, view, budget, keep_alias=alias)
 
     def _end_marked(self, job: _Job) -> None:
         """Drop one in-flight mark. Synchronous, so cancellation cannot skip it."""
