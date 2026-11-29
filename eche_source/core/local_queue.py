@@ -1,36 +1,50 @@
+# Written for Eche; design follows Waerhouse f8f1490. No Waerhouse imports.
 # core/local_queue.py
-# One queue for Eche's local Ollama calls (the GPU is shared).
+# One queue for Eche's local model calls (the GPU is shared).
 #
 # A slim, in-process take on Waerhouse's GpuScheduler, for Eche only:
 #   * one asyncio worker runs local model jobs one at a time, oldest first;
 #   * before a job, /api/ps says what is loaded. Models THIS queue ran are
 #     evicted least-recently-used until the new one fits the VRAM budget
 #     (unknown size = does not fit), each unload is keep_alive 0 and is checked
-#     gone in /api/ps. Models other programs loaded (Waerhouse, Eche's own
-#     child-safety checker, which stays outside this queue) are counted, never
-#     unloaded;
+#     gone in /api/ps. Models other programs loaded are counted, never unloaded;
+#   * a llama.cpp job shares that worker. It takes the cross-process GPU lock,
+#     then one residency amutate section (fit, evict, launch, publish), then
+#     runs the call, then releases the lock. The image checker is never queued;
 #   * a later job for a model that is already loaded may go first, at most
 #     MAX_BYPASS times / BATCH_WAIT_S for the job it passes, so nothing starves;
-#   * every wait is bounded: QUEUE_TIMEOUT_S in line, the job's run limit once
+#   * every wait is bounded: QUEUE_TIMEOUT_S in line, LOCK_WAIT_S on the GPU
+#     lock, FIT_WAIT_S when a checker is loading, the job's run limit once
 #     started, UNLOAD_TIMEOUT_S per unload. Nobody waits forever;
 #   * a "gpu_queue" GUI event and short [gpu] log lines say what it is doing.
+#     Logs name aliases, ports, byte counts, durations, and reason codes.
 #
 # Remote API calls never come here: callers only queue a call whose URL is this
-# PC. If the queue itself breaks (a bug, another event loop, an unload that
-# never finishes) the job runs directly, as it did before this queue; a full
-# queue or a job past its run limit fails clearly instead (QueueBusy /
-# QueueTimeout). An exception from the job itself is passed through unchanged.
+# PC. ECHE_LOCAL_QUEUE=off (or 0/false/no) keeps the old meaning for chat: the
+# call runs directly, with no queue and no GPU lock. The image checker still
+# takes the SAFETY lock on its own.
+#
+# ECHE_RUNTIME_URL set means the host owns the GPU. The worker stays FIFO and
+# does not take the lock, read residency, start, stop, or evict anything.
+#
+# If the queue itself breaks (a bug, another event loop, an unload that never
+# finishes) an Ollama job still runs directly when nothing is managed here
+# (no llama-server this process started, no checker resident). A llama.cpp job
+# never takes that direct path. A full queue, a GPU-lock timeout, a preempt
+# that outwaits LOCK_WAIT_S, or unknown residency fails clearly (QueueBusy or
+# a subclass). An exception from the job itself is passed through unchanged.
+#
+# The lock is held only while a job is in flight (prepare through reply). A
+# warm model and a parked checker hold nothing. preempt-requested retries the
+# lock with a short wait so the shared lock pool is not hogged, and the job
+# stays queued. It is never run directly and never dropped on the floor.
 #
 # Whisper runs on the CPU and is not queued here (core/watch_listen keeps it to
 # one transcription at a time).
 #
-# Later, not now: sharing the card with Waerhouse properly needs a cross-process
-# lock both apps take around a local model call (e.g. a lock file or named
-# mutex beside both data folders, holding pid + model + since), plus agreeing
-# not to unload each other's models while that lock is held. Today each app
-# only knows its own jobs.
-#
-# Settings (env): ECHE_LOCAL_QUEUE=off, ECHE_GPU_VRAM_GB (24), ECHE_GPU_RESERVE_GB (4).
+# Settings (env): ECHE_LOCAL_QUEUE=off, ECHE_RUNTIME_URL (host-owned GPU),
+# ECHE_GPU_VRAM_GB (24), ECHE_GPU_RESERVE_GB (4, the Ollama budget),
+# ECHE_LLAMA_RESERVE_GB (1.5, the llama.cpp budget). No new settings keys.
 
 from __future__ import annotations
 
@@ -57,26 +71,64 @@ UNLOAD_POLL_S = 0.5
 PS_TIMEOUT_S = 2.0
 # Hard caps on each bookkeeping call, enforced with asyncio.wait_for on top of aiohttp's own
 # timeout (live 2026-11-25 16:04 ET: the loop froze inside /api/ps). A slow or failed call
-# skips the budget work and the job runs anyway.
+# skips the budget work and the job runs anyway when nothing is managed here.
 PS_CALL_TIMEOUT_S = 3.0
 UNLOAD_CALL_TIMEOUT_S = 12.0
 PREPARE_TIMEOUT_S = 75.0
 MAX_BYPASS = 3
 BATCH_WAIT_S = 30.0
 MAX_QUEUED = 32
+LOCK_WAIT_S = 45.0
+PREEMPT_ATTEMPT_S = 2.0
+PREEMPT_YIELD_S = 1.0
+FIT_WAIT_S = 30.0
 _LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+_PRIORITIES = ("chat", "media")
 
 
 class QueueBusy(RuntimeError):
-    """Waited too long in line. The call fails clearly."""
+    """Waited too long in line, or the GPU could not be taken. The call fails clearly."""
 
 
 class QueueTimeout(RuntimeError):
     """The job ran past its limit. The call fails clearly."""
 
 
+class GpuBusy(QueueBusy):
+    """The GPU lock or the fit check refused the job. Never run directly."""
+
+    def __init__(self, code: str = "no-room"):
+        from core.runtime.messages import plain_message
+
+        self.code = str(code or "no-room")
+        self.plain = plain_message(self.code)
+        super().__init__(self.plain)
+
+
+class ResidencyUnknown(QueueBusy):
+    """Residency could not be read. Nothing was swapped."""
+
+    def __init__(self, code: str = "residency-unknown"):
+        from core.runtime.messages import plain_message
+
+        self.code = str(code or "residency-unknown")
+        self.plain = plain_message(self.code)
+        super().__init__(self.plain)
+
+
+class RuntimeLoadFailed(QueueBusy):
+    """A llama.cpp load failed or no longer fits. The job function is not called."""
+
+    def __init__(self, code: str = "llama-load-failed"):
+        from core.runtime.messages import plain_message
+
+        self.code = str(code or "llama-load-failed")
+        self.plain = plain_message(self.code)
+        super().__init__(self.plain)
+
+
 class _QueueBroken(RuntimeError):
-    """The queue machinery failed. The caller runs the job directly."""
+    """The queue machinery failed. An unmanaged Ollama job runs directly."""
 
 
 # --- sizes and the budget (pure) ---------------------------------------------------------------
@@ -158,6 +210,11 @@ class _Job:
     started: asyncio.Event = field(default_factory=asyncio.Event)
     future: asyncio.Future | None = None
     cancelled: bool = False
+    engine: str = "ollama"
+    footprint_bytes: int | None = None
+    resident_key: str | None = None
+    priority: str = "chat"
+    chat: object = None
 
 
 def is_local(url: str) -> bool:
@@ -182,6 +239,10 @@ def base_of(url: str) -> str:
     return f"{parts.scheme or 'http'}://{host}:{parts.port or 11434}"
 
 
+def _host_owned() -> bool:
+    return bool((os.environ.get("ECHE_RUNTIME_URL") or "").strip())
+
+
 class LocalQueue:
     def __init__(self):
         self._queue: list[_Job] = []
@@ -199,22 +260,44 @@ class LocalQueue:
         self.unload_poll = UNLOAD_POLL_S
         self.max_bypass = MAX_BYPASS
         self.batch_wait = BATCH_WAIT_S
+        self.lock_wait_s = LOCK_WAIT_S
+        self.preempt_attempt_s = PREEMPT_ATTEMPT_S
+        self.preempt_yield_s = PREEMPT_YIELD_S
+        self.fit_wait_s = FIT_WAIT_S
+        self.prepare_timeout = PREPARE_TIMEOUT_S
+        self.clock = time.monotonic
+        self.notice: str | None = None
+        self.residency_unknown = False
+        self._inflight = 0
+        self._yield_wait = 0.0
+        self._bound_manager = None
         self.listeners: list[Callable[[dict], None]] = []
         # I/O seams (tests replace these): base -> [(name, size_vram|None)] or None; base,name -> None;
-        # base,name -> weight bytes or None.
+        # base,name -> weight bytes or None. None from ps is unknown. [] is a daemon with nothing loaded.
         self.ps = _http_ps
         self.unload = _http_unload
         self.tag_size = _http_tag_size
 
+    @property
+    def inflight(self) -> int:
+        return int(self._inflight)
+
     # -- public --------------------------------------------------------------------------------
 
     async def run(self, model: str, fn: Callable[[], Awaitable], *, base: str, label: str = "chat",
-                  run_timeout: float = RUN_TIMEOUT_S):
+                  run_timeout: float = RUN_TIMEOUT_S, engine: str = "ollama", footprint_bytes=None,
+                  resident_key: str | None = None, priority: str = "chat", chat=None):
         """Run `fn()` (a coroutine factory) when the GPU is free for `model`.
 
-        QueueBusy / QueueTimeout fail clearly; a broken queue runs `fn()` directly; fn's own errors pass through."""
+        QueueBusy / QueueTimeout fail clearly. A broken queue runs an unmanaged Ollama
+        `fn()` directly. A llama.cpp job never runs directly. fn's own errors pass through."""
+        engine, priority, model, footprint_bytes, resident_key = self._checked(
+            model, engine, footprint_bytes, resident_key, priority, chat,
+        )
         try:
-            job = self._enqueue(model, fn, base, label, run_timeout)
+            job = self._enqueue(
+                model, fn, base, label, run_timeout, engine, footprint_bytes, resident_key, priority, chat,
+            )
         except _QueueBroken as exc:
             dprint(f"[gpu] queue unavailable ({exc}); running {label} directly")
             return await fn()
@@ -230,7 +313,7 @@ class LocalQueue:
             self._drop(job)
             raise
         # Started: the worker enforces the run limit; this is only a backstop so nobody hangs.
-        backstop = job.run_timeout + self.unload_timeout * 4 + 10
+        backstop = job.run_timeout + self.unload_timeout * 4 + self.lock_wait_s + self.fit_wait_s + 10
         try:
             outcome = await asyncio.wait_for(asyncio.shield(job.future), backstop)
         except asyncio.TimeoutError:
@@ -242,20 +325,74 @@ class LocalQueue:
             raise value
         if kind == "timeout":
             raise QueueTimeout(f"{label} ran past {job.run_timeout:.0f}s") from None
+        if job.engine == "llamacpp" or self._has_managed(job):
+            failed = RuntimeLoadFailed("llama-load-failed")
+            self.notice = failed.plain
+            raise failed
         dprint(f"[gpu] queue failed before {label} ({value}); running it directly")
         return await fn()
 
     def status(self) -> dict:
         cur = self._current
+        names = set(self.resident)
+        managed = []
+        for manager in self._managers():
+            for row in manager.resident_rows():
+                names.add(str(row.alias))
+                managed.append({
+                    "alias": str(row.alias),
+                    "kind": str(row.kind),
+                    "bytes": int(row.nbytes),
+                    "loading": bool(row.loading),
+                    "in_flight": bool(row.in_flight),
+                    "since": float(row.since),
+                })
+        managed.sort(key=lambda item: item["alias"])
         return {
             "running": {"model": _short(cur.model), "label": cur.label} if cur else None,
             "waiting": len([j for j in self._queue if not j.cancelled]),
-            "loaded": sorted(_short(m) for m in self.resident),
+            "loaded": sorted(_short(name) for name in names),
+            "managed": managed,
+            "inflight": self.inflight,
+            "notice": self.notice,
+            "residency_unknown": bool(self.residency_unknown),
         }
 
     # -- internals -----------------------------------------------------------------------------
 
-    def _enqueue(self, model, fn, base, label, run_timeout) -> _Job:
+    def _checked(self, model, engine, footprint_bytes, resident_key, priority, chat):
+        engine = str(engine or "ollama")
+        priority = str(priority or "chat")
+        if priority == "safety":
+            raise ValueError("the queue does not run safety work")
+        if priority not in _PRIORITIES:
+            raise ValueError("priority must be chat or media")
+        if engine not in ("ollama", "llamacpp"):
+            raise ValueError("engine must be ollama or llamacpp")
+        if engine == "llamacpp":
+            if chat is None:
+                raise ValueError("llamacpp job needs a chat handle")
+            if not resident_key:
+                resident_key = getattr(chat, "alias", "") or ""
+            if not resident_key:
+                raise ValueError("llamacpp job needs a chat handle")
+            if footprint_bytes is None:
+                footprint_bytes = getattr(chat, "nbytes", 0)
+            try:
+                footprint_bytes = int(footprint_bytes or 0)
+            except (TypeError, ValueError):
+                footprint_bytes = 0
+            if footprint_bytes <= 0:
+                raise ResidencyUnknown("residency-unknown")
+            try:
+                chat.nbytes = footprint_bytes
+            except Exception:
+                pass
+            self._bound_manager = getattr(chat, "manager", None)
+            model = str(resident_key)
+        return engine, priority, model, footprint_bytes, resident_key
+
+    def _enqueue(self, model, fn, base, label, run_timeout, engine, footprint_bytes, resident_key, priority, chat) -> _Job:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError as exc:
@@ -267,7 +404,11 @@ class LocalQueue:
             raise _QueueBroken("another event loop")
         if len(self._queue) >= MAX_QUEUED:
             raise QueueBusy("local model queue is full")
-        job = _Job(next(self._seq), norm(model), base, fn, label, float(run_timeout), time.monotonic())
+        job = _Job(
+            next(self._seq), norm(model) if engine != "llamacpp" else str(model), base, fn, label,
+            float(run_timeout), self.clock(), engine=engine, footprint_bytes=footprint_bytes,
+            resident_key=str(resident_key) if resident_key else None, priority=priority, chat=chat,
+        )
         job.future = loop.create_future()
         self._queue.append(job)
         if self._worker is None or self._worker.done():
@@ -292,7 +433,7 @@ class LocalQueue:
         head = jobs[0]
         chosen = head
         if (head.model not in self.resident and head.bypassed < self.max_bypass
-                and time.monotonic() - head.enqueued < self.batch_wait):
+                and self.clock() - head.enqueued < self.batch_wait):
             for job in jobs[1:]:
                 if job.model in self.resident:
                     head.bypassed += 1
@@ -303,6 +444,11 @@ class LocalQueue:
 
     async def _work(self) -> None:
         while True:
+            if self._yield_wait > 0:
+                pause = self._yield_wait
+                self._yield_wait = 0.0
+                self._log("preempt yield; pausing before the next job")
+                await self._pause(pause)
             job = self._take()
             if job is None:
                 self._wake.clear()
@@ -319,42 +465,152 @@ class LocalQueue:
             job.started.set()
             self._emit()
             try:
-                await asyncio.wait_for(self._prepare(job), PREPARE_TIMEOUT_S)
-            except asyncio.TimeoutError:
-                self._log(f"getting the GPU ready for {job.label} took over {PREPARE_TIMEOUT_S:.0f}s; running it directly")
-                _settle(job, ("broken", "prepare timeout"))
-                continue
-            except Exception as exc:
-                # The job still runs: directly, by its caller, outside the queue's bookkeeping.
-                _settle(job, ("broken", type(exc).__name__))
-                continue
-            try:
-                value = await asyncio.wait_for(job.fn(), job.run_timeout)
-                _settle(job, ("ok", value))
-            except asyncio.TimeoutError:
-                self._log(f"{job.label} on {_short(job.model)} passed {job.run_timeout:.0f}s; stopped waiting")
-                _settle(job, ("timeout", None))
+                if _host_owned():
+                    await self._run_host(job)
+                else:
+                    await self._run_locked(job)
             except asyncio.CancelledError:
-                _settle(job, ("timeout", None))
+                if job.future is not None and not job.future.done():
+                    _settle(job, ("timeout", None))
+                self._current = None
+                raise
+            self._current = None
+            self._emit()
+
+    async def _run_host(self, job: _Job) -> None:
+        """FIFO only. The host's server and models are not touched."""
+        outcome = await self._call(job, track_server=False)
+        _settle(job, outcome)
+
+    async def _run_locked(self, job: _Job) -> None:
+        from core.gpu_lock import GpuLockTimeout
+        from core.runtime.lockguard import LockPathChanged
+
+        deadline = self.clock() + float(self.lock_wait_s)
+        saw_preempt = False
+        while True:
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                code = "preempt-requested" if saw_preempt else "gpu-lock-timeout"
+                self._fail(job, GpuBusy(code))
+                self._arm_yield()
+                return
+            wait = min(float(self.preempt_attempt_s), max(0.0, remaining))
+            try:
+                async with self._ahold(job, wait):
+                    outcome = await self._inside(job)
+            except _QueueBroken as exc:
+                self._broken(job, exc)
+                self._arm_yield()
+                return
+            except GpuLockTimeout as exc:
+                if str(exc) == "preempt-requested":
+                    saw_preempt = True
+                    self._set_notice("preempt-requested")
+                    self._log("preempt-requested")
+                    self._emit()
+                    left = deadline - self.clock()
+                    if left <= 0:
+                        self._fail(job, GpuBusy("preempt-requested"))
+                        self._arm_yield()
+                        return
+                    await self._pause(min(float(self.preempt_attempt_s), left))
+                    continue
+                self._fail(job, GpuBusy("gpu-lock-timeout"))
+                self._arm_yield()
+                return
+            except LockPathChanged:
+                self._fail(job, GpuBusy("gpu-lock-path-changed"))
+                self._arm_yield()
+                return
+            except (GpuBusy, ResidencyUnknown, RuntimeLoadFailed) as exc:
+                self._fail(job, exc)
+                self._arm_yield()
+                return
+            except asyncio.CancelledError:
+                if job.future is not None and not job.future.done():
+                    _settle(job, ("timeout", None))
+                self._arm_yield()
                 raise
             except Exception as exc:
-                _settle(job, ("job", exc))
-            self.owned[job.model] = time.monotonic()
-            self.owned.move_to_end(job.model)
-            self.resident.add(job.model)
+                if job.engine == "llamacpp" or self._has_managed(job):
+                    self._fail(job, RuntimeLoadFailed("llama-load-failed"))
+                else:
+                    _settle(job, ("broken", type(exc).__name__))
+                self._arm_yield()
+                return
+            else:
+                _settle(job, outcome)
+                self._arm_yield()
+                return
+
+    async def _inside(self, job: _Job):
+        """Caller holds the GPU lock. Returns an outcome. Does not settle the future."""
+        await self._prepare_bound(job)
+        return await self._call(job, track_server=job.engine == "llamacpp")
+
+    async def _call(self, job: _Job, *, track_server: bool):
+        self._inflight += 1
+        manager = self._manager_for(job) if track_server else None
+        alias = str(job.resident_key or "")
+        marked = False
+        try:
+            if track_server and manager is not None and alias:
+                manager.add_call_locked(alias)
+                marked = True
+            self._emit()
+            try:
+                value = await asyncio.wait_for(job.fn(), job.run_timeout)
+            except asyncio.TimeoutError:
+                self._log(f"{job.label} on {_short(job.model)} passed {job.run_timeout:.0f}s; stopped waiting")
+                self._mark_owned(job)
+                return ("timeout", None)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._mark_owned(job)
+                return ("job", exc)
+            else:
+                self._mark_owned(job)
+                return ("ok", value)
+        finally:
+            if self._inflight > 0:
+                self._inflight -= 1
+            if marked and manager is not None:
+                manager.end_call_locked(alias)
+            await self._publish(manager)
+            self._emit()
+
+    async def _prepare_bound(self, job: _Job) -> None:
+        timeout = float(self.prepare_timeout)
+        try:
+            await asyncio.wait_for(self._prepare_dispatch(job), timeout)
+        except asyncio.TimeoutError:
+            managed = self._has_managed(job)
+            if job.engine == "llamacpp" or managed:
+                self._log(f"getting the GPU ready for {job.label} took over {timeout:.0f}s")
+                raise RuntimeLoadFailed("llama-load-failed")
+            self._log(f"getting the GPU ready for {job.label} took over {timeout:.0f}s; running it directly")
+            raise _QueueBroken("prepare timeout")
+
+    async def _prepare_dispatch(self, job: _Job) -> None:
+        if job.engine != "llamacpp" and not self._has_managed(job):
+            from core.runtime.residency import amutate
+
+            async with amutate():
+                await self._prepare(job)
+            return
+        if job.engine == "llamacpp":
+            await self._prepare_llama(job)
+            return
+        await self._prepare_ollama_managed(job)
 
     async def _prepare(self, job: _Job) -> None:
         """Make room for job.model. /api/ps unreadable or slow: run anyway (Ollama decides, as before)."""
         listed = await self._ps(job.base)
         if listed is None:
             return
-        self.resident = {norm(n) for n, _s in listed}
-        for name, size in listed:
-            if size:
-                self.sizes[norm(name)] = int(size)
-        for name in list(self.owned):
-            if name not in self.resident:
-                self.owned.pop(name, None)  # Ollama let it go on its own (keep_alive ran out)
+        self._note_ps(listed)
         if job.model in self.resident:
             return
         new = await self._size(job.base, job.model)
@@ -362,6 +618,178 @@ class LocalQueue:
         fixed = [self.sizes.get(norm(n)) for n, _s in listed if norm(n) not in self.owned]
         for name in self.budget.plan(fixed, owned, new):
             await self._unload(job.base, name)
+
+    async def _prepare_llama(self, job: _Job) -> None:
+        from core.runtime.residency import GpuBudget, amutate
+
+        deadline = self.clock() + float(self.fit_wait_s)
+        while True:
+            async with amutate():
+                action = await self._llama_once(job, GpuBudget.from_env())
+            if action != "wait":
+                return
+            if self.clock() >= deadline:
+                raise GpuBusy("no-room")
+            step = min(float(self.preempt_attempt_s), max(0.0, deadline - self.clock()))
+            await self._pause(step)
+
+    async def _llama_once(self, job: _Job, budget) -> str:
+        from core.runtime.swap import SwapPlan, plan_llama_job
+
+        listed, uses, view, rows = await self._snapshot(job, strict=True)
+        if listed is None:
+            self._unknown("residency-unknown")
+            raise ResidencyUnknown("residency-unknown")
+        plan: SwapPlan = plan_llama_job(
+            job.footprint_bytes, rows, uses, view, budget, keep_alias=str(job.resident_key or job.model),
+        )
+        if plan.blocked == "residency-unknown":
+            self._unknown(plan.blocked)
+            raise ResidencyUnknown(plan.blocked)
+        if plan.blocked == "checker-busy":
+            self._set_notice("no-room")
+            return "wait"
+        if plan.blocked == "llama-does-not-fit":
+            raise RuntimeLoadFailed("llama-does-not-fit")
+        if plan.blocked:
+            raise GpuBusy(plan.blocked)
+        self.residency_unknown = False
+        await self._apply(job, plan)
+        await self._launch_chat(job, plan)
+        return "go"
+
+    async def _prepare_ollama_managed(self, job: _Job) -> None:
+        from core.runtime.residency import amutate
+
+        deadline = self.clock() + float(self.fit_wait_s)
+        while True:
+            async with amutate():
+                action = await self._ollama_once(job)
+            if action != "wait":
+                return
+            if self.clock() >= deadline:
+                raise GpuBusy("no-room")
+            step = min(float(self.preempt_attempt_s), max(0.0, deadline - self.clock()))
+            await self._pause(step)
+
+    async def _ollama_once(self, job: _Job) -> str:
+        from core.runtime.swap import plan_ollama_job
+
+        listed, uses, view, rows = await self._snapshot(job, strict=True)
+        if listed is None:
+            self._unknown("residency-unknown")
+            raise ResidencyUnknown("residency-unknown")
+        self._note_ps(listed)
+        if job.model in {item.name for item in uses} and _known(uses, job.model):
+            needed = _known(uses, job.model)
+            uses = [item for item in uses if item.name != job.model]
+        elif _positive(job.footprint_bytes):
+            needed = int(job.footprint_bytes)
+        else:
+            needed = await self._size(job.base, job.model)
+        plan = plan_ollama_job(needed, rows, uses, view, self.budget, keep_alias=job.model)
+        if plan.blocked == "residency-unknown":
+            self._unknown(plan.blocked)
+            raise ResidencyUnknown(plan.blocked)
+        if plan.blocked == "checker-busy":
+            self._set_notice("no-room")
+            return "wait"
+        if plan.blocked:
+            raise GpuBusy(plan.blocked)
+        self.residency_unknown = False
+        await self._apply(job, plan)
+        manager = self._manager_for(job)
+        if manager is not None:
+            await manager.apublish_locked()
+        return "go"
+
+    async def _snapshot(self, job: _Job, *, strict: bool):
+        from core.runtime.lockguard import read_other_residents
+        from core.runtime.swap import OllamaUse
+
+        listed = await self._ps(job.base)
+        if listed is None:
+            return None, [], None, []
+        self._note_ps(listed)
+        uses = []
+        for name, size in listed:
+            key = norm(name)
+            known = self._resolve_size(key, size)
+            if known is None and key in self.sizes:
+                known = self.sizes.get(key)
+            uses.append(OllamaUse(key, known, key in self.owned, float(self.owned.get(key, 0.0) or 0.0)))
+            if known:
+                self.sizes[key] = int(known)
+        if strict and any(item.nbytes is None for item in uses):
+            view = read_other_residents()
+            return listed, uses, view, self._rows(job)
+        view = read_other_residents()
+        return listed, uses, view, self._rows(job)
+
+    async def _apply(self, job: _Job, plan) -> None:
+        published = []
+        for victim in plan.victims:
+            if victim.kind == "ollama":
+                await self._unload(job.base, victim.key)
+                continue
+            if victim.kind not in ("checker", "chat"):
+                continue
+            manager = self._manager_owning(victim.key)
+            if manager is None:
+                continue
+            manager.stop_locked(victim.key, "evict")
+            if manager not in published:
+                published.append(manager)
+        for manager in published:
+            await manager.apublish_locked()
+
+    async def _launch_chat(self, job: _Job, plan) -> None:
+        chat = job.chat
+        manager = chat.manager
+        self._bound_manager = manager
+        stop_checker = any(victim.kind == "checker" for victim in plan.victims)
+        before = len(manager.audit)
+        deadline = float(manager.clock()) + float(self.prepare_timeout)
+        try:
+            server = chat._prepare_locked(deadline, stop_idle_checker=stop_checker)
+        except Exception:
+            live = manager.live(chat.alias)
+            if live is not None:
+                manager.stop_locked(chat.alias, "chat-start")
+            raise RuntimeLoadFailed("llama-load-failed") from None
+        if self._retried(manager, before, chat.alias):
+            await self._recheck_f16(job, server)
+        await manager.apublish_locked()
+
+    async def _recheck_f16(self, job: _Job, server) -> None:
+        from core.runtime.residency import GpuBudget
+        from core.runtime.swap import plan_llama_job
+
+        chat = job.chat
+        size = None
+        try:
+            from core.runtime.swap import chat_footprint
+
+            size = chat_footprint(chat.model, chat.mmproj, kv="f16", exe=chat.exe)
+        except Exception:
+            size = None
+        if not size:
+            chat.manager.stop_locked(chat.alias, "llama-does-not-fit")
+            raise RuntimeLoadFailed("llama-does-not-fit")
+        listed, uses, view, rows = await self._snapshot(job, strict=True)
+        if listed is None or view is None:
+            chat.manager.stop_locked(chat.alias, "llama-does-not-fit")
+            raise RuntimeLoadFailed("llama-does-not-fit")
+        plan = plan_llama_job(size, rows, uses, view, GpuBudget.from_env(), keep_alias=str(job.resident_key or ""))
+        if plan.blocked or plan.victims:
+            chat.manager.stop_locked(chat.alias, "llama-does-not-fit")
+            raise RuntimeLoadFailed("llama-does-not-fit")
+
+    def _retried(self, manager, before: int, alias: str) -> bool:
+        for item in manager.audit[before:]:
+            if item.get("event") == "llama-server-retry" and item.get("alias") == alias:
+                return True
+        return False
 
     async def _size(self, base: str, model: str) -> int | None:
         if model in self.sizes:
@@ -371,6 +799,15 @@ class LocalQueue:
         except Exception:  # includes asyncio.TimeoutError
             weights = None
         return footprint(weights) or footprint(guess_bytes(model))
+
+    def _resolve_size(self, name: str, size) -> int | None:
+        try:
+            if size is not None and int(size) > 0:
+                return int(size)
+        except (TypeError, ValueError):
+            pass
+        guessed = footprint(guess_bytes(name))
+        return guessed
 
     async def _unload(self, base: str, name: str) -> None:
         """keep_alive 0, then /api/ps until it is gone. Not gone in time: the queue is broken for this job."""
@@ -385,11 +822,12 @@ class LocalQueue:
             if listed is not None and name not in {norm(n) for n, _s in listed}:
                 self.owned.pop(name, None)
                 self.resident.discard(name)
+                self.sizes.pop(name, None)
                 return
             if time.monotonic() >= deadline:
                 self._log(f"{_short(name)} did not leave the GPU within {self.unload_timeout:.0f}s")
                 raise _QueueBroken("unload not verified")
-            await asyncio.sleep(self.unload_poll)
+        # the loop returns or raises
 
     async def _ps(self, base: str):
         """/api/ps with a hard cap. None (unknown) when it is slow or fails."""
@@ -400,6 +838,138 @@ class LocalQueue:
             return None
         except Exception:
             return None
+
+    def _note_ps(self, listed) -> None:
+        self.resident = {norm(name) for name, _size in listed}
+        for name, size in listed:
+            resolved = self._resolve_size(norm(name), size)
+            if resolved:
+                self.sizes[norm(name)] = int(resolved)
+        for name in list(self.owned):
+            if name not in self.resident:
+                self.owned.pop(name, None)
+
+    def _rows(self, job: _Job):
+        rows = []
+        seen = set()
+        for manager in self._managers():
+            for row in manager.resident_rows():
+                if row.alias in seen:
+                    continue
+                seen.add(row.alias)
+                rows.append(row)
+        return rows
+
+    def _manager_owning(self, alias: str):
+        for manager in self._managers():
+            if manager.get(alias) is not None:
+                return manager
+        return None
+
+    def _manager_for(self, job: _Job | None):
+        if job is not None and getattr(job, "chat", None) is not None:
+            manager = getattr(job.chat, "manager", None)
+            if manager is not None:
+                self._bound_manager = manager
+                return manager
+        if self._bound_manager is not None:
+            return self._bound_manager
+        from core.runtime.manager import peek_manager
+
+        return peek_manager()
+
+    def _managers(self):
+        found = []
+        seen = set()
+
+        def add(manager):
+            if manager is None or id(manager) in seen:
+                return
+            seen.add(id(manager))
+            found.append(manager)
+
+        add(self._bound_manager)
+        from core.runtime.manager import peek_manager
+
+        add(peek_manager())
+        from core.runtime import server as server_mod
+
+        for manager in list(server_mod._MANAGERS):
+            add(manager)
+        return found
+
+    def _has_managed(self, job: _Job | None = None) -> bool:
+        if job is not None and getattr(job, "chat", None) is not None:
+            manager = getattr(job.chat, "manager", None)
+            if manager is not None and manager.resident_rows():
+                return True
+        for manager in self._managers():
+            if manager.resident_rows():
+                return True
+        return False
+
+    def _mark_owned(self, job: _Job) -> None:
+        if job.engine != "ollama" or _host_owned():
+            return
+        self.owned[job.model] = time.monotonic()
+        self.owned.move_to_end(job.model)
+        self.resident.add(job.model)
+
+    def _broken(self, job: _Job, exc: BaseException) -> None:
+        if job.engine == "llamacpp" or self._has_managed(job):
+            self._fail(job, RuntimeLoadFailed("llama-load-failed"))
+            return
+        _settle(job, ("broken", type(exc).__name__))
+
+    def _fail(self, job: _Job, exc: QueueBusy) -> None:
+        plain = getattr(exc, "plain", None)
+        code = getattr(exc, "code", "")
+        if plain:
+            self.notice = plain
+        elif code:
+            self._set_notice(str(code))
+        if isinstance(exc, ResidencyUnknown):
+            self.residency_unknown = True
+        _settle(job, ("job", exc))
+        self._emit()
+
+    def _unknown(self, code: str) -> None:
+        self.residency_unknown = True
+        self._set_notice(code)
+
+    def _set_notice(self, code: str) -> None:
+        from core.runtime.messages import plain_message
+
+        self.notice = plain_message(code)
+
+    def _ahold(self, job: _Job, wait: float):
+        from core.runtime.lockguard import ahold_chat, ahold_media
+
+        name = str(job.resident_key or job.model or "chat")
+        if job.priority == "media":
+            return ahold_media(name, wait)
+        return ahold_chat(name, wait)
+
+    def _arm_yield(self) -> None:
+        from core.gpu_lock import yield_point
+
+        try:
+            paused = bool(yield_point())
+        except Exception:
+            return
+        if paused:
+            self._yield_wait = float(self.preempt_yield_s)
+
+    async def _pause(self, seconds: float) -> None:
+        await asyncio.sleep(max(0.0, float(seconds)))
+
+    async def _publish(self, manager) -> None:
+        if manager is None:
+            return
+        try:
+            await manager.apublish_locked()
+        except Exception:
+            self._log("resident publish failed")
 
     def _emit(self) -> None:
         status = self.status()
@@ -425,6 +995,20 @@ class LocalQueue:
             pass
 
 
+def _positive(value) -> bool:
+    try:
+        return int(value or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _known(uses, name: str):
+    for item in uses:
+        if item.name == name and item.nbytes:
+            return int(item.nbytes)
+    return None
+
+
 def _settle(job: _Job, outcome: tuple) -> None:
     if job.future is not None and not job.future.done():
         job.future.set_result(outcome)
@@ -441,6 +1025,19 @@ def _local_base(base: str) -> str:
     return base_of(base)
 
 
+def _refused(exc: BaseException) -> bool:
+    """True when nothing is listening. That is an empty card, not an unknown one."""
+    if isinstance(exc, (ConnectionRefusedError, ConnectionAbortedError)):
+        return True
+    name = type(exc).__name__
+    if name in ("ClientConnectorError", "ClientOSError"):
+        return True
+    cause = getattr(exc, "__cause__", None)
+    if cause is not None and cause is not exc and _refused(cause):
+        return True
+    return False
+
+
 async def _http_ps(base: str):
     import aiohttp
 
@@ -451,11 +1048,34 @@ async def _http_ps(base: str):
             async with session.get(base + "/api/ps") as resp:
                 if resp.status != 200:
                     return None
-                data = await resp.json(content_type=None)
-    except Exception:
+                try:
+                    data = await resp.json(content_type=None)
+                except Exception:
+                    return None
+    except Exception as exc:
+        if _refused(exc):
+            return []
         return None
-    return [(str(m.get("name") or m.get("model") or ""), m.get("size_vram") or m.get("size"))
-            for m in (data or {}).get("models") or [] if isinstance(m, dict)]
+    if not isinstance(data, dict):
+        return None
+    models = data.get("models")
+    if models is None:
+        models = []
+    if not isinstance(models, list):
+        return None
+    rows = []
+    for item in models:
+        if not isinstance(item, dict):
+            return None
+        name = str(item.get("name") or item.get("model") or "")
+        if item.get("size_vram"):
+            size = item.get("size_vram")
+        elif item.get("size"):
+            size = item.get("size")
+        else:
+            size = None
+        rows.append((name, size))
+    return rows
 
 
 async def _http_unload(base: str, name: str) -> None:
@@ -507,8 +1127,35 @@ def enabled() -> bool:
 
 
 async def run_local(url: str, model: str, fn: Callable[[], Awaitable], *, label: str = "chat",
-                    run_timeout: float = RUN_TIMEOUT_S):
-    """Queue `fn` when `url` is this PC's Ollama; anything else runs directly (remote APIs never queue)."""
+                    run_timeout: float = RUN_TIMEOUT_S, engine: str = "ollama", footprint_bytes=None,
+                    resident_key: str | None = None, priority: str = "chat", chat=None):
+    """Queue `fn` when `url` is this PC and the queue is on. Anything else runs directly.
+
+    ``engine="llamacpp"`` needs ``chat``. ``priority="safety"`` is rejected.
+    ``ECHE_LOCAL_QUEUE=off`` runs directly, with no queue and no lock.
+    """
+    if str(priority or "chat") == "safety":
+        raise ValueError("the queue does not run safety work")
+    if str(priority or "chat") not in _PRIORITIES:
+        raise ValueError("priority must be chat or media")
+    if str(engine or "ollama") not in ("ollama", "llamacpp"):
+        raise ValueError("engine must be ollama or llamacpp")
+    if str(engine) == "llamacpp":
+        if chat is None:
+            raise ValueError("llamacpp job needs a chat handle")
+        key = resident_key or getattr(chat, "alias", "")
+        size = footprint_bytes if footprint_bytes is not None else getattr(chat, "nbytes", 0)
+        try:
+            size = int(size or 0)
+        except (TypeError, ValueError):
+            size = 0
+        if not key or size <= 0:
+            if not key:
+                raise ValueError("llamacpp job needs a chat handle")
+            raise ResidencyUnknown("residency-unknown")
     if not enabled() or not is_local(url):
         return await fn()
-    return await get_queue().run(model, fn, base=base_of(url), label=label, run_timeout=run_timeout)
+    return await get_queue().run(
+        model, fn, base=base_of(url), label=label, run_timeout=run_timeout, engine=engine,
+        footprint_bytes=footprint_bytes, resident_key=resident_key, priority=priority, chat=chat,
+    )
