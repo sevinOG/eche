@@ -20,8 +20,9 @@
 #     Logs name aliases, ports, byte counts, durations, and reason codes.
 #
 # Remote Ollama calls never come here: callers only queue an Ollama call whose
-# URL is this PC. A llama.cpp job is queued whenever the queue is on; its
-# server is always loopback, so the URL is not a locality check for that engine.
+# URL is this PC. A llama.cpp job is queued whenever the queue is on. Its
+# server is always loopback, so the URL is not a locality check, and /api/ps
+# still goes to this PC's Ollama at OLLAMA_BASE.
 # ECHE_LOCAL_QUEUE=off (or 0/false/no) runs the call directly, with no queue
 # and no GPU lock. The image checker still takes the SAFETY lock on its own.
 #
@@ -85,6 +86,7 @@ PREEMPT_ATTEMPT_S = 2.0
 PREEMPT_YIELD_S = 1.0
 FIT_WAIT_S = 30.0
 _LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+OLLAMA_BASE = "http://127.0.0.1:11434"
 _PRIORITIES = ("chat", "media")
 
 
@@ -509,7 +511,8 @@ class LocalQueue:
                 self._arm_yield()
                 return
             except GpuLockTimeout as exc:
-                if str(exc) == "preempt-requested":
+                preempt = str(exc) == "preempt-requested"
+                if preempt:
                     saw_preempt = True
                     self._set_notice("preempt-requested")
                     self._log("preempt-requested")
@@ -520,7 +523,11 @@ class LocalQueue:
                     self._fail(job, GpuBusy(code))
                     self._arm_yield()
                     return
-                await self._pause(min(float(self.preempt_attempt_s), left))
+                # A plain timeout already waited out this attempt. Pausing again
+                # would leave the lock idle after the holder lets go. Preempt
+                # returns immediately, so that case still waits out the attempt.
+                if preempt:
+                    await self._pause(min(float(self.preempt_attempt_s), left))
                 continue
             except LockPathChanged:
                 self._fail(job, GpuBusy("gpu-lock-path-changed"))
@@ -641,15 +648,11 @@ class LocalQueue:
             await self._pause(step)
 
     async def _llama_once(self, job: _Job, budget) -> str:
-        from core.runtime.swap import SwapPlan, plan_llama_job
-
         listed, uses, view, rows = await self._snapshot(job)
         if listed is None:
             self._unknown("residency-unknown")
             raise ResidencyUnknown("residency-unknown")
-        plan: SwapPlan = plan_llama_job(
-            job.footprint_bytes, rows, uses, view, budget, keep_alias=str(job.resident_key or job.model),
-        )
+        plan = self._plan_llama(job.footprint_bytes, job, rows, uses, view, budget)
         if plan.blocked == "residency-unknown":
             self._unknown(plan.blocked)
             raise ResidencyUnknown(plan.blocked)
@@ -764,14 +767,12 @@ class LocalQueue:
             raise RuntimeLoadFailed("llama-load-failed") from None
         if self._retried(manager, before, chat.alias):
             await self._recheck_f16(job, server)
-        alias = str(job.resident_key or chat.alias)
-        manager.add_call_locked(alias)
+        manager.add_call_locked(str(chat.alias))
         job.server_marked = True
         await manager.apublish_locked()
 
     async def _recheck_f16(self, job: _Job, server) -> None:
         from core.runtime.residency import GpuBudget
-        from core.runtime.swap import plan_llama_job
 
         chat = job.chat
         size = None
@@ -788,7 +789,7 @@ class LocalQueue:
         if listed is None or view is None:
             chat.manager.stop_locked(chat.alias, "llama-does-not-fit")
             raise RuntimeLoadFailed("llama-does-not-fit")
-        plan = plan_llama_job(size, rows, uses, view, GpuBudget.from_env(), keep_alias=str(job.resident_key or ""))
+        plan = self._plan_llama(size, job, rows, uses, view, GpuBudget.from_env())
         if plan.blocked or plan.victims:
             chat.manager.stop_locked(chat.alias, "llama-does-not-fit")
             raise RuntimeLoadFailed("llama-does-not-fit")
@@ -960,12 +961,40 @@ class LocalQueue:
         if outcome and outcome[0] in ("ok", "job", "timeout"):
             self._clear_notice()
 
+    def _plan_llama(self, needed, job: _Job, rows, uses, view, budget):
+        """Plan a llama swap that keeps both ``resident_key`` and ``chat.alias``.
+
+        The planner keeps one string. ``resident_key`` is that identity. When
+        it is not the launched server, a plan that would stop ``chat.alias``
+        is redone with the alias kept.
+        """
+        from core.runtime.swap import SwapPlan, plan_llama_job
+
+        chat = getattr(job, "chat", None)
+        alias = str(getattr(chat, "alias", "") or "")
+        key = str(job.resident_key or alias or job.model)
+        plan = plan_llama_job(needed, rows, uses, view, budget, keep_alias=key)
+        if not alias or alias == key:
+            return plan
+        if not any(item.kind == "chat" and item.key == alias for item in plan.victims):
+            return plan
+        replanned = plan_llama_job(needed, rows, uses, view, budget, keep_alias=alias)
+        victims = tuple(item for item in replanned.victims if item.key != key)
+        if len(victims) == len(tuple(replanned.victims)):
+            return replanned
+        if replanned.fits_now:
+            return replanned
+        return SwapPlan(False, (), replanned.blocked or "no-room")
+
     def _end_marked(self, job: _Job) -> None:
         """Drop one in-flight mark. Synchronous, so cancellation cannot skip it."""
         if not job.server_marked:
             return
-        manager = self._manager_for(job)
-        alias = str(job.resident_key or "")
+        chat = getattr(job, "chat", None)
+        alias = str(getattr(chat, "alias", "") or "")
+        manager = getattr(chat, "manager", None) if chat is not None else None
+        if manager is None:
+            manager = self._manager_for(job)
         job.server_marked = False
         if manager is not None and alias:
             manager.end_call_locked(alias)
@@ -1165,7 +1194,8 @@ async def run_local(url: str, model: str, fn: Callable[[], Awaitable], *, label:
     """Queue `fn` when this call should take the local GPU queue.
 
     Ollama is queued only when `url` is this PC. llama.cpp is queued whenever
-    the queue is on; a managed server is loopback, so `url` is not checked.
+    the queue is on. Its server URL is not an Ollama base: `/api/ps` goes to
+    ``OLLAMA_BASE``.
     ``ECHE_LOCAL_QUEUE=off`` runs directly, with no queue and no lock.
     ``engine="llamacpp"`` needs ``chat``. ``priority="safety"`` is rejected.
     """
@@ -1190,7 +1220,8 @@ async def run_local(url: str, model: str, fn: Callable[[], Awaitable], *, label:
             raise ResidencyUnknown("residency-unknown")
     if not enabled() or (str(engine) != "llamacpp" and not is_local(url)):
         return await fn()
+    base = OLLAMA_BASE if str(engine) == "llamacpp" else base_of(url)
     return await get_queue().run(
-        model, fn, base=base_of(url), label=label, run_timeout=run_timeout, engine=engine,
+        model, fn, base=base, label=label, run_timeout=run_timeout, engine=engine,
         footprint_bytes=footprint_bytes, resident_key=resident_key, priority=priority, chat=chat,
     )
