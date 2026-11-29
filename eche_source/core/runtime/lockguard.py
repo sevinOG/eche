@@ -175,6 +175,35 @@ class ahold_chat:
         return await inner.__aexit__(exc_type, exc, tb)
 
 
+class ahold_media:
+    """``async with ahold_media(...)``. MEDIA priority after the pin check.
+
+    The queue uses this for ``priority="media"``. SAFETY is never taken here.
+    """
+
+    def __init__(self, model: str, wait_s: float):
+        self.model = model
+        self.wait_s = wait_s
+        self.ticket = None
+        self._inner = None
+
+    async def __aenter__(self):
+        assert_lock_path_unchanged()
+        from core.gpu_lock import MEDIA, ahold
+
+        self._inner = ahold(MEDIA, str(self.model or ""), self.wait_s)
+        self.ticket = await self._inner.__aenter__()
+        return self.ticket
+
+    async def __aexit__(self, exc_type, exc, tb):
+        inner = self._inner
+        self._inner = None
+        self.ticket = None
+        if inner is None:
+            return False
+        return await inner.__aexit__(exc_type, exc, tb)
+
+
 def write_own_resident(models) -> None:
     """Rewrite ``gpu.resident.eche.json``, including an empty model list.
 

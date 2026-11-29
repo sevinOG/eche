@@ -76,12 +76,37 @@ class ChatHandle:
                     self.manager.end_call_locked(self.alias)
                     self.manager.publish_locked()
 
-    def _prepare_locked(self, deadline: float):
-        """Caller holds the residency gate. Does not take it again and does not publish."""
+    async def complete_queued(self, messages, timeout_s: float | None = None):
+        """HTTP only. The queue already holds CHAT and the in-flight count.
+
+        No lock and no residency gate. Raises ``ChatError`` when the server
+        is not live. The post runs off the loop, the same way ``post_chat`` does.
+        """
+        import asyncio
+
+        timeout = self.timeout_s if timeout_s is None else float(timeout_s)
+        server = self.manager.live(self.alias)
+        if server is None:
+            raise ChatError("chat server is not running")
+        return await asyncio.to_thread(
+            post_chat,
+            server,
+            messages,
+            timeout_s=timeout,
+            http_post=self.http_post,
+        )
+
+    def _prepare_locked(self, deadline: float, *, stop_idle_checker: bool = True):
+        """Caller holds the residency gate. Does not take it again and does not publish.
+
+        ``stop_idle_checker`` defaults to today's behaviour. The queue passes
+        False when the plan says the idle checker stays.
+        """
         existing = self.manager.live(self.alias)
         if existing is not None:
             return existing
-        self.manager.stop_idle_checker_locked()
+        if stop_idle_checker:
+            self.manager.stop_idle_checker_locked()
         view = read_other_residents()
         if view is None or view.unknown:
             raise ChatError("resident view unknown")

@@ -103,7 +103,11 @@ class LlamaCheckerRuntime(CheckerRuntime):
     """Synchronous checker. ``ensure`` holds the SAFETY lock until ``release_call``."""
 
     def __init__(self, manager: ServerManager | None = None, *, search_dirs=None, clock=None, sleep=None, scheduler=None):
-        self.manager = manager or ServerManager(clock=clock, sleep=sleep)
+        if manager is None:
+            from core.runtime.manager import get_manager
+
+            manager = get_manager()
+        self.manager = manager
         self.search_dirs = search_dirs
         self.clock = clock or self.manager.clock
         self.sleep = sleep or self.manager.sleep
