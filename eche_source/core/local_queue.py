@@ -19,10 +19,11 @@
 #   * a "gpu_queue" GUI event and short [gpu] log lines say what it is doing.
 #     Logs name aliases, ports, byte counts, durations, and reason codes.
 #
-# Remote API calls never come here: callers only queue a call whose URL is this
-# PC. ECHE_LOCAL_QUEUE=off (or 0/false/no) keeps the old meaning for chat: the
-# call runs directly, with no queue and no GPU lock. The image checker still
-# takes the SAFETY lock on its own.
+# Remote Ollama calls never come here: callers only queue an Ollama call whose
+# URL is this PC. A llama.cpp job is queued whenever the queue is on; its
+# server is always loopback, so the URL is not a locality check for that engine.
+# ECHE_LOCAL_QUEUE=off (or 0/false/no) runs the call directly, with no queue
+# and no GPU lock. The image checker still takes the SAFETY lock on its own.
 #
 # ECHE_RUNTIME_URL set means the host owns the GPU. The worker stays FIFO and
 # does not take the lock, read residency, start, stop, or evict anything.
@@ -35,9 +36,10 @@
 # a subclass). An exception from the job itself is passed through unchanged.
 #
 # The lock is held only while a job is in flight (prepare through reply). A
-# warm model and a parked checker hold nothing. preempt-requested retries the
-# lock with a short wait so the shared lock pool is not hogged, and the job
-# stays queued. It is never run directly and never dropped on the floor.
+# warm model and a parked checker hold nothing. A lock timeout, including
+# preempt-requested, retries in short attempts so the shared lock pool is not
+# hogged, until LOCK_WAIT_S ends. The job stays queued. It is never run
+# directly and never dropped on the floor.
 #
 # Whisper runs on the CPU and is not queued here (core/watch_listen keeps it to
 # one transcription at a time).
@@ -215,6 +217,7 @@ class _Job:
     resident_key: str | None = None
     priority: str = "chat"
     chat: object = None
+    server_marked: bool = False
 
 
 def is_local(url: str) -> bool:
@@ -481,6 +484,7 @@ class LocalQueue:
         """FIFO only. The host's server and models are not touched."""
         outcome = await self._call(job, track_server=False)
         _settle(job, outcome)
+        self._clear_settled(outcome)
 
     async def _run_locked(self, job: _Job) -> None:
         from core.gpu_lock import GpuLockTimeout
@@ -498,6 +502,7 @@ class LocalQueue:
             wait = min(float(self.preempt_attempt_s), max(0.0, remaining))
             try:
                 async with self._ahold(job, wait):
+                    self._clear_notice()
                     outcome = await self._inside(job)
             except _QueueBroken as exc:
                 self._broken(job, exc)
@@ -509,16 +514,14 @@ class LocalQueue:
                     self._set_notice("preempt-requested")
                     self._log("preempt-requested")
                     self._emit()
-                    left = deadline - self.clock()
-                    if left <= 0:
-                        self._fail(job, GpuBusy("preempt-requested"))
-                        self._arm_yield()
-                        return
-                    await self._pause(min(float(self.preempt_attempt_s), left))
-                    continue
-                self._fail(job, GpuBusy("gpu-lock-timeout"))
-                self._arm_yield()
-                return
+                left = deadline - self.clock()
+                if left <= 0:
+                    code = "preempt-requested" if saw_preempt else "gpu-lock-timeout"
+                    self._fail(job, GpuBusy(code))
+                    self._arm_yield()
+                    return
+                await self._pause(min(float(self.preempt_attempt_s), left))
+                continue
             except LockPathChanged:
                 self._fail(job, GpuBusy("gpu-lock-path-changed"))
                 self._arm_yield()
@@ -541,23 +544,23 @@ class LocalQueue:
                 return
             else:
                 _settle(job, outcome)
+                self._clear_settled(outcome)
                 self._arm_yield()
                 return
 
     async def _inside(self, job: _Job):
         """Caller holds the GPU lock. Returns an outcome. Does not settle the future."""
-        await self._prepare_bound(job)
-        return await self._call(job, track_server=job.engine == "llamacpp")
+        try:
+            await self._prepare_bound(job)
+            return await self._call(job, track_server=job.engine == "llamacpp")
+        finally:
+            if job.server_marked:
+                self._end_marked(job)
 
     async def _call(self, job: _Job, *, track_server: bool):
         self._inflight += 1
         manager = self._manager_for(job) if track_server else None
-        alias = str(job.resident_key or "")
-        marked = False
         try:
-            if track_server and manager is not None and alias:
-                manager.add_call_locked(alias)
-                marked = True
             self._emit()
             try:
                 value = await asyncio.wait_for(job.fn(), job.run_timeout)
@@ -576,10 +579,13 @@ class LocalQueue:
         finally:
             if self._inflight > 0:
                 self._inflight -= 1
-            if marked and manager is not None:
-                manager.end_call_locked(alias)
-            await self._publish(manager)
-            self._emit()
+            self._end_marked(job)
+            try:
+                await self._publish(manager)
+            except asyncio.CancelledError:
+                raise
+            finally:
+                self._emit()
 
     async def _prepare_bound(self, job: _Job) -> None:
         timeout = float(self.prepare_timeout)
@@ -627,6 +633,7 @@ class LocalQueue:
             async with amutate():
                 action = await self._llama_once(job, GpuBudget.from_env())
             if action != "wait":
+                self._clear_notice()
                 return
             if self.clock() >= deadline:
                 raise GpuBusy("no-room")
@@ -636,7 +643,7 @@ class LocalQueue:
     async def _llama_once(self, job: _Job, budget) -> str:
         from core.runtime.swap import SwapPlan, plan_llama_job
 
-        listed, uses, view, rows = await self._snapshot(job, strict=True)
+        listed, uses, view, rows = await self._snapshot(job)
         if listed is None:
             self._unknown("residency-unknown")
             raise ResidencyUnknown("residency-unknown")
@@ -666,6 +673,7 @@ class LocalQueue:
             async with amutate():
                 action = await self._ollama_once(job)
             if action != "wait":
+                self._clear_notice()
                 return
             if self.clock() >= deadline:
                 raise GpuBusy("no-room")
@@ -675,7 +683,7 @@ class LocalQueue:
     async def _ollama_once(self, job: _Job) -> str:
         from core.runtime.swap import plan_ollama_job
 
-        listed, uses, view, rows = await self._snapshot(job, strict=True)
+        listed, uses, view, rows = await self._snapshot(job)
         if listed is None:
             self._unknown("residency-unknown")
             raise ResidencyUnknown("residency-unknown")
@@ -703,7 +711,7 @@ class LocalQueue:
             await manager.apublish_locked()
         return "go"
 
-    async def _snapshot(self, job: _Job, *, strict: bool):
+    async def _snapshot(self, job: _Job):
         from core.runtime.lockguard import read_other_residents
         from core.runtime.swap import OllamaUse
 
@@ -720,9 +728,6 @@ class LocalQueue:
             uses.append(OllamaUse(key, known, key in self.owned, float(self.owned.get(key, 0.0) or 0.0)))
             if known:
                 self.sizes[key] = int(known)
-        if strict and any(item.nbytes is None for item in uses):
-            view = read_other_residents()
-            return listed, uses, view, self._rows(job)
         view = read_other_residents()
         return listed, uses, view, self._rows(job)
 
@@ -759,6 +764,9 @@ class LocalQueue:
             raise RuntimeLoadFailed("llama-load-failed") from None
         if self._retried(manager, before, chat.alias):
             await self._recheck_f16(job, server)
+        alias = str(job.resident_key or chat.alias)
+        manager.add_call_locked(alias)
+        job.server_marked = True
         await manager.apublish_locked()
 
     async def _recheck_f16(self, job: _Job, server) -> None:
@@ -776,7 +784,7 @@ class LocalQueue:
         if not size:
             chat.manager.stop_locked(chat.alias, "llama-does-not-fit")
             raise RuntimeLoadFailed("llama-does-not-fit")
-        listed, uses, view, rows = await self._snapshot(job, strict=True)
+        listed, uses, view, rows = await self._snapshot(job)
         if listed is None or view is None:
             chat.manager.stop_locked(chat.alias, "llama-does-not-fit")
             raise RuntimeLoadFailed("llama-does-not-fit")
@@ -816,7 +824,7 @@ class LocalQueue:
             await asyncio.wait_for(self.unload(base, name), UNLOAD_CALL_TIMEOUT_S)
         except asyncio.TimeoutError:
             raise _QueueBroken("unload call timed out") from None
-        deadline = time.monotonic() + self.unload_timeout
+        deadline = self.clock() + self.unload_timeout
         while True:
             listed = await self._ps(base)
             if listed is not None and name not in {norm(n) for n, _s in listed}:
@@ -824,10 +832,10 @@ class LocalQueue:
                 self.resident.discard(name)
                 self.sizes.pop(name, None)
                 return
-            if time.monotonic() >= deadline:
+            if self.clock() >= deadline:
                 self._log(f"{_short(name)} did not leave the GPU within {self.unload_timeout:.0f}s")
                 raise _QueueBroken("unload not verified")
-        # the loop returns or raises
+            await self._pause(self.unload_poll)
 
     async def _ps(self, base: str):
         """/api/ps with a hard cap. None (unknown) when it is slow or fails."""
@@ -942,6 +950,26 @@ class LocalQueue:
 
         self.notice = plain_message(code)
 
+    def _clear_notice(self) -> None:
+        if self.notice is None:
+            return
+        self.notice = None
+        self._emit()
+
+    def _clear_settled(self, outcome: tuple) -> None:
+        if outcome and outcome[0] in ("ok", "job", "timeout"):
+            self._clear_notice()
+
+    def _end_marked(self, job: _Job) -> None:
+        """Drop one in-flight mark. Synchronous, so cancellation cannot skip it."""
+        if not job.server_marked:
+            return
+        manager = self._manager_for(job)
+        alias = str(job.resident_key or "")
+        job.server_marked = False
+        if manager is not None and alias:
+            manager.end_call_locked(alias)
+
     def _ahold(self, job: _Job, wait: float):
         from core.runtime.lockguard import ahold_chat, ahold_media
 
@@ -967,7 +995,12 @@ class LocalQueue:
         if manager is None:
             return
         try:
-            await manager.apublish_locked()
+            from core.runtime.residency import amutate
+
+            async with amutate():
+                await manager.apublish_locked()
+        except asyncio.CancelledError:
+            raise
         except Exception:
             self._log("resident publish failed")
 
@@ -1129,10 +1162,12 @@ def enabled() -> bool:
 async def run_local(url: str, model: str, fn: Callable[[], Awaitable], *, label: str = "chat",
                     run_timeout: float = RUN_TIMEOUT_S, engine: str = "ollama", footprint_bytes=None,
                     resident_key: str | None = None, priority: str = "chat", chat=None):
-    """Queue `fn` when `url` is this PC and the queue is on. Anything else runs directly.
+    """Queue `fn` when this call should take the local GPU queue.
 
-    ``engine="llamacpp"`` needs ``chat``. ``priority="safety"`` is rejected.
+    Ollama is queued only when `url` is this PC. llama.cpp is queued whenever
+    the queue is on; a managed server is loopback, so `url` is not checked.
     ``ECHE_LOCAL_QUEUE=off`` runs directly, with no queue and no lock.
+    ``engine="llamacpp"`` needs ``chat``. ``priority="safety"`` is rejected.
     """
     if str(priority or "chat") == "safety":
         raise ValueError("the queue does not run safety work")
@@ -1153,7 +1188,7 @@ async def run_local(url: str, model: str, fn: Callable[[], Awaitable], *, label:
             if not key:
                 raise ValueError("llamacpp job needs a chat handle")
             raise ResidencyUnknown("residency-unknown")
-    if not enabled() or not is_local(url):
+    if not enabled() or (str(engine) != "llamacpp" and not is_local(url)):
         return await fn()
     return await get_queue().run(
         model, fn, base=base_of(url), label=label, run_timeout=run_timeout, engine=engine,
