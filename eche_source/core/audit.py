@@ -699,7 +699,7 @@ def record(event: str, *, safety: bool = False, **fields) -> dict:
             bits.append(f"category={rec['category']}")
         # What a block or decline matched: term and rule id only, never prompt text.
         shows_detail = event == "block" or str(rec.get("outcome") or "").lower() in {
-            "refusal", "declined", "block", "empty"}
+            "refusal", "declined", "block", "empty", "fallback"}
         if shows_detail:
             if rec.get("reason") and event != "block":
                 bits.append(f"reason={rec['reason']}")

@@ -160,6 +160,13 @@ def _log_empty_reply(message, reason: str, **detail) -> None:
     """One GUI line and one audit row for a chat turn that had nothing to send."""
     who = getattr(getattr(message, "author", None), "display_name", None) or "user"
     try:
+        # The on_message activity row must not say outcome=success for a fallback.
+        from core.audit_hooks import note_outcome
+
+        note_outcome("fallback", reason=reason)
+    except Exception:
+        pass
+    try:
         from core.gui_bridge import log as gui_log
 
         gui_log(f"No reply to {who}: {reason} (sent fallback)", channel="chat")
