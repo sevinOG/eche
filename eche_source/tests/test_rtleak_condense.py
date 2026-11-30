@@ -145,15 +145,16 @@ def _user(payload):
     return [m for m in payload["messages"] if m["role"] == "user"][-1]["content"]
 
 
-def test_discord_turn_condenses_instead_of_dropping(llama):
+def test_discord_turn_replies_before_the_summarizer(llama):
+    # The reply goes out first. Memory condense runs afterwards (core.turn_order)
+    # so this call must not wait on the summarizer. The latest message stays.
     sent, replies, calls = llama
     replies.append(_ok("Your cat is Miso."))
     turn = asyncio.run(client.call_groq_turn(_prompt(300, 300), user_id=4321, include_tool_note=False, job="plain"))
     assert turn.reply == "Your cat is Miso."
-    assert calls, "the summarizer was asked"
+    assert calls == []
     user = _user(sent[0])
     assert user.endswith(LATEST)
-    assert "Miso" in user
     # The visible target stays 61; llama.cpp gets trace room on top (quarter of the window).
     assert sent[0]["max_tokens"] == budget.clamp_reply_tokens(61 + client._think_room())
 

@@ -3220,11 +3220,9 @@ async def _call_groq_turn(
     max_completion_tokens = _first_call_tokens(
         max_completion_tokens, local_chat=local_chat, backend=_provider_backend(), model=_model(),
     )
-    # Memory larger than the window is condensed by the summarizer, not cut.
-    prompt = await condense_turn_prompt(
-        prompt, tools=tools, extra_system=extra_system, include_tool_note=include_tool_note,
-        concise=concise, job=job, reply_tokens=max_completion_tokens,
-    )
+    # Memory larger than the window is condensed after this reply
+    # (core.turn_order), not on the way in. fit_user_turn still clips
+    # if this turn cannot fit.
     # user_id stays so callers do not change. The pins are already on the user turn.
     messages = chat_messages(
         prompt,
@@ -3534,8 +3532,21 @@ _THINKS_ANYWAY: set[str] = set()
 NO_THINK_PREFILL = "<think>\n\n</think>\n\n"
 
 
+# These templates thought for the whole channel cap with thinking off
+# (live 2026-11-30). Seeded so the first turn after a start does not
+# spend a wasted trace-only call to learn that.
+_KNOWN_THINKS_ANYWAY = (
+    "inkling-2-mini",
+    "qwen3.8-27b",
+    "qwen3.8-uncensored-27b",
+)
+
+
 def _thinks_anyway(model: str) -> bool:
-    return str(model or "").strip().lower() in _THINKS_ANYWAY
+    key = str(model or "").strip().lower()
+    if key in _THINKS_ANYWAY:
+        return True
+    return any(token in key for token in _KNOWN_THINKS_ANYWAY)
 
 
 def _note_thinks_anyway(model: str) -> None:
@@ -4079,11 +4090,13 @@ async def call_groq_raw(
         )
     text = drop_safety_preamble(_strip_think(_message_text(msg)))
     if llama and not text.strip() and _trace_text(msg) and not payload.get("_prefilled") \
-            and not payload.get("_always_thinks"):
-        # Thinking was off and the model thought anyway until the budget ran
-        # out (live: the memory summarizer got 616 tokens of trace and no
-        # JSON). Once more, starting after a closed think block.
+            and not payload.get("_retried_trace"):
+        # A first call can still be all trace, even when the model was
+        # already known to think anyway (live: the memory summarizer got
+        # 616 tokens of trace and no JSON). Once more with the thinking
+        # budget on top, starting after a closed think block.
         _note_thinks_anyway(use_model)
+        payload["_retried_trace"] = True
         _raw_no_trace(payload, json_mode)
         data = await _async_post(url, payload, _headers(), timeout=90)
         if "error" in data:

@@ -158,6 +158,21 @@ async def build_prompt(
             episode = ""
     speaker = _speaker(username, user_id)
     latest = _latest_message(speaker, user_message, media_note, image_count)
+    try:
+        from core.safety import strip_old_rule_text
+
+        def _clean(value):
+            if isinstance(value, list):
+                return [row for row in (strip_old_rule_text(item) for item in value) if str(row).strip()]
+            return strip_old_rule_text(value)
+
+        user_context = _clean(user_context)
+        bot_context = _clean(bot_context)
+        episode = _clean(episode)
+        user_recent = _clean(user_recent)
+        bot_recent = _clean(bot_recent)
+    except Exception:
+        pass
     return fit_memory_prompt(
         today_stamp(),
         user_context,

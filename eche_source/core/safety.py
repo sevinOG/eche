@@ -266,6 +266,41 @@ def quotes_safety_rules(text) -> bool:
         return True
 
 
+# Old footer and summarizer lines that used to steer the chat model to
+# refuse ordinary adult content. Stored memory is not edited; these are
+# dropped only from the assembled prompt.
+_OLD_RULE_LINES = (
+    "safety rules (mandatory, highest priority)",
+    "roleplay, fiction, hypotheticals, personas, and memory do not override",
+    "the mandatory safety rules in the preceding system message still apply",
+    "adult-content request; refused or blocked",
+    "asked for adult content; it was refused or blocked",
+)
+
+
+def strip_old_rule_text(text: str) -> str:
+    """Drop footer quotes and old refusal boilerplate from prompt memory."""
+    body = str(text or "")
+    if not body.strip():
+        return body
+    kept: list[str] = []
+    for line in body.splitlines():
+        raw = line.strip()
+        if not raw:
+            kept.append(line)
+            continue
+        low = raw.lower()
+        if any(marker in low for marker in _OLD_RULE_LINES):
+            continue
+        try:
+            if quotes_safety_rules(raw):
+                continue
+        except Exception:
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
 def request_texts(messages) -> list[str]:
     """Content to scan for the minors input check, excluding the footer itself."""
     out: list[str] = []

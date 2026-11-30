@@ -88,7 +88,7 @@ def test_plain_raw_call_has_no_json_mode(llama):
     replies.append(_msg("a prose summary."))
     asyncio.run(client.call_groq_raw("Summarize", max_completion_tokens=2048))
     assert "response_format" not in sent[0]
-    assert sent[0]["max_tokens"] == 1536
+    assert sent[0]["max_tokens"] == 1536 + client._think_room()
 
 
 def test_server_without_json_mode_is_asked_again_without_it(llama):
@@ -122,7 +122,7 @@ def test_memory_edits_use_json_mode_and_condense_stays_prose(llama):
     replies.append(_msg("- Likes tea."))
     asyncio.run(cs._memory_completion("condense prompt", 800))
     assert "response_format" not in sent[1]
-    assert sent[1]["max_tokens"] == budget.summary_tokens(800)
+    assert sent[1]["max_tokens"] == budget.summary_tokens(800) + client._think_room()
 
 
 def test_episode_summary_uses_json_mode(llama):

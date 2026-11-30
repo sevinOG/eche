@@ -3,7 +3,7 @@
 # One queue for Eche's local model calls (the GPU is shared).
 #
 # A slim, in-process take on Waerhouse's GpuScheduler, for Eche only:
-#   * one asyncio worker runs local model jobs one at a time, oldest first;
+#   * one asyncio worker runs local model jobs one at a time, replies before summaries, then oldest first;
 #   * before a job, /api/ps says what is loaded. Models THIS queue ran are
 #     evicted least-recently-used until the new one fits the VRAM budget
 #     (unknown size = does not fit), each unload is keep_alive 0 and is checked
@@ -52,6 +52,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import collections
 import itertools
 import os
@@ -87,7 +88,49 @@ PREEMPT_YIELD_S = 1.0
 FIT_WAIT_S = 30.0
 _LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 OLLAMA_BASE = "http://127.0.0.1:11434"
-_PRIORITIES = ("chat", "media")
+_PRIORITIES = ("chat", "media", "summary")
+# Lower rank runs first. Replies beat media and bookkeeping; summaries wait.
+_PRIORITY_RANK = {"chat": 0, "media": 1, "summary": 2}
+
+_priority_override = contextvars.ContextVar("eche_queue_priority", default="")
+_label_override = contextvars.ContextVar("eche_queue_label", default="")
+
+
+class use_priority:
+    """Tag LLM posts in this block as bookkeeping (summary) or chat."""
+
+    def __init__(self, priority: str, label: str | None = None):
+        self.priority = str(priority or "chat")
+        self.label = str(label or self.priority)
+        self._pts = None
+        self._lts = None
+
+    def __enter__(self):
+        self._pts = _priority_override.set(self.priority)
+        self._lts = _label_override.set(self.label)
+        return self
+
+    def __exit__(self, *exc):
+        if self._pts is not None:
+            _priority_override.reset(self._pts)
+        if self._lts is not None:
+            _label_override.reset(self._lts)
+        return False
+
+
+def effective_priority(explicit: str | None = None) -> str:
+    forced = str(_priority_override.get() or "").strip()
+    if forced:
+        return forced
+    return str(explicit or "chat")
+
+
+def effective_label(explicit: str | None = None) -> str:
+    forced = str(_label_override.get() or "").strip()
+    if forced:
+        return forced
+    return str(explicit or "chat")
+
 
 
 async def _off_loop(fn, *args, **kwargs):
@@ -399,7 +442,7 @@ class LocalQueue:
         if priority == "safety":
             raise ValueError("the queue does not run safety work")
         if priority not in _PRIORITIES:
-            raise ValueError("priority must be chat or media")
+            raise ValueError("priority must be chat, media, or summary")
         if engine not in ("ollama", "llamacpp"):
             raise ValueError("engine must be ollama or llamacpp")
         if engine == "llamacpp":
@@ -463,11 +506,14 @@ class LocalQueue:
         self._queue = jobs
         if not jobs:
             return None
-        head = jobs[0]
+        jobs.sort(key=lambda j: (_PRIORITY_RANK.get(j.priority, 9), j.seq))
+        best = jobs[0].priority
+        same = [j for j in jobs if j.priority == best]
+        head = same[0]
         chosen = head
         if (head.model not in self.resident and head.bypassed < self.max_bypass
                 and self.clock() - head.enqueued < self.batch_wait):
-            for job in jobs[1:]:
+            for job in same[1:]:
                 if job.model in self.resident:
                     head.bypassed += 1
                     chosen = job
@@ -1231,10 +1277,12 @@ async def run_local(url: str, model: str, fn: Callable[[], Awaitable], *, label:
     ``ECHE_LOCAL_QUEUE=off`` runs directly, with no queue and no lock.
     ``engine="llamacpp"`` needs ``chat``. ``priority="safety"`` is rejected.
     """
-    if str(priority or "chat") == "safety":
+    priority = effective_priority(priority)
+    label = effective_label(label)
+    if priority == "safety":
         raise ValueError("the queue does not run safety work")
-    if str(priority or "chat") not in _PRIORITIES:
-        raise ValueError("priority must be chat or media")
+    if priority not in _PRIORITIES:
+        raise ValueError("priority must be chat, media, or summary")
     if str(engine or "ollama") not in ("ollama", "llamacpp"):
         raise ValueError("engine must be ollama or llamacpp")
     if str(engine) == "llamacpp":

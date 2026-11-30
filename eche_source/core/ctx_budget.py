@@ -567,8 +567,30 @@ def _fit_user_turn(
     budget = current_budget(fixed_tokens=fixed_tokens, reply_tokens=reply_tokens)
     text = str(prompt or "")
     room = budget.available_chars
+    # A reserved reply (the llama.cpp thinking budget is often a quarter of
+    # the window) must not evict the latest message. Shrink that reservation
+    # first. An empty user turn is how a fluent reply ignored the channel
+    # (live 2026-11-30).
+    if room <= 0 and text:
+        bound = budget.fixed_tokens
+        for candidate in (DEFAULT_REPLY_TOKENS, 0):
+            if candidate >= budget.reply_tokens:
+                continue
+            retry = current_budget(fixed_tokens=bound, reply_tokens=candidate)
+            if retry.available_chars > 0:
+                _note_clip(
+                    "reply",
+                    f"Reserved reply cut from {budget.reply_tokens} to {candidate} tokens",
+                )
+                budget = retry
+                room = budget.available_chars
+                break
     if room <= 0:
-        return ""
+        header = "=== MOST RECENT MESSAGE ==="
+        idx = text.rfind(header)
+        latest = text[idx:] if idx >= 0 else text
+        leftover = max(0, budget.ctx - budget.fixed_tokens - MARGIN)
+        return clip_latest(latest, chars_for_tokens(max(leftover, DEFAULT_REPLY_TOKENS)))
     if len(text) <= room and est_tokens(text) <= budget.available_tokens:
         return text
     header = "=== MOST RECENT MESSAGE ==="

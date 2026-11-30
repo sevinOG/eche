@@ -725,6 +725,9 @@ class OnMessage(commands.Cog):
         # decision 2026-11-30). A message with pictures takes the image path,
         # whose checks stay on and cannot be turned off.
         user_id, channel_id = _scope(message)
+        from core.turn_order import before_reply, key_from_message, schedule_summary
+
+        await before_reply(key_from_message(message))
         # Only pictures in the message itself take the image path. Replied-to
         # pictures were already cleared (core/reply_images); the reply text
         # gets no text filter.
@@ -1050,46 +1053,60 @@ class OnMessage(commands.Cog):
             asked = note
         said_all = tool_said if ran_tools else ([reply] if reply.strip() else [])
         refused_turn = bool(said_all) and all(is_refusal_text(s) for s in said_all)
-        if not quota_reply and not refused_turn:
-            # The reply is already on Discord. The last three full messages
-            # stay in the local buffer. Every third one updates the long-term pin.
-            user_text = asked
-            if user_text in ("(no text)", "(no content)"):
-                user_text = "a picture" if media.images else "a message with no text"
-            try:
-                await remember_user(
-                    self.bot,
-                    guild,
-                    message.author.id,
-                    message.author.name,
-                    user_text,
-                )
-            except Exception as e:
-                dprint(f"[on_message] user memory store failed: {e}")
-            if tools_used or (not ran_tools and reply.strip()):
-                # Eche's own record of this turn: what it did and what it
-                # posted. A tool turn keeps both the action and the words.
-                from core.memory_lines import bot_memory_line, bot_output_record
+        key = key_from_message(message)
+        said_join = "\n".join(s for s in said_all if s)
 
-                if ran_tools:
-                    said = bot_output_record("", tool_said, tool_actions)
-                else:
-                    said = reply
-                if not str(said or "").strip():
-                    said = bot_memory_line("", tools_used)
+        async def _after_reply():
+            # Bookkeeping is lower priority than a queued reply for someone else.
+            try:
+                from core.client import condense_turn_prompt
+
+                await condense_turn_prompt(prompt)
+            except Exception as e:
+                dprint(f"[on_message] post-reply condense failed: {e}")
+            if not quota_reply and not refused_turn:
+                # The reply is already on Discord. The last three full messages
+                # stay in the local buffer. Every third one updates the long-term pin.
+                user_text = asked
+                if user_text in ("(no text)", "(no content)"):
+                    user_text = "a picture" if media.images else "a message with no text"
                 try:
-                    await remember_bot(
+                    await remember_user(
                         self.bot,
+                        guild,
                         message.author.id,
                         message.author.name,
-                        said,
+                        user_text,
                     )
                 except Exception as e:
-                    dprint(f"[on_message] bot memory store failed: {e}")
+                    dprint(f"[on_message] user memory store failed: {e}")
+                if tools_used or (not ran_tools and reply.strip()):
+                    # Eche's own record of this turn: what it did and what it
+                    # posted. A tool turn keeps both the action and the words.
+                    from core.memory_lines import bot_memory_line, bot_output_record
+
+                    if ran_tools:
+                        said = bot_output_record("", tool_said, tool_actions)
+                    else:
+                        said = reply
+                    if not str(said or "").strip():
+                        said = bot_memory_line("", tools_used)
+                    try:
+                        await remember_bot(
+                            self.bot,
+                            message.author.id,
+                            message.author.name,
+                            said,
+                        )
+                    except Exception as e:
+                        dprint(f"[on_message] bot memory store failed: {e}")
+            if not refused_turn:
+                await self._record_server_line(
+                    message, asked, episode_lines, reply=said_join
+                )
+
         if not refused_turn:
-            await self._record_server_line(
-                message, asked, episode_lines, reply="\n".join(s for s in said_all if s)
-            )
+            schedule_summary(key, _after_reply)
 
     async def _record_server_line(
         self, message, text: str, tool_lines: list[str] | None = None, reply: str = ""

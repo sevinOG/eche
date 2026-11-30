@@ -113,7 +113,7 @@ def test_discord_trace_only_retries_in_tags_with_room(llama):
     assert turn.reply == "Hey, doing good."
     assert len(sent) == 2
     assert sent[0]["max_tokens"] == 1024
-    assert sent[0]["chat_template_kwargs"] == {"enable_thinking": False, "reasoning_effort": "none"}
+    assert sent[0]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
     assert sent[1]["max_tokens"] == 1024
     assert sent[1]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
     assert sent[1]["messages"][-1]["role"] != "assistant"  # no empty-think prefill

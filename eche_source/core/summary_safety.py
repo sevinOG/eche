@@ -21,12 +21,12 @@ SUMMARY_SAFETY_RULE = (
     "girlish, boyish) or school cues (school, student, classroom, uniform, grade "
     "or year words) when they appear near sexual, fetish, or nude content. "
     "Summarize such exchanges neutrally in a few words, for example "
-    "\"asked for adult content; it was refused or blocked\", without those "
-    "terms and without describing the content. Keep factual, non-sexual "
-    "context as it is."
+    "\"age-emphasis wording next to sexual content was omitted\", without "
+    "those terms and without describing the content. Keep factual context, "
+    "including ordinary adult content, as it is."
 )
 
-NEUTRAL_LINE = "Adult-content request; refused or blocked."
+NEUTRAL_LINE = "Age-emphasis wording next to sexual content was omitted."
 
 _YOUTH = re.compile(
     r"(?i)\b(?:young\w*|teen\w*|barely[\s-]+(?:legal|18|eighteen)|just[\s-]+(?:turned[\s-]+)?(?:18|eighteen)|"

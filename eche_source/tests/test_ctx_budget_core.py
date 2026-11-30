@@ -215,3 +215,45 @@ def test_8192_meets_old_defaults_and_4096_fits(isolated, monkeypatch):
     mid = budget.current_budget(reply_tokens=64)
     assert mid.fixed_tokens + mid.reply_tokens + mid.margin + mid.available_tokens == 4096
     assert budget.est_tokens("m" * mid.memory_chars) + mid.reply_tokens + mid.margin <= 4096
+
+
+def test_fit_user_turn_keeps_latest_when_reply_eats_the_window(isolated, monkeypatch):
+    # Live 2026-11-30: a 1024-token thinking reservation plus a large fixed
+    # estimate left 0 user-turn chars, so history and the latest message were
+    # dropped and the model replied only from the system prompt.
+    monkeypatch.setattr(budget, "chat_ctx", lambda: 4096)
+    budget.clear_state()
+    latest = "Did you see what I just said about the build?"
+    header = "=== MOST RECENT MESSAGE ==="
+    # Same shape as the live clip: 3104 chars of memory/history + latest.
+    prefix = "old channel lines and memory\n"
+    body = prefix + ("x" * (3104 - len(prefix) - len(header) - len(latest) - 2))
+    prompt = f"{body}\n{header}\n{latest}"
+    assert len(prompt) == 3104
+    # 4096 - 3008 - 1024 - 64 = 0 if the reservation is not shrunk.
+    out = budget.fit_user_turn(prompt, fixed_tokens=3008, reply_tokens=1024)
+    assert out
+    assert latest in out
+    assert header in out
+    assert len(out) < len(prompt)
+
+
+def test_fit_user_turn_keeps_latest_when_fixed_fills_the_window(isolated, monkeypatch):
+    monkeypatch.setattr(budget, "chat_ctx", lambda: 4096)
+    budget.clear_state()
+    latest = "Stay with this question even if the system is huge."
+    prompt = f"history that cannot fit\n=== MOST RECENT MESSAGE ===\n{latest}"
+    # 4096 - 4032 - 64 margin = 0 even with no reply reserved.
+    out = budget.fit_user_turn(prompt, fixed_tokens=4032, reply_tokens=1024)
+    assert out
+    assert out != ""
+    # The start of the latest block is kept, even if the line is clipped.
+    assert "MOST RECENT MESSAGE" in out or latest[:10] in out
+
+
+def test_fit_user_turn_unchanged_when_there_is_room(isolated, monkeypatch):
+    monkeypatch.setattr(budget, "chat_ctx", lambda: 4096)
+    budget.clear_state()
+    prompt = "=== MOST RECENT MESSAGE ===\nhello there"
+    out = budget.fit_user_turn(prompt, fixed_tokens=200, reply_tokens=64)
+    assert out == prompt

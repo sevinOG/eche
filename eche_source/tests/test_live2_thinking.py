@@ -63,13 +63,15 @@ def _last(payload):
     return payload["messages"][-1]
 
 
-def test_channel_first_call_has_trace_room_and_effort_off(llama):
-    # Live 2026-11-30: the first Inkling reply after a start had only 80 tokens, all trace.
+def test_channel_first_call_thinks_in_tags_with_trace_room(llama):
+    # Inkling thinks with thinking off. The first channel call now lets it
+    # think in its tags (trace kept out of the reply) instead of wasting a
+    # trace-only call after every start.
     sent, replies = llama
     replies.append(_msg("hey!"))
     assert _turn().reply == "hey!"
     assert sent[0]["max_tokens"] == 80 + 1024
-    assert sent[0]["chat_template_kwargs"] == {"enable_thinking": False, "reasoning_effort": "none"}
+    assert sent[0]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
 
 
 def test_channel_retry_thinks_in_tags_with_real_room_and_no_prefill(llama):
@@ -172,10 +174,15 @@ def test_summarizer_prose_call_retries_in_tags_with_room(llama):
     raw = asyncio.run(client.call_groq_raw("Summarize", max_completion_tokens=616))
     assert json.loads(raw) == {"add": [], "update": []}
     assert len(sent) == 2
-    assert sent[0]["chat_template_kwargs"]["reasoning_effort"] == "none"
-    assert _last(sent[1])["content"] != client.NO_THINK_PREFILL
-    assert sent[1]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
-    assert sent[1]["max_tokens"] == sent[0]["max_tokens"] + 1024
+    # Known think-anyway models start in tags, so a usable first reply needs
+    # no second call; a trace-only first reply still retries in tags.
+    assert sent[0]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
+    if len(sent) == 2:
+        assert _last(sent[1])["content"] != client.NO_THINK_PREFILL
+        assert sent[1]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
+        assert sent[1]["max_tokens"] == sent[0]["max_tokens"] + 1024
+    else:
+        assert len(sent) == 1
     replies.append(_msg('{"kept": []}'))
     asyncio.run(client.call_groq_raw("Summarize again", max_completion_tokens=616))
     assert len(sent) == 3
