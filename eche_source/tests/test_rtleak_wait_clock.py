@@ -37,27 +37,35 @@ def test_fast_reply_gets_no_clock():
     msg = FakeMessage()
 
     async def main():
-        async with W.watching(msg, delay=0.05, me=ME):
+        async with W.watching(msg, delay=0.05, me=ME) as clock:
             with W.reply_call():
                 W.started()
+            clock.posting()
+            await clock.posted()
             await asyncio.sleep(0.1)
 
     run(main())
     assert msg.events == []
 
 
-def test_slow_start_adds_then_removes_when_the_reply_starts():
+def test_clock_stays_through_generation_until_the_reply_is_posted():
+    # 2026-11-30: the user wants the clock up until the reply is actually posted.
     msg = FakeMessage()
 
     async def main():
-        async with W.watching(msg, delay=0.02, me=ME):
+        async with W.watching(msg, delay=0.02, me=ME) as clock:
             await asyncio.sleep(0.06)  # queue / model load
             assert msg.events == [("add", W.EMOJI)]
             with W.reply_call():
-                W.started()
-            await asyncio.sleep(0.01)
+                W.started()  # the model starts: the clock stays
+            await asyncio.sleep(0.05)  # generating
+            assert msg.events == [("add", W.EMOJI)]
+            clock.posting()
+            await asyncio.sleep(0.02)  # sending
+            assert msg.events == [("add", W.EMOJI)]
+            await clock.posted()
             assert msg.events[-1] == ("remove", W.EMOJI, ME)
-            await asyncio.sleep(0.05)  # generating: no clock comes back
+            await asyncio.sleep(0.05)  # no clock comes back
 
     run(main())
     assert msg.events == [("add", W.EMOJI), ("remove", W.EMOJI, ME)]
@@ -191,3 +199,42 @@ def test_send_reply_marks_responding():
     assert ("add", W.EMOJI) in msg.events
     assert msg.events[-1][0] in ("remove", "reply")
     assert ("remove", W.EMOJI, ME) in msg.events
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_send_reply_removes_the_clock_after_posting(fails):
+    from types import SimpleNamespace
+
+    from cogs.events import on_message as om
+
+    msg = FakeMessage()
+    order = []
+
+    async def send(content, **_k):
+        order.append(("send-start", list(msg.events)))
+        await asyncio.sleep(0.02)
+        if fails:
+            raise RuntimeError("discord down")
+        order.append(("sent", list(msg.events)))
+        return SimpleNamespace(id=1)
+
+    msg.channel = SimpleNamespace(id=3, send=send)
+    msg.author = SimpleNamespace(id=1, display_name="ana")
+    msg.guild = SimpleNamespace(id=2)
+    msg.to_reference = lambda **_k: None
+
+    async def main():
+        async with W.watching(msg, delay=0.01, me=ME):
+            await asyncio.sleep(0.05)  # slow generation: the clock is up
+            try:
+                await om._send_reply(msg, "hello there")
+            except RuntimeError:
+                pass
+            assert msg.events == [("add", W.EMOJI), ("remove", W.EMOJI, ME)]
+
+    run(main())
+    # Still up while the message was being sent; gone right after.
+    assert order[0] == ("send-start", [("add", W.EMOJI)])
+    if not fails:
+        assert order[1] == ("sent", [("add", W.EMOJI)])
+    assert msg.events == [("add", W.EMOJI), ("remove", W.EMOJI, ME)]
