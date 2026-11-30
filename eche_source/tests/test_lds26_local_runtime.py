@@ -272,6 +272,49 @@ def test_model_roots_are_automatic_and_keep_extra_folders(tmp_path, monkeypatch)
     assert aliases == ["Inkling-2-Mini", "other"]
 
 
+def test_roots_include_waerhouse_models_and_env_extra_dirs(tmp_path, monkeypatch):
+    """Managed <home>/eche/data also scans <home>/models/gguf. Standalone paths do not."""
+    home = tmp_path / "home"
+    data = home / "eche" / "data"
+    package = tmp_path / "pkg"
+    user_home = tmp_path / "user-home"
+    extra = tmp_path / "from-env"
+    missing = tmp_path / "missing"
+    for folder in (data, package, user_home, extra):
+        folder.mkdir(parents=True)
+    (home / "models" / "gguf" / "inkling2-mini-uncensored").mkdir(parents=True)
+    (home / "models" / "gguf" / "inkling2-mini-uncensored" / "Inkling-2-Mini-Uncensored-AD-Q4_K.gguf").write_bytes(b"GGUF")
+    (home / "models" / "gguf" / "inkling2-mini-uncensored" / "mmproj-Inkling-2-Mini-Uncensored-F16.gguf").write_bytes(b"GGUF")
+    (extra / "env-model.gguf").write_bytes(b"GGUF")
+    monkeypatch.setattr("core.paths.user_dir", lambda: str(data))
+    monkeypatch.setattr("core.paths.package_root", lambda: str(package))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user_home))
+    monkeypatch.setattr(config, "public_value", lambda key: "")
+    monkeypatch.delenv("ECHE_EXTRA_MODEL_DIRS", raising=False)
+
+    roots = gguf.roots()
+    managed = home / "models" / "gguf"
+    assert roots[:4] == [data / "models" / "gguf", package / "models" / "gguf", user_home / "models", managed]
+    aliases = sorted(entry.alias for entry in gguf.discover(include_ollama=False))
+    assert aliases == ["Inkling-2-Mini-Uncensored-AD-Q4_K"]
+
+    monkeypatch.setenv("ECHE_EXTRA_MODEL_DIRS", os.pathsep.join([str(extra), "relative", str(missing), str(extra)]))
+    roots = gguf.roots()
+    assert extra.resolve() in roots
+    assert all(Path(item).name != "missing" and Path(item).name != "relative" for item in roots)
+    aliases = sorted(entry.alias for entry in gguf.discover(include_ollama=False))
+    assert aliases == ["Inkling-2-Mini-Uncensored-AD-Q4_K", "env-model"]
+
+    standalone = tmp_path / "standalone-data"
+    standalone.mkdir()
+    monkeypatch.setattr("core.paths.user_dir", lambda: str(standalone))
+    monkeypatch.delenv("ECHE_EXTRA_MODEL_DIRS", raising=False)
+    roots = gguf.roots()
+    assert standalone / "models" / "gguf" in roots
+    assert managed not in roots
+    assert extra.resolve() not in roots
+
+
 # ---------------------------------------------------------------- Qt: wheel guard and Settings
 
 

@@ -28,21 +28,51 @@ class GgufEntry:
     read_only: bool
 
 
+def _managed_models_dir(user_root) -> Path | None:
+    """``<home>/models/gguf`` when data lives at ``<home>/eche/data``."""
+    data = Path(user_root)
+    if data.name.lower() != "data" or data.parent.name.lower() != "eche":
+        return None
+    return data.parent.parent / "models" / "gguf"
+
+
+def _env_extra_dirs() -> list[Path]:
+    """Absolute existing folders from ``ECHE_EXTRA_MODEL_DIRS`` (os.pathsep-separated)."""
+    raw = (os.environ.get("ECHE_EXTRA_MODEL_DIRS") or "").strip()
+    if not raw:
+        return []
+    from core.runtime.config import validate_extra_dirs
+
+    return validate_extra_dirs(raw)
+
+
 def roots() -> list[Path]:
     """Automatic folders, then validated extra directories.
 
     Automatic: ``<user_dir>/models/gguf`` (where Eche downloads), the install's own
-    ``<package_root>/models/gguf`` when the data folder points elsewhere, and ``~/models``.
+    ``<package_root>/models/gguf`` when the data folder points elsewhere, ``~/models``,
+    and ``<home>/models/gguf`` when ``user_dir`` is ``<home>/eche/data``.
+    ``ECHE_EXTRA_MODEL_DIRS`` (path-separated absolute folders) is next, then
+    the saved extra directories. Missing automatic folders stay in the list;
+    invalid env or settings entries are ignored.
     """
     from core.paths import package_root, user_dir
     from core.runtime.config import extra_dirs_from_settings
 
-    found = [Path(user_dir()) / "models" / "gguf"]
+    data = Path(user_dir())
+    found = [data / "models" / "gguf"]
     try:
         found.append(Path(package_root()) / "models" / "gguf")
     except Exception:
         pass
     found.append(Path.home() / "models")
+    managed = _managed_models_dir(data)
+    if managed is not None:
+        found.append(managed)
+    try:
+        found.extend(_env_extra_dirs())
+    except Exception:
+        pass
     try:
         found.extend(extra_dirs_from_settings())
     except Exception:
