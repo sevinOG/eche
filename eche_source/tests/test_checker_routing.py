@@ -84,8 +84,11 @@ class RoutingTests(unittest.TestCase):
         for key in RETIRED:
             self.assertNotIn(key, PUBLIC_KEYS)
             self.assertNotIn(key, ENV_MAP)
-        from core.secrets import RETIRED_PUBLIC_KEYS
-        self.assertEqual(set(RETIRED) | {"tool_asset"}, set(RETIRED_PUBLIC_KEYS))
+        from core.secrets import KEEP_MEMORY_CAPS, MEMORY_CAP_KEYS, RETIRED_PUBLIC_KEYS
+        expected = set(RETIRED) | {"tool_asset", "ollama_num_ctx"}
+        if not KEEP_MEMORY_CAPS:
+            expected |= set(MEMORY_CAP_KEYS)
+        self.assertEqual(expected, set(RETIRED_PUBLIC_KEYS))
         self.assertEqual(set(RETIRED), set(C.RETIRED_CHECKER_KEYS))
 
 

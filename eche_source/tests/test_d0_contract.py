@@ -1,14 +1,13 @@
 """Settings contract for the maintainer's D0 secrets.py commit.
 
-These tests fail until D0 lands. They are marked xfail so this branch stays
-green. Do not edit core/secrets.py to make them pass.
+D0 landed; these pass. public_value returns the stored text as is: code
+that runs llama-server must still call valid_runtime_server_path.
 """
 
 from __future__ import annotations
 
 import json
 
-import pytest
 
 from core import secrets
 
@@ -41,28 +40,22 @@ NEW_PUBLIC = (
     "runtime_extra_dirs",
 )
 
-XFAIL = pytest.mark.xfail(strict=False, reason="needs D0 secrets.py commit")
-
-
 def _write_settings(root, payload: dict) -> None:
     config = root / "config"
     config.mkdir(parents=True, exist_ok=True)
     (config / "settings.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
-@XFAIL
 def test_d0_new_public_keys_are_recognized():
     for key in NEW_PUBLIC:
         assert key in secrets.PUBLIC_KEYS
 
 
-@XFAIL
 def test_d0_public_value_reads_chat_ctx(tmp_path):
     _write_settings(tmp_path, {"chat_ctx": "8192"})
     assert secrets.public_value("chat_ctx", str(tmp_path)) == "8192"
 
 
-@XFAIL
 def test_d0_public_value_reads_runtime_settings(tmp_path):
     _write_settings(tmp_path, {
         "runtime_backend": "vulkan",
@@ -75,14 +68,12 @@ def test_d0_public_value_reads_runtime_settings(tmp_path):
     assert secrets.public_value("runtime_extra_dirs", root) == r"C:\models"
 
 
-@XFAIL
 def test_d0_meta_api_key_is_a_secret_and_maps_to_env():
     assert "meta_api_key" in secrets.SECRET_KEYS
     assert secrets.ENV_MAP.get("meta_api_key") == "META_API_KEY"
     assert "meta_api_key" not in secrets.PUBLIC_KEYS
 
 
-@XFAIL
 def test_d0_retires_memory_caps_and_ollama_num_ctx():
     assert len(RETIRED) == 17
     for key in RETIRED:
@@ -90,7 +81,6 @@ def test_d0_retires_memory_caps_and_ollama_num_ctx():
         assert key in secrets.RETIRED_PUBLIC_KEYS
 
 
-@XFAIL
 def test_d0_retired_values_are_not_returned(tmp_path):
     _write_settings(tmp_path, {"memory_prompt_chars": "3500", "ollama_num_ctx": "8192"})
     root = str(tmp_path)

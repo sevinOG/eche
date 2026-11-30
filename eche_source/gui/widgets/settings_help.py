@@ -323,14 +323,17 @@ FIELD_HELP: dict[str, tuple[str, str]] = {
         "field blank to keep the default. Background calls (summaries, heckles) "
         "never think and are not affected.",
     ),
-    "ollama_num_ctx": (
-        "Context window (Ollama)",
+    "chat_ctx": (
+        "Context window",
         "### What is this?\n"
-        "How many tokens of prompt plus reply the local model holds at once "
-        "(Ollama `num_ctx`). Default 8192, which fits a Discord turn.\n\n"
+        "How many tokens of prompt plus reply a local model holds at once "
+        "(llama.cpp and Ollama `num_ctx`). Default 4096, which fits a Discord turn. "
+        "The range is 2048 to 8192.\n\n"
         "### Trade-off\n"
-        "Bigger uses more VRAM and loads slower. Changing it makes Ollama reload "
-        "the model on the next message.",
+        "Bigger uses more VRAM and loads slower. Changing it reloads the local "
+        "model on the next message.\n\n"
+        "Memory and history sizes are no longer separate settings. They use "
+        "built-in defaults.",
     ),
     "unifier": (
         "Unifier (how the prompt is assembled)",

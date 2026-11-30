@@ -116,8 +116,15 @@ def _settings_stamp() -> tuple[str, float | None]:
 
 
 def raw_value(key: str) -> str:
-    """Saved text for a cap: settings.json, else the env var. Blank when neither."""
+    """Saved text for a cap: settings.json, else the env var. Blank when neither.
+
+    Blank (the built-in default) when core.secrets has retired the caps
+    (KEEP_MEMORY_CAPS False): neither a stale settings value nor the env
+    var applies then.
+    """
     cap = BY_KEY[key]
+    if not caps_enabled():
+        return ""
     raw = ""
     try:
         from core.secrets import public_value
@@ -128,6 +135,15 @@ def raw_value(key: str) -> str:
     if not raw:
         raw = (os.environ.get(cap.env) or "").strip()
     return raw
+
+
+def caps_enabled() -> bool:
+    """True when custom caps are still read (core.secrets.KEEP_MEMORY_CAPS)."""
+    try:
+        from core.secrets import PUBLIC_KEYS
+    except Exception:
+        return False
+    return all(cap.key in PUBLIC_KEYS for cap in CAPS)
 
 
 def get(key: str) -> int:

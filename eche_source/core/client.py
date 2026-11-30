@@ -81,8 +81,9 @@ DEFAULT_OLLAMA_MODEL = "llama3"
 # Free router. A paid model id from openrouter.ai/models can replace it.
 DEFAULT_OPENROUTER_MODEL = "openrouter/free"
 # A Discord turn fits here. The Modelfile window is much larger and slow to load.
-# Settings → Provider & Model can move it (ollama_num_ctx).
-_OLLAMA_NUM_CTX = 8192
+# Settings → Provider & Model can move it (chat_ctx). Error-path fallback
+# only; the live default is core.ollama_thinking.DEFAULT_NUM_CTX.
+_OLLAMA_NUM_CTX = 4096
 # Thinking tokens share the reply cap. Leave the answer room beside them.
 # Settings → Provider & Model can move it (reasoning_budget).
 _THINK_ROOM = 1024

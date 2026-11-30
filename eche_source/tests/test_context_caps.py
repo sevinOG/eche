@@ -28,10 +28,28 @@ from core import secrets  # noqa: E402
 from core import summarizer_prompt as sp  # noqa: E402
 
 
+def kept_caps():
+    """Run as if core.secrets.KEEP_MEMORY_CAPS were True.
+
+    The caps are retired by default (custom values dropped). These tests
+    keep the slider plumbing working so flipping the flag back is one line.
+    """
+    keys = tuple(secrets.MEMORY_CAP_KEYS)
+    public = tuple(secrets.PUBLIC_KEYS) + tuple(k for k in keys if k not in secrets.PUBLIC_KEYS)
+    retired = tuple(k for k in secrets.RETIRED_PUBLIC_KEYS if k not in keys)
+    stack = mock.patch.multiple(secrets, PUBLIC_KEYS=public, RETIRED_PUBLIC_KEYS=retired)
+    return stack
+
+
 class TempRoot(unittest.TestCase):
     """Every test gets its own ECHE_USER_ROOT and no cap env vars."""
 
     def setUp(self):
+        self._caps = kept_caps()
+        self._caps.start()
+        self.addCleanup(self._caps.stop)
+        secrets.clear_load_cache()
+        self.addCleanup(secrets.clear_load_cache)
         self.root = tempfile.mkdtemp(prefix="eche-caps-")
         env = {k: v for k, v in os.environ.items() if not k.startswith("ECHE_")}
         env["ECHE_USER_ROOT"] = self.root
@@ -60,7 +78,9 @@ class CapTable(unittest.TestCase):
         self.assertEqual(len(cc.KEYS), len(set(cc.KEYS)))
         for cap in cc.CAPS:
             with self.subTest(cap=cap.key):
-                self.assertIn(cap.key, secrets.PUBLIC_KEYS)
+                self.assertIn(cap.key, secrets.MEMORY_CAP_KEYS)
+                live = secrets.PUBLIC_KEYS if secrets.KEEP_MEMORY_CAPS else secrets.RETIRED_PUBLIC_KEYS
+                self.assertIn(cap.key, live)
                 self.assertLessEqual(cap.low, cap.default)
                 self.assertLessEqual(cap.default, cap.high)
                 self.assertGreater(cap.step, 0)
@@ -367,6 +387,43 @@ class ThreadCaps(TempRoot):
         self.assertIn("Post 5.", tail)
         self.assertEqual(tt.posted_so_far([]), "(nothing yet)")
 
+
+
+
+@unittest.skipIf(secrets.KEEP_MEMORY_CAPS, "custom memory caps are kept")
+class RetiredCaps(unittest.TestCase):
+    """KEEP_MEMORY_CAPS False: saved values and env vars are ignored."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="eche-caps-retired-")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ECHE_")}
+        env["ECHE_USER_ROOT"] = self.root
+        env["ECHE_MEMORY_PROMPT_CHARS"] = "1200"
+        self._env = mock.patch.dict(os.environ, env, clear=True)
+        self._env.start()
+        os.makedirs(os.path.join(self.root, "config"), exist_ok=True)
+        cc.clear_cache()
+        secrets.clear_load_cache()
+
+    def tearDown(self):
+        self._env.stop()
+        cc.clear_cache()
+        secrets.clear_load_cache()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_saved_and_env_values_use_defaults(self):
+        with open(secrets.settings_path(self.root), "w", encoding="utf-8") as fh:
+            json.dump({"memory_prompt_chars": "1500", "local_history_turns": "3"}, fh)
+        self.assertFalse(cc.caps_enabled())
+        self.assertEqual(cc.raw_value("memory_prompt_chars"), "")
+        self.assertEqual(cc.get("memory_prompt_chars"), cc.BY_KEY["memory_prompt_chars"].default)
+        self.assertEqual(cc.get("local_history_turns"), cc.BY_KEY["local_history_turns"].default)
+
+    def test_save_all_drops_caps(self):
+        secrets.save_all({"memory_prompt_chars": "1500", "provider_backend": "cloud"}, self.root)
+        with open(secrets.settings_path(self.root), encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertNotIn("memory_prompt_chars", saved)
 
 if __name__ == "__main__":
     unittest.main()

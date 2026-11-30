@@ -129,7 +129,7 @@ class ReasoningTestBase(unittest.TestCase):
 
 class CapableModelTests(ReasoningTestBase):
     def test_capable_model_gets_think_budget_ctx_and_qwen_sampling(self):
-        self.settings({"reasoning_ollama": "1", "ollama_num_ctx": "4096",
+        self.settings({"reasoning_ollama": "1", "chat_ctx": "6144",
                        "reasoning_budget": "512"})
         fake = FakeOllama(caps=["completion", "tools", "thinking"],
                           chat_replies=[native("Five.", thinking="2+3 is 5")])
@@ -137,7 +137,7 @@ class CapableModelTests(ReasoningTestBase):
         body = fake.chat_bodies()[0]
         self.assertTrue(fake.calls[-1][0].endswith("/api/chat"))
         self.assertIs(body["think"], True)
-        self.assertEqual(body["options"]["num_ctx"], 4096)
+        self.assertEqual(body["options"]["num_ctx"], 6144)
         self.assertEqual(body["options"]["num_predict"], 64 + 512)
         self.assertEqual(body["options"]["temperature"], 0.6)
         self.assertEqual(body["options"]["top_p"], 0.95)
@@ -151,7 +151,7 @@ class CapableModelTests(ReasoningTestBase):
         body = fake.chat_bodies()[0]
         self.assertIs(body["think"], False)
         self.assertEqual(body["options"]["num_predict"], 64)
-        self.assertEqual(body["options"]["num_ctx"], 8192)
+        self.assertEqual(body["options"]["num_ctx"], ot.DEFAULT_NUM_CTX)
         self.assertEqual(body["options"]["temperature"], 0.7)
         self.assertNotIn("top_k", body["options"])
 
@@ -370,7 +370,7 @@ class ModeAndSettingsTests(unittest.TestCase):
 
     def test_new_keys_are_public_settings(self):
         from core.secrets import PUBLIC_KEYS
-        for key in ("reasoning_budget", "ollama_num_ctx", "reasoning_models",
+        for key in ("reasoning_budget", "chat_ctx", "reasoning_models",
                     "reasoning_temperature", "reasoning_top_p", "reasoning_top_k"):
             self.assertIn(key, PUBLIC_KEYS)
 

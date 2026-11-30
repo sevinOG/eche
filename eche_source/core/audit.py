@@ -53,7 +53,7 @@ _SECRET_KEYS = (
     "token", "nonce", "client_secret", "client_id", "bearer", "discord_token",
     "groq_api_key", "openrouter_api_key", "xai_api_key", "google_api_key", "gemini_api_key",
     "x-goog-api-key",
-    "us_access_token", "us_secret_token", "inf_api_key",
+    "us_access_token", "us_secret_token", "inf_api_key", "meta_api_key",
     # Prompt and media bytes never belong in the log (ids, categories, rule
     # ids, footer hash, and sha256 prefixes only).
     "prompt", "snippet", "user_prompt", "sent_prompt", "excerpt",
@@ -165,6 +165,7 @@ def _configured_secret_values() -> list[str]:
         secret_keys = set(SECRET_KEYS) | {
             "discord_token", "inf_api_key", "openrouter_api_key",
             "us_access_token", "us_secret_token", "xai_api_key", "gemini_api_key",
+            "meta_api_key",
         }
         for key in secret_keys:
             val = str(cfg.get(key) or "").strip()

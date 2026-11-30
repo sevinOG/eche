@@ -208,9 +208,12 @@ def think_field(want: bool, caps: frozenset | None):
 # ---------------------------------------------------------------------------
 # Settings: context window and thinking budget
 # ---------------------------------------------------------------------------
-DEFAULT_NUM_CTX = 8192
-NUM_CTX_MIN = 512
-NUM_CTX_MAX = 262144
+# One context setting (chat_ctx) for llama.cpp and Ollama, 2048..8192.
+# USER DECISION (open): Ollama's blank default dropped 8192 -> 4096 to match
+# llama.cpp. Revert by setting this back to 8192.
+DEFAULT_NUM_CTX = 4096
+NUM_CTX_MIN = 2048
+NUM_CTX_MAX = 8192
 # Thinking shares num_predict with the reply. This much is added for the trace.
 DEFAULT_THINK_BUDGET = 1024
 THINK_BUDGET_MIN = 0
@@ -241,9 +244,9 @@ def clamp_int(raw, default: int, low: int, high: int) -> int:
 
 
 def num_ctx() -> int:
-    """Ollama context window. Settings → Provider & Model, else 8192."""
+    """Chat context window (Ollama num_ctx). Settings chat_ctx, else DEFAULT_NUM_CTX."""
     return clamp_int(
-        _saved("ollama_num_ctx", "OLLAMA_NUM_CTX"),
+        _saved("chat_ctx", "ECHE_CHAT_CTX"),
         DEFAULT_NUM_CTX, NUM_CTX_MIN, NUM_CTX_MAX,
     )
 

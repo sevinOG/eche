@@ -27,6 +27,7 @@ SECRET_KEYS = (
     "us_secret_token",   # US_SECRET_TOKEN (Unsplash)
     "xai_api_key",       # stored encrypted; read via load_all only, not ENV_MAP
     "gemini_api_key",    # web search (Gemini + Google Search); like xai_api_key, not exported via ENV_MAP
+    "meta_api_key",      # META_API_KEY (Meta Llama API chat slot)
 )
 
 PUBLIC_KEYS = (
@@ -35,7 +36,10 @@ PUBLIC_KEYS = (
     "cloud_model",         # Cloud (Groq) model id
     "ollama_model",        # Local Ollama model id
     "openrouter_model",    # OpenRouter model id (author/slug)
-    "provider_backend",    # cloud | openrouter | ollama
+    "provider_backend",    # cloud | openrouter | ollama | xai | meta | llamacpp
+    "llamacpp_model",      # built-in llama.cpp runtime: GGUF alias
+    "xai_model",           # xAI chat model id (key: the Imagine xai_api_key)
+    "meta_model",          # Meta Llama API model id
     "summarizer_model",
     "summarizer_prompt_path",
     "project_path",
@@ -57,28 +61,19 @@ PUBLIC_KEYS = (
     "reasoning_openrouter",       # "1" lets OpenRouter think. Blank stays off.
     "reasoning_ollama",           # "1" lets Ollama think. Blank stays off.
     "reasoning_budget",           # extra output tokens for a thinking trace; blank uses 1024
-    "ollama_num_ctx",             # Ollama context window; blank uses 8192
+    "chat_ctx",                   # chat context window (tokens); blank uses CHAT_CTX_DEFAULT, clamped CHAT_CTX_MIN..MAX
     "reasoning_temperature",      # thinking turns; blank uses 0.6 for Qwen, else the caller's
     "reasoning_top_p",            # thinking turns; blank uses 0.95 for Qwen
     "reasoning_top_k",            # thinking turns; blank uses 20 for Qwen
     "reasoning_models",           # per Ollama tag: "tag=auto|on|off|low|medium|high; ..."
-    # Context & Memory caps (core/context_caps.py). Blank uses the default.
-    "memory_prompt_chars",          # whole memory prompt; blank uses 3500
-    "memory_summary_prompt_chars",  # each long-term summary in the prompt; blank uses 600
-    "episode_prompt_chars",         # server episode in the prompt; blank uses 600
-    "memory_recent_messages",       # full recent messages kept per side; blank uses 3
-    "memory_message_chars",         # one message in the recent buffer; blank/0 = whole message
-    "media_prompt_chars",           # attachment/embed text per turn; blank uses 1600
-    "attachment_text_chars",        # one attached text file; blank uses 1000
-    "media_memory_chars",           # attachment text stored in memory; blank uses 500
-    "memory_fold_every",            # messages per long-term summary update; blank uses 3
-    "memory_summary_chars",         # long-term summary pin target; blank uses 1900
-    "episode_fold_after",           # server lines per episode summary; blank uses 5
-    "episode_summary_chars",        # server episode pin target; blank uses 1900
-    "thread_notes_chars",           # lookup notes carried into thread posts; blank uses 2000
-    "thread_posted_chars",          # earlier posts each thread post sees; blank/0 = all
-    "thread_topic_scan",            # messages searched for a thread subject; blank uses 8
-    "local_history_turns",          # desktop chat turns sent; blank uses 20
+    # Built-in llama.cpp runtime. Paths are owner-GUI only: save_all keeps the
+    # stored value unless the caller passes allow_runtime_paths=True, and both
+    # are validated (see valid_runtime_server_path / runtime_extra_dirs_list).
+    "runtime_backend",              # "", auto, vulkan, hip
+    "runtime_server_path",          # absolute path to llama-server(.exe); validated, never from chat
+    "runtime_extra_dirs",           # extra GGUF folders, ';'-separated; scanned for *.gguf only, never executed
+    "gpu_vram_gb",                  # GPU total for the llama.cpp budget; blank uses 24
+    "gpu_reserve_gb",               # llama.cpp reserve; blank uses 1.5
     "memory_mask_slurs",            # "0" stops masking slurs in memory pins. Blank stays on.
     "asset_enabled",                # "1" turns ?asset on. Blank or missing stays OFF.
     "asset_owner_only",             # blank or missing stays ON (owner only). "0" opens it to the guild.
@@ -104,13 +99,159 @@ RETIRED_PUBLIC_KEYS = (
     # install hid the chat asset tool while the pictures line said it existed.
     # The Asset switch (asset_enabled) alone decides now.
     "tool_asset",
+    # Replaced by chat_ctx (one context setting for llama.cpp and Ollama).
+    "ollama_num_ctx",
 )
+
+# The 16 Context & Memory caps (core/context_caps.py). Retired 2026-11-28:
+# memory/history sizes use the built-in defaults in core/context_caps.py and
+# saved custom values are dropped, not mapped. USER DECISION (open): set KEEP_MEMORY_CAPS = True to keep reading
+# them (then regenerate core/official_imagine.sha256).
+KEEP_MEMORY_CAPS = False
+MEMORY_CAP_KEYS = (
+    "memory_prompt_chars",
+    "memory_summary_prompt_chars",
+    "episode_prompt_chars",
+    "memory_recent_messages",
+    "memory_message_chars",
+    "media_prompt_chars",
+    "attachment_text_chars",
+    "media_memory_chars",
+    "memory_fold_every",
+    "memory_summary_chars",
+    "episode_fold_after",
+    "episode_summary_chars",
+    "thread_notes_chars",
+    "thread_posted_chars",
+    "thread_topic_scan",
+    "local_history_turns",
+)
+if KEEP_MEMORY_CAPS:
+    PUBLIC_KEYS = PUBLIC_KEYS + MEMORY_CAP_KEYS
+else:
+    RETIRED_PUBLIC_KEYS = RETIRED_PUBLIC_KEYS + MEMORY_CAP_KEYS
+
+# Chat backends. "cloud" is Groq.
+BACKENDS = ("cloud", "ollama", "openrouter", "xai", "meta", "llamacpp")
+# Per-backend model key and default. A blank default means "no model saved":
+# the chat client lists /models (or the GGUF folder) instead of guessing.
+BACKEND_MODEL_KEYS = {
+    "cloud": ("cloud_model", "qwen/qwen3.8-27b"),
+    "ollama": ("ollama_model", "llama3"),
+    "openrouter": ("openrouter_model", "openrouter/free"),
+    "xai": ("xai_model", ""),
+    "meta": ("meta_model", ""),
+    "llamacpp": ("llamacpp_model", ""),
+}
+
+CHAT_CTX_DEFAULT = 4096
+CHAT_CTX_MIN = 2048
+CHAT_CTX_MAX = 8192
+RUNTIME_BACKENDS = ("auto", "vulkan", "hip")
+_SERVER_NAMES = ("llama-server", "llama-server.exe")
+_MAX_EXTRA_DIRS = 8
+
+
+def chat_ctx_value(raw) -> int:
+    """chat_ctx as tokens: blank or junk is CHAT_CTX_DEFAULT, else clamped."""
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return CHAT_CTX_DEFAULT
+    try:
+        value = int(float(text))
+    except (TypeError, ValueError):
+        return CHAT_CTX_DEFAULT
+    return max(CHAT_CTX_MIN, min(CHAT_CTX_MAX, value))
+
+
+def _clean_chat_ctx(raw) -> str:
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return ""
+    try:
+        float(text)
+    except (TypeError, ValueError):
+        return ""
+    return str(chat_ctx_value(text))
+
+
+def _clean_gb(raw, high: float) -> str:
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return ""
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return ""
+    if not (0 < value <= high):
+        return ""
+    return text
+
+
+def valid_runtime_server_path(raw) -> str:
+    """The llama-server executable path, or '' when it is not safe to run.
+
+    Absolute, an existing regular file, named exactly llama-server or
+    llama-server.exe, and the same rules hold for the resolved target of a
+    link. Never a folder. The caller still sets it only from the owner GUI.
+    """
+    text = str(raw if raw is not None else "").strip().strip('"')
+    if not text or "\x00" in text:
+        return ""
+    if not os.path.isabs(text):
+        return ""
+    for candidate in (text, os.path.realpath(text)):
+        if not os.path.isabs(candidate):
+            return ""
+        if os.path.basename(candidate).lower() not in _SERVER_NAMES:
+            return ""
+        try:
+            info = os.stat(candidate)
+        except OSError:
+            return ""
+        if not stat.S_ISREG(info.st_mode):
+            return ""
+    return os.path.abspath(text)
+
+
+def runtime_extra_dirs_list(raw) -> list[str]:
+    """Extra GGUF folders: absolute existing directories only, at most 8.
+
+    These are scanned for *.gguf files. Nothing in them is ever executed.
+    """
+    text = str(raw if raw is not None else "")
+    out: list[str] = []
+    for part in text.replace("\n", ";").split(";"):
+        item = part.strip().strip('"')
+        if not item or "\x00" in item or not os.path.isabs(item):
+            continue
+        if not os.path.isdir(item):
+            continue
+        item = os.path.abspath(item)
+        if item not in out:
+            out.append(item)
+        if len(out) >= _MAX_EXTRA_DIRS:
+            break
+    return out
+
+
+def _clean_runtime_public(public: dict) -> dict:
+    data = dict(public)
+    data["chat_ctx"] = _clean_chat_ctx(data.get("chat_ctx"))
+    backend = str(data.get("runtime_backend") or "").strip().lower()
+    data["runtime_backend"] = backend if backend in RUNTIME_BACKENDS else ""
+    data["runtime_server_path"] = valid_runtime_server_path(data.get("runtime_server_path"))
+    data["runtime_extra_dirs"] = ";".join(runtime_extra_dirs_list(data.get("runtime_extra_dirs")))
+    data["gpu_vram_gb"] = _clean_gb(data.get("gpu_vram_gb"), 256.0)
+    data["gpu_reserve_gb"] = _clean_gb(data.get("gpu_reserve_gb"), 64.0)
+    return data
 
 # Map settings key -> environment variable used by the bot
 ENV_MAP = {
     "discord_token": "DISCORD_TOKEN",
     "inf_api_key": "GROQ_API_KEY",
     "openrouter_api_key": "OPENROUTER_API_KEY",
+    "meta_api_key": "META_API_KEY",
     "us_access_token": "US_ACCESS_TOKEN",
     "us_secret_token": "US_SECRET_TOKEN",
     "home_server_id": "HOME_SERVER_ID",
@@ -436,6 +577,88 @@ def _migrate_plaintext_settings(root: str) -> None:
         _write_json(path, data)
 
 
+_MIGRATION_BACKUP = "settings.json.pre-retire.bak"
+
+
+def _read_json_strict(path: str):
+    """(ok, data). ok is False when the file exists but is not a JSON object."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return True, {}
+    except OSError:
+        return False, None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False, None
+    if not isinstance(data, dict):
+        return False, None
+    return True, data
+
+
+def _atomic_write_unique(path: str, text: str) -> None:
+    """Write beside the target under a unique name, then os.replace."""
+    import uuid
+
+    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
+def migrate_retired_settings(root: str | None = None) -> bool:
+    """Rewrite settings.json once without RETIRED_PUBLIC_KEYS. True when it rewrote.
+
+    Only when the file parsed as a JSON object: a missing, unreadable, or
+    corrupt file is never written. The original is copied to
+    settings.json.pre-retire.bak first (kept if one exists). Every other key
+    and value is kept as is. Only settings.json is touched, never the DPAPI
+    secrets file. Safe to run twice and from two processes: both write the
+    same content through a unique temp file and os.replace.
+    """
+    root = root or _user_root()
+    path = settings_path(root)
+    ok, data = _read_json_strict(path)
+    if not ok or not data:
+        return False
+    found = [key for key in RETIRED_PUBLIC_KEYS if key in data]
+    if not found:
+        return False
+    backup = os.path.join(os.path.dirname(path), _MIGRATION_BACKUP)
+    try:
+        if not os.path.exists(backup):
+            with open(path, "rb") as f:
+                original = f.read()
+            with open(backup, "wb") as f:
+                f.write(original)
+                f.flush()
+                os.fsync(f.fileno())
+    except OSError:
+        return False
+    kept = {key: value for key, value in data.items() if key not in RETIRED_PUBLIC_KEYS}
+    try:
+        _atomic_write_unique(path, json.dumps(kept, indent=2) + "\n")
+    except OSError:
+        return False
+    try:
+        from core.audit import safe_activity
+        safe_activity("settings-migrate", outcome="success", dropped=len(found))
+    except Exception:
+        pass
+    return True
+
+
 _load_cache_lock = threading.Lock()
 _load_cache: dict[str, tuple[tuple, dict[str, str]]] = {}
 
@@ -466,6 +689,11 @@ def load_all(root: str | None = None) -> dict[str, str]:
             return dict(hit[1])
     os.makedirs(os.path.join(root, "config"), exist_ok=True)
     _migrate_plaintext_settings(root)
+    try:
+        if migrate_retired_settings(root):
+            finger = _settings_fingerprint(root)
+    except Exception:
+        pass
 
     public = _load_public(root)
     secrets = _load_encrypted_secrets(root)
@@ -502,9 +730,10 @@ def load_all(root: str | None = None) -> dict[str, str]:
                 out["project_path"] = root or os.getcwd()
 
     backend = (out.get("provider_backend") or "").strip().lower()
-    if backend not in ("cloud", "ollama", "openrouter"):
+    if backend not in BACKENDS:
         out["provider_backend"] = "cloud"
         backend = "cloud"
+    out.update(_clean_runtime_public(out))
 
     legacy = (out.get("groq_model") or "").strip()
     cloud_m = (out.get("cloud_model") or "").strip()
@@ -567,6 +796,11 @@ def load_all(root: str | None = None) -> dict[str, str]:
             else _OPENROUTER_DEFAULT if backend == "openrouter"
             else _CLOUD_DEFAULT
         )
+
+    if backend in ("xai", "meta", "llamacpp"):
+        key, default = BACKEND_MODEL_KEYS[backend]
+        out[key] = reject_image_model(out.get(key), default)
+        out["groq_model"] = out[key]
 
     with _load_cache_lock:
         _load_cache[root] = (finger, dict(out))
@@ -650,7 +884,13 @@ def _notify_asset_toggle_owners(lines: list[str]) -> None:
         return
 
 
-def save_all(data: dict[str, Any], root: str | None = None) -> None:
+def save_all(data: dict[str, Any], root: str | None = None, *, allow_runtime_paths: bool = False) -> None:
+    """Save settings. ``allow_runtime_paths`` is for the owner's Settings window only.
+
+    Without it, runtime_server_path and runtime_extra_dirs keep their stored
+    values whatever ``data`` says, so no chat, bridge, or agent path can point
+    Eche at a program to run.
+    """
     root = root or _user_root()
     clear_load_cache()
     os.makedirs(os.path.join(root, "config"), exist_ok=True)
@@ -658,22 +898,16 @@ def save_all(data: dict[str, Any], root: str | None = None) -> None:
     public = {k: str(data.get(k) or "").strip() for k in PUBLIC_KEYS}
     try:
         from core.media_scan import reject_image_model
-        for key, default in (
-            ("cloud_model", "qwen/qwen3.8-27b"),
-            ("ollama_model", "llama3"),
-            ("openrouter_model", "openrouter/free"),
-            ("groq_model", ""),
-        ):
+        for key, default in (*BACKEND_MODEL_KEYS.values(), ("groq_model", "")):
             if key in public:
                 public[key] = reject_image_model(public[key], default)
         backend = (public.get("provider_backend") or data.get("provider_backend") or "").strip().lower()
+        if backend and backend not in BACKENDS:
+            public["provider_backend"] = "cloud"
+            backend = "cloud"
         if not public.get("groq_model"):
-            if backend == "ollama":
-                public["groq_model"] = public.get("ollama_model") or "llama3"
-            elif backend == "openrouter":
-                public["groq_model"] = public.get("openrouter_model") or "openrouter/free"
-            else:
-                public["groq_model"] = public.get("cloud_model") or "qwen/qwen3.8-27b"
+            key, default = BACKEND_MODEL_KEYS.get(backend, BACKEND_MODEL_KEYS["cloud"])
+            public["groq_model"] = public.get(key) or default
     except Exception:
         pass
     from core.home_id import parse_home_server_id
@@ -684,6 +918,14 @@ def save_all(data: dict[str, Any], root: str | None = None) -> None:
 
     existing = _load_encrypted_secrets(root)
     existing_public = _load_public(root)
+    runtime_blocked: list[tuple[str, str]] = []
+    if not allow_runtime_paths:
+        for key in ("runtime_server_path", "runtime_extra_dirs"):
+            kept = existing_public.get(key, "")
+            if key in data and public.get(key, "") != kept:
+                runtime_blocked.append((key, "changed outside the Settings window"))
+            public[key] = kept
+    public = _clean_runtime_public(public)
     entered_xai = bool(secrets.get("xai_api_key"))
     for key in SECRET_KEYS:
         if not secrets.get(key) and existing.get(key):
@@ -696,7 +938,7 @@ def save_all(data: dict[str, Any], root: str | None = None) -> None:
         public["xai_key_epoch"] = CURRENT_XAI_KEY_EPOCH
         secrets["xai_api_key"] = str(data.get("xai_api_key") or "").strip()
 
-    invalid: list[tuple[str, str]] = []
+    invalid: list[tuple[str, str]] = list(runtime_blocked)
     public = couple_asset_toggles(public, invalid=invalid)
     # asset_enabled is default-OFF; couple does not rewrite it. Normalize for the log.
     from core.asset_safety import parse_safety_flag
