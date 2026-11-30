@@ -2660,6 +2660,24 @@ def _format_system_prompt(
     )
 
 
+def tool_schema_tokens(tools: list | None) -> int:
+    """Estimated tokens for the tool JSON sent in payload["tools"].
+
+    The server renders those schemas into the prompt, so they take room in
+    the window the same as the system text. Not counting them let a prompt
+    that "fit" overflow a 4096 window with a 400.
+    """
+    if not tools:
+        return 0
+    from core.ctx_budget import est_tokens
+
+    try:
+        text = json.dumps(list(tools), ensure_ascii=False, separators=(",", ":"), default=str)
+    except Exception:
+        text = str(tools)
+    return est_tokens(text)
+
+
 def chat_messages(
     prompt: str,
     *,
@@ -2684,7 +2702,7 @@ def chat_messages(
     )
     from core.ctx_budget import bind_fixed, fit_user_turn, overhead_tokens, reset_fixed
 
-    fixed = overhead_tokens(system_prompt)
+    fixed = overhead_tokens(system_prompt) + tool_schema_tokens(tools)
     token = bind_fixed(fixed)
     try:
         user = fit_user_turn(prompt, reply_tokens=reply_tokens)

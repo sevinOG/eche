@@ -118,7 +118,29 @@ def chat_ctx() -> int:
         from core.runtime.config import chat_ctx as runtime_chat_ctx
     except ImportError:
         return _inline_chat_ctx()
-    return int(runtime_chat_ctx())
+    saved = int(runtime_chat_ctx())
+    live = _live_server_ctx()
+    if live is not None and live < saved:
+        # A running llama-server keeps the -c it started with. Budgeting for
+        # more than that is a 400 overflow (live 2026-11-30).
+        return live
+    return saved
+
+
+def _live_server_ctx() -> int | None:
+    """Smallest -c of a llama.cpp chat server running in this process, else None."""
+    try:
+        from core.runtime.manager import peek_manager
+
+        manager = peek_manager()
+        if manager is None:
+            return None
+        value = manager.live_chat_ctx()
+    except Exception:
+        return None
+    if value is None:
+        return None
+    return _clamp_window(int(value))
 
 
 def clear_cache() -> None:

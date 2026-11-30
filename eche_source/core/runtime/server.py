@@ -119,6 +119,7 @@ class ManagedServer:
         self.loading = True
         self.stopped = False
         self.argv_redacted: list[str] = []
+        self.ctx = 0  # the -c it was started with; 0 when unknown
         self.offload = OffloadInfo(False)
         self.eof = threading.Event()
         self._chunks: list[str] = []
@@ -250,6 +251,15 @@ class ServerManager:
 
     def get(self, alias: str) -> ManagedServer | None:
         return self._servers.get(alias)
+
+    def live_chat_ctx(self) -> int | None:
+        """Smallest -c of a running chat server here, or None. Never blocks."""
+        sizes = []
+        for alias in list(self._servers):
+            server = self.live(alias)
+            if server is not None and server.kind == "chat" and int(server.ctx or 0) > 0:
+                sizes.append(int(server.ctx))
+        return min(sizes) if sizes else None
 
     def resident_rows(self):
         """In-memory rows for servers this process has not stopped."""
@@ -460,6 +470,7 @@ class ServerManager:
                 "stopped": server.stopped,
                 "api_key": "***",
                 "argv": list(server.argv_redacted),
+                "ctx": int(server.ctx or 0),
             })
         return {"servers": rows, "audit": [dict(item) for item in self.audit]}
 
@@ -546,6 +557,7 @@ class ServerManager:
             since=float(self.clock()),
         )
         server.argv_redacted = redacted
+        server.ctx = _argv_ctx(argv)
         dprint("[runtime] argv " + " ".join(redacted))
         kwargs = _popen_kwargs()
         try:
@@ -563,8 +575,17 @@ class ServerManager:
     def _absorb(self, server: ManagedServer) -> None:
         # One marker per start so a swapped server's lines are easy to find.
         self._write_log(
-            f"--- llama-server start kind={server.kind} alias={server.alias} port={server.port} ---\n"
+            f"--- llama-server start kind={server.kind} alias={server.alias} port={server.port}"
+            + (f" ctx={server.ctx}" if server.ctx else "")
+            + " ---\n"
         )
+        if server.kind == "chat":
+            try:
+                from core.gui_bridge import log as gui_log
+
+                gui_log(f"llama-server chat started with a {server.ctx or '?'}-token context", channel="gpu")
+            except Exception:
+                pass
         stream = getattr(server.proc, "stdout", None)
         if stream is None:
             server.eof.set()
@@ -764,6 +785,13 @@ def ephemeral_port() -> int:
         return int(sock.getsockname()[1])
     finally:
         sock.close()
+
+
+def _argv_ctx(argv) -> int:
+    try:
+        return int(argv[list(argv).index("-c") + 1])
+    except (ValueError, IndexError, TypeError):
+        return 0
 
 
 def _redact_argv(argv, key: str) -> list[str]:
