@@ -205,6 +205,11 @@ def _wire_body(payload: dict, *, model: str = "") -> dict:
     }
     body.pop("reasoning_effort", None)
     body.pop("reasoning", None)
+    if isinstance(body.get("messages"), list):
+        # Strict templates (Qwen) raise on a system message that is not first.
+        from core.providers.template_roles import normalize
+
+        body["messages"] = normalize(body["messages"])
     if model:
         body["model"] = model
     return body
