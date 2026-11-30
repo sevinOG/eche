@@ -2,8 +2,8 @@
 # Server memory as real episodes.
 #
 # An episode is one stretch of conversation with Eche in one channel. It ends
-# after a 20-minute pause, a change of topic, or episode_fold_after
-# turns. A finished episode is summarized once into a record:
+# after a 20-minute pause, a change of topic, or 25 turns. A finished episode
+# is summarized once into a record:
 #   when (start/end), where (guild, channel), who (participant user ids, never
 #   names), what happened, outcome, emotional tone, topics, a salience score,
 #   and links to related episodes.
@@ -32,10 +32,9 @@ _LOCKS: dict[int, asyncio.Lock] = {}
 MAX_STORE = 1900
 PROMPT_CHARS = 600
 _LINE_CHARS = 140
-# Defaults. The live values are Settings → Memory & Prompts → Context & Memory
-# (core/context_caps.py): episode_fold_after (longest episode, in turns),
-# episode_summary_chars, episode_prompt_chars. The pause that ends an episode
-# is ECHE_EPISODE_GAP_MINUTES, else GAP_MINUTES.
+# FOLD_AFTER, MAX_STORE, and PROMPT_CHARS are the old defaults. The live
+# sizes come from the one chat context (core/ctx_budget.py). The pause that
+# ends an episode is ECHE_EPISODE_GAP_MINUTES, else GAP_MINUTES.
 FOLD_AFTER = 25  # longest episode, in turns
 GAP_MINUTES = 20
 # A topic change only ends an episode that has some length, after a short pause.
@@ -65,9 +64,9 @@ def store_names() -> tuple[str, ...]:
 
 
 def max_turns() -> int:
-    from core.context_caps import get
+    from core.ctx_budget import fold_after_turns
 
-    return get("episode_fold_after")
+    return fold_after_turns()
 
 
 def gap_seconds() -> float:
@@ -80,15 +79,15 @@ def gap_seconds() -> float:
 
 def max_store() -> int:
     """Stored episode size. Never above Discord's room under 2000."""
-    from core.context_caps import get
+    from core.ctx_budget import episode_store_chars
 
-    return min(MAX_STORE, get("episode_summary_chars"))
+    return min(MAX_STORE, episode_store_chars())
 
 
 def prompt_chars() -> int:
-    from core.context_caps import get
+    from core.ctx_budget import episode_chars
 
-    return get("episode_prompt_chars")
+    return episode_chars()
 
 
 def _bullet_body(line: str) -> str | None:
@@ -650,7 +649,7 @@ def _clean_topics(raw, known_names=()) -> list[str]:
 
 async def _summarize_json(prompt: str, limit: int = 1200) -> dict | None:
     from core.client import call_groq_raw
-    from core.context_caps import summary_tokens
+    from core.ctx_budget import summary_tokens
     from core.summarizer_prompt import SUMMARIZER_TEMPERATURE, get_summarizer_model
     from core.summary_safety import with_summary_rule
 
@@ -820,6 +819,9 @@ async def summarize_episode(episode: dict, known_names=()) -> dict | None:
     transcript = _transcript(episode)
     if not transcript:
         return None
+    from core.ctx_budget import clip_to_input
+
+    transcript = clip_to_input(transcript)
     start, end = float(episode.get("start") or 0), float(episode.get("end") or 0)
     when = f"{_iso(start)} to {_iso(end)}"
     data = await _summarize_json(build_episode_prompt(transcript, when, len(turns)))
@@ -1170,7 +1172,11 @@ async def _merge_cluster(members: list[dict], level: int, known_names=()) -> dic
     starts = [_ts(r.get("start")) for r in members if r.get("start")]
     ends = [_ts(r.get("end")) for r in members if r.get("end")]
     span = f"{_day(min(starts or ends))} to {_day(max(ends))}" if ends else "older"
-    data = await _summarize_json(build_consolidate_prompt("\n".join(rows), span), 1400)
+    from core.ctx_budget import clip_to_input
+
+    data = await _summarize_json(
+        build_consolidate_prompt(clip_to_input("\n".join(rows)), span), 1400
+    )
     if not data:
         return None
     summary = clean_summary(data.get("summary"), known_names)

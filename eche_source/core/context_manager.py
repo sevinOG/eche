@@ -278,10 +278,10 @@ PIN_CAP = 1900
 
 
 def pin_cap() -> int:
-    """Settings → Context & Memory → Long-term summary length. At most PIN_CAP."""
-    from core.context_caps import get
+    """Long-term summary pin target from the chat context. At most PIN_CAP."""
+    from core.ctx_budget import summary_pin_chars
 
-    return min(PIN_CAP, get("memory_summary_chars"))
+    return min(PIN_CAP, summary_pin_chars())
 
 
 def title_from_label(label: str) -> str:
@@ -365,7 +365,7 @@ async def _stash_pin_lines(pinned, user_id: int, side: str, fallback: str) -> No
 
 async def remember_side(bot, guild, user_id, username, text: str, *, side: str) -> None:
     """Store one full message locally. The long-term memory is updated from
-    both sides of the chat after memory_fold_every of the person's messages,
+    both sides of the chat after a fixed batch of the person's messages,
     or once the chat went quiet (core/context_summarizer.fold_reason).
 
     The buffer stays until an update lands, so a failed one loses nothing.

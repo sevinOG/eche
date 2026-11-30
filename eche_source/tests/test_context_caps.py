@@ -222,37 +222,48 @@ class PromptCaps(TempRoot):
         return [f"msg {i} " + "x" * width for i in range(n)]
 
     def test_fit_memory_prompt_respects_slider(self):
+        from core.ctx_budget import memory_chars
+
         summary = "\n".join(f"- Fact {i} about them, kept short." for i in range(60))
-        for cap in (1200, 2500, 3500):
-            with self.subTest(cap=cap):
-                self.write_settings({"memory_prompt_chars": str(cap)})
-                text = builder.fit_memory_prompt(
-                    "Tuesday", summary, self.rows(3), summary, self.rows(3), "", "Latest: hi"
-                )
-                self.assertLessEqual(len(text), cap)
-                self.assertIn("Latest: hi", text)
+        self.write_settings({"memory_prompt_chars": "1200"})
+        text = builder.fit_memory_prompt(
+            "Tuesday", summary, self.rows(3), summary, self.rows(3), "", "Latest: hi"
+        )
+        self.assertLessEqual(len(text), memory_chars())
+        self.assertIn("Latest: hi", text)
+        self.write_settings({"memory_prompt_chars": "3500"})
+        again = builder.fit_memory_prompt(
+            "Tuesday", summary, self.rows(3), summary, self.rows(3), "", "Latest: hi"
+        )
+        self.assertEqual(text, again)
 
     def test_summary_block_uses_slider(self):
         summary = "\n".join(f"- Fact {i} about them, kept short." for i in range(60))
-        self.write_settings({"memory_summary_prompt_chars": "200"})
         block = builder._summary_block("About this person:\n", summary)
-        self.assertLessEqual(len(block) - len("About this person:\n"), 200)
+        self.assertLessEqual(
+            len(block) - len("About this person:\n"), builder.summary_prompt_chars()
+        )
+        self.write_settings({"memory_summary_prompt_chars": "200"})
+        shorter = builder._summary_block("About this person:\n", summary)
         self.write_settings({"memory_summary_prompt_chars": "1500"})
         longer = builder._summary_block("About this person:\n", summary)
-        self.assertGreater(len(longer), len(block))
+        self.assertEqual(len(shorter), len(longer))
+        self.assertEqual(len(longer), len(block))
 
     def test_prompt_episode_uses_slider(self):
         summary = "Summary:\n" + " ".join(f"People talked about subject {i}." for i in range(80))
+        text = episodic.prompt_episode(summary)
+        self.assertLessEqual(len(text), episodic.prompt_chars())
+        self.assertGreater(len(text), 600)
         self.write_settings({"episode_prompt_chars": "150"})
-        self.assertLessEqual(len(episodic.prompt_episode(summary)), 150)
-        self.write_settings({"episode_prompt_chars": "1200"})
-        self.assertLessEqual(len(episodic.prompt_episode(summary)), 1200)
-        self.assertGreater(len(episodic.prompt_episode(summary)), 600)
+        self.assertEqual(len(episodic.prompt_episode(summary)), len(text))
 
     def test_episode_store_and_length_follow_slider(self):
+        from core.ctx_budget import episode_store_chars
+
         self.write_settings({"episode_summary_chars": "800", "episode_fold_after": "30"})
-        self.assertEqual(episodic.max_store(), 800)
-        self.assertEqual(episodic.max_turns(), 30)
+        self.assertEqual(episodic.max_store(), min(episodic.MAX_STORE, episode_store_chars()))
+        self.assertEqual(episodic.max_turns(), episodic.FOLD_AFTER)
 
     def test_quiet_times_have_env_overrides(self):
         self.assertEqual(pr.fold_idle_seconds(), 30 * 60)
@@ -264,10 +275,11 @@ class PromptCaps(TempRoot):
 
     def test_pin_cap_follows_slider(self):
         from core import context_manager as cm
+        from core.ctx_budget import summary_pin_chars
 
-        self.assertEqual(cm.pin_cap(), min(cm.PIN_CAP, 1900))
+        self.assertEqual(cm.pin_cap(), min(cm.PIN_CAP, summary_pin_chars()))
         self.write_settings({"memory_summary_chars": "700"})
-        self.assertEqual(cm.pin_cap(), 700)
+        self.assertEqual(cm.pin_cap(), min(cm.PIN_CAP, summary_pin_chars()))
 
 
 class MemoryPrompts(unittest.TestCase):
@@ -355,21 +367,27 @@ class PersonalBuffer(TempRoot):
         uid = 42
         for i in range(4):
             pr.push(uid, "user", f"message {i}")
-        # Nothing folded yet: all four wait for the fold, the prompt sees two.
+        # The batch stays at 8, so four messages are still waiting. The prompt
+        # keeps them: the row ceiling is 12 and these four are short.
         self.assertEqual(len(pr.notes_for_fold(uid, "user")), 4)
-        self.assertEqual(pr.prompt_lines(uid, "user")[-2:], ["message 2", "message 3"])
-        self.assertEqual(len(pr.prompt_lines(uid, "user")), 2)
+        self.assertEqual(
+            pr.prompt_lines(uid, "user"), [f"message {i}" for i in range(4)]
+        )
         pr.clear_folded(uid, "user")
-        self.assertEqual(pr.messages(uid, "user"), ["message 2", "message 3"])
+        self.assertEqual(pr.messages(uid, "user"), [f"message {i}" for i in range(4)])
 
     def test_message_cap(self):
+        from core.ctx_budget import message_chars
+
         self.assertEqual(pr.clip_message("x" * 50, 0), "x" * 50)
         clipped = pr.clip_message("word " * 100, 101)
         self.assertLessEqual(len(clipped), 101)
         self.assertTrue(clipped.endswith("…"))
         self.write_settings({"memory_message_chars": "120"})
         pr.push(7, "user", "y" * 500)
-        self.assertLessEqual(len(pr.messages(7, "user")[-1]), 120)
+        stored = pr.messages(7, "user")[-1]
+        self.assertLessEqual(len(stored), message_chars())
+        self.assertGreater(len(stored), 120)
 
 
 class ThreadCaps(TempRoot):

@@ -81,7 +81,7 @@ def _structured(user_id, side: str) -> str | None:
         return None
     if profile is None:
         return None
-    from core.context_caps import get
+    from core.ctx_budget import summary_chars
 
     skip = ()
     if side == "bot":
@@ -91,7 +91,7 @@ def _structured(user_id, side: str) -> str | None:
         except Exception:
             skip = ()
     return memory_store.prompt_text(
-        profile, side, get("memory_summary_prompt_chars"), skip_texts=skip
+        profile, side, summary_chars(), skip_texts=skip
     ) or "none"
 
 
@@ -255,17 +255,10 @@ def _merge_rows(*groups) -> list[str]:
 
 
 def summary_prompt_chars() -> int:
-    """Settings → Context & Memory → Long-term summary in the prompt."""
-    from core.context_caps import get
+    """How much of one long-term summary the reply sees."""
+    from core.ctx_budget import summary_chars
 
-    return get("memory_summary_prompt_chars")
-
-
-def memory_prompt_chars() -> int:
-    """Settings → Context & Memory → Whole memory prompt."""
-    from core.context_caps import get
-
-    return get("memory_prompt_chars")
+    return summary_chars()
 
 
 def _summary_block(label: str, summary: str, limit: int | None = None) -> str:
@@ -362,12 +355,21 @@ def fit_memory_prompt(
 ) -> str:
     """Keep the latest turn and the rolling messages. Shorten the clouds first.
 
-    limit defaults to Settings → Context & Memory → Whole memory prompt.
+    limit defaults to the chat-context room for the whole memory prompt.
     """
     if limit is None:
-        limit = memory_prompt_chars()
-    user_kept = _filled(user_rows)
-    bot_kept = _filled(bot_rows)
+        from core.ctx_budget import clip_latest, episode_chars, memory_chars, recent_rows
+        from core.episodic import _clip_prose
+
+        limit = memory_chars()
+        latest = clip_latest(latest)
+        user_kept = recent_rows(_filled(user_rows))
+        bot_kept = recent_rows(_filled(bot_rows))
+        if episode:
+            episode = _clip_prose(episode, episode_chars()) or ""
+    else:
+        user_kept = _filled(user_rows)
+        bot_kept = _filled(bot_rows)
     while True:
         text = render_memory_prompt(
             today,

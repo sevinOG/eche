@@ -200,6 +200,20 @@ def _cut_may_be_a_tool_call(reply: str, text: str, has_images: bool) -> bool:
         return False
 
 
+def _remember_clip(text: str) -> str:
+    """One remembered turn, sized from the chat context. A read error keeps 700."""
+    body = str(text or "")
+    try:
+        from core.ctx_budget import message_chars
+
+        cap = int(message_chars())
+    except Exception:
+        cap = 700
+    if cap <= 0 or len(body) <= cap:
+        return body
+    return body[: max(1, cap - 1)].rstrip() + "…"
+
+
 class _AutoTurn:
     """Stands in for the first model turn when the clip is watched first."""
 
@@ -544,15 +558,9 @@ class OnMessage(commands.Cog):
         )
         if not cleaned:
             cleaned = "(no text)" if media.text else "(no content)"
-        remembered = cleaned if not media.memory else f"{cleaned}\n{media.memory}"
-        from core.context_caps import get as context_cap
-
-        # An attachment-only turn is remembered by its note. 700 unless the
-        # Context & Memory slider sets a tighter per-message cap.
-        remember_cap = context_cap("memory_message_chars") or 700
-        remember_cap = min(700, remember_cap)
-        if len(remembered) > remember_cap:
-            remembered = remembered[: remember_cap - 1].rstrip() + "…"
+        remembered = _remember_clip(
+            cleaned if not media.memory else f"{cleaned}\n{media.memory}"
+        )
 
         guild = self.bot.get_guild(HOME_SERVER_ID)
 

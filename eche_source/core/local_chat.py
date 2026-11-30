@@ -83,12 +83,11 @@ async def reply_local(user_text: str) -> str:
     apply_local_provider(cfg)
 
     try:
-        from core.context_caps import get as context_cap
+        from core.ctx_budget import history_rows
 
-        keep_turns = context_cap("local_history_turns")
+        turns = history_rows(load_turns(limit=100))
     except Exception:
-        keep_turns = 20
-    turns = load_turns(limit=keep_turns) if keep_turns > 0 else []
+        turns = load_turns(limit=20)
     history_lines = []
     for t in turns:
         role = (t.get("role") or "user").upper()
