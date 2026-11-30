@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import inspect
 from typing import Any, Callable
@@ -21,6 +22,8 @@ LISTENER_SUCCESS_ALLOWLIST: dict[str, str] = {
 BACKGROUND_ALLOWLIST: dict[str, str] = {
     "_watch_asset_mode": "polls read_asset_mode; toggle changes are audited and probed via save_all",
     "_work": "core.local_queue worker; every job it runs is a chat or watch call that writes its own api/tool audit row",
+    "_later": "core.wait_clock timer; only adds a clock reaction to the message whose on_message row is audited",
+    "_remove": "core.wait_clock; only removes that clock reaction again",
 }
 
 # Qt slots that are UI chrome only. Operator slots must be reviewed and probed
@@ -110,6 +113,26 @@ QT_SLOT_ALLOWLIST: dict[str, str] = {
 STDIN_ALLOWLIST: dict[str, str] = {}
 
 
+# A handler can say its turn did not really succeed (on_message posted the
+# "lost my train of thought" fallback). The listener row then says so instead
+# of outcome=success. The dict is shared with tasks the handler starts.
+_turn_note: contextvars.ContextVar[dict | None] = contextvars.ContextVar("eche_audit_turn_note", default=None)
+
+
+def note_outcome(outcome: str, **detail: Any) -> None:
+    """Called inside a wrapped listener: use this outcome for its activity row."""
+    note = _turn_note.get()
+    if note is None:
+        return
+    note["outcome"] = str(outcome or "success")
+    note.update({k: v for k, v in detail.items() if v is not None})
+
+
+def _finish_outcome(note: dict) -> tuple[str, dict]:
+    extra = {k: v for k, v in note.items() if k != "outcome"}
+    return str(note.get("outcome") or "success"), extra
+
+
 def _safe_log(kind: str, event: str, **extra: Any) -> None:
     try:
         from core.audit import activity
@@ -157,6 +180,8 @@ def wrap_callable(fn: Callable, event: str, kind: str) -> Callable:
         async def async_wrapped(*args, **kwargs):
             ids = _ids_from_args(args)
             method = getattr(fn, "__name__", event)
+            note: dict = {}
+            token = _turn_note.set(note)
             try:
                 result = await fn(*args, **kwargs)
             except Exception as exc:
@@ -165,7 +190,10 @@ def wrap_callable(fn: Callable, event: str, kind: str) -> Callable:
                     error_type=type(exc).__name__, method=method, **ids,
                 )
                 raise
-            _safe_log(kind, event, outcome="success", method=method, **ids)
+            finally:
+                _turn_note.reset(token)
+            outcome, detail = _finish_outcome(note)
+            _safe_log(kind, event, outcome=outcome, method=method, **detail, **ids)
             return result
 
         async_wrapped._audit_wrapped = True  # type: ignore[attr-defined]

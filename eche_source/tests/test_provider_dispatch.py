@@ -171,7 +171,10 @@ def test_payload_omits_reasoning_and_private_keys(clean_env, monkeypatch):
     payload = asyncio.run(client._build_payload(
         [{"role": "user", "content": "hi"}], "meta-model", 32, 0.2,
     ))
-    assert "reasoning_effort" not in payload
+    # Muse models always reason; thinking off asks for the shortest pass
+    # (never "none", which is HTTP 400) and leaves room for it.
+    assert payload["reasoning_effort"] == "minimal"
+    assert payload["max_tokens"] == 32 + client.META_REASONING_ROOM
     assert "reasoning" not in payload
 
     monkeypatch.setattr(client, "reasoning_enabled", lambda: True)

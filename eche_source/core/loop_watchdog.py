@@ -56,6 +56,7 @@ class Watchdog:
         self.beat = time.monotonic()
         self.dumps = 0
         self.stalled = False
+        self.stall_from = 0.0
         self.stop = threading.Event()
 
     def _stamp(self) -> None:
@@ -71,12 +72,16 @@ class Watchdog:
         lag = time.monotonic() - self.beat
         if lag <= self.stall_s:
             if self.stalled:
-                self.log(f"[loop] running again after a stall of about {lag:.1f}s")
+                # The fresh stamp says nothing about how long the loop was stuck;
+                # measure from the last stamp before the stall.
+                total = max(0.0, self.beat - self.stall_from)
+                self.log(f"[loop] running again after a stall of about {total:.1f}s")
             self.stalled = False
             return
         if self.stalled:
             return
         self.stalled = True
+        self.stall_from = self.beat
         self.log(f"[loop] stalled for {lag:.1f}s")
         if self.dumps >= self.max_dumps:
             return

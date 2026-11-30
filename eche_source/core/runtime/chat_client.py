@@ -23,6 +23,12 @@ class ChatError(RuntimeError):
     """A chat load or call failed. This is not a checker decision."""
 
 
+class ChatServerElsewhere(ChatError):
+    """Eche already runs one chat llama-server (here or in its other process)."""
+
+    code = "chat-server-elsewhere"
+
+
 class ChatHandle:
     """One chat alias on a shared ``ServerManager``."""
 
@@ -96,6 +102,18 @@ class ChatHandle:
             http_post=self.http_post,
         )
 
+    def _stale_ctx(self, server) -> bool:
+        """True for an idle chat server whose -c is not the saved chat context."""
+        have = int(getattr(server, "ctx", 0) or 0)
+        if have <= 0 or getattr(server, "kind", "chat") != "chat":
+            return False
+        if int(getattr(server, "calls", 0) or 0) > 0 or getattr(server, "loading", False):
+            return False  # in use: the budget is capped at its -c instead
+        try:
+            return have != _wanted_ctx()
+        except Exception:
+            return False
+
     def _prepare_locked(self, deadline: float, *, stop_idle_checker: bool = True):
         """Caller holds the residency gate. Does not take it again and does not publish.
 
@@ -103,8 +121,14 @@ class ChatHandle:
         False when the plan says the idle checker stays.
         """
         existing = self.manager.live(self.alias)
-        if existing is not None:
+        if existing is not None and not self._stale_ctx(existing):
             return existing
+        if existing is not None:
+            # Settings changed the chat context since this server started. The
+            # budget follows Settings, so an idle server is stopped first and
+            # started again with the new -c. Never a second server.
+            dprint(f"[runtime] chat ctx changed: restarting alias={self.alias}")
+            self.manager.stop_locked(self.alias, "ctx-changed")
         if stop_idle_checker:
             self.manager.stop_idle_checker_locked()
         view = read_other_residents()
@@ -130,12 +154,20 @@ class ChatHandle:
             deadline=float(deadline),
         )
         server, status = self.manager.launch_locked(launch)
+        if status == "busy":
+            raise ChatServerElsewhere("chat-server-elsewhere")
         if status != "ok" or server is None:
             if server is not None:
                 self.manager.stop_locked(self.alias, "chat-start")
             raise ChatError("llama-server failed to start")
         dprint(f"[runtime] chat-ready alias={self.alias} port={server.port}")
         return server
+
+
+def _wanted_ctx() -> int:
+    from core.runtime.config import chat_ctx
+
+    return int(chat_ctx())
 
 
 def post_chat(server, messages, *, timeout_s: float = 60.0, http_post=None):

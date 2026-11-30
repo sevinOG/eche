@@ -1334,14 +1334,17 @@ async def _build_payload(
     # Off is the settings default. "none" asks for the answer only so a trace
     # does not spend the reply budget or land in chat. On leaves the provider's
     # own thinking in place, and the trace is still kept out of the reply.
-    # xAI rejects reasoning_effort on several models. Meta's compatibility API
-    # is unverified, so those fields are left off both. llama.cpp uses its
-    # chat template flag instead.
+    # xAI rejects reasoning_effort on several models, so it is left off.
+    # Meta's Muse models always reason, privately, and the reasoning counts
+    # against max_tokens; see _meta_reasoning. llama.cpp uses its chat
+    # template flag instead.
     backend = _provider_backend()
     thinking = _reasoning_for(payload)
     if backend == "llamacpp":
         payload["chat_template_kwargs"] = {"enable_thinking": bool(thinking)}
-    elif backend in ("xai", "meta"):
+    elif backend == "meta":
+        _meta_reasoning(payload, thinking)
+    elif backend == "xai":
         payload.pop("reasoning_effort", None)
         payload.pop("reasoning", None)
     elif not thinking:
@@ -1349,6 +1352,30 @@ async def _build_payload(
         if backend == "openrouter":
             payload["reasoning"] = {"effort": "none", "exclude": True}
     return payload
+
+
+# Meta Model API (dev.meta.ai/docs/reasoning, read 2026-11-30): Muse Wonder,
+# Spark, and Ember always reason; the reasoning is private (never in the
+# response) and counts toward max_tokens. reasoning_effort is top level;
+# "none" returns HTTP 400 on those models, "minimal" is the shortest pass, and
+# the default on muse-wonder-1.0 is "max". Live 2026-11-30: every Meta reply
+# ended finish_reason=length with completion_tokens == max_tokens and no text.
+META_REASONING_ROOM = 256
+META_RETRY_ROOM = 1024
+_META_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+
+
+def _meta_reasoning(payload: dict, thinking: bool) -> None:
+    """Thinking off: the shortest reasoning pass. Room for it on top of the reply."""
+    payload.pop("reasoning", None)
+    if thinking:
+        payload.pop("reasoning_effort", None)
+    else:
+        payload["reasoning_effort"] = "minimal"
+    visible = int(payload.get("max_tokens") or 0)
+    if visible > 0 and "_visible" not in payload:
+        payload["_visible"] = visible
+        payload["max_tokens"] = visible + META_REASONING_ROOM
 
 
 def reasoning_enabled() -> bool:
@@ -1577,6 +1604,13 @@ def _after_http_ok(payload: dict, visible: int, stage: int, data: dict) -> int |
     """Retry once when the visible reply was lost to a thinking trace."""
     if stage != 0 or not _swallowed_answer(data):
         return None
+    if _provider_backend() == "meta":
+        # The private reasoning used the whole budget. Once more with the
+        # shortest reasoning pass and room for it on top of the reply.
+        payload["max_tokens"] = int(visible) + META_RETRY_ROOM
+        if not _reasoning_for(payload):
+            payload["reasoning_effort"] = "minimal"
+        return 1
     if _provider_backend() == "ollama":
         # Only a request that sent think can be asked again with it off.
         # A model that thinks inline without the field cannot be turned off.
@@ -1611,7 +1645,13 @@ def _request_body(payload: dict) -> dict:
             "response" + "Modalities",
         }
     }
-    if _provider_backend() in ("xai", "meta", "llamacpp"):
+    backend = _provider_backend()
+    if backend == "meta":
+        # Only a documented effort level goes out; never "none" (HTTP 400).
+        body.pop("reasoning", None)
+        if body.get("reasoning_effort") not in _META_EFFORTS:
+            body.pop("reasoning_effort", None)
+    elif backend in ("xai", "llamacpp"):
         body.pop("reasoning_effort", None)
         body.pop("reasoning", None)
     return body
@@ -1868,7 +1908,7 @@ def _sync_post(url: str, payload: dict, headers: dict, timeout: int = 45) -> dic
     missing = _no_model_result(payload)
     if missing:
         return missing
-    visible = int(payload.get("max_tokens") or 256)
+    visible = int(payload.get("_visible") or payload.get("max_tokens") or 256)
     stage = 0
     for _ in range(3):
         send_url, body = _ollama_request(url, payload)
@@ -1946,6 +1986,9 @@ async def _ollama_post(url: str, payload: dict, headers: dict, timeout: int = 90
         return loop.run_in_executor(None, lambda: _sync_post(url, payload, headers, timeout))
 
     if _provider_backend() != "ollama":
+        from core.wait_clock import started as _reply_started
+
+        _reply_started()  # a remote provider never queues: the reply starts now
         return await direct()
     try:
         from core import local_queue
@@ -2660,6 +2703,65 @@ def _format_system_prompt(
     )
 
 
+def tool_schema_tokens(tools: list | None) -> int:
+    """Estimated tokens for the tool JSON sent in payload["tools"].
+
+    The server renders those schemas into the prompt, so they take room in
+    the window the same as the system text. Not counting them let a prompt
+    that "fit" overflow a 4096 window with a 400.
+    """
+    if not tools:
+        return 0
+    from core.ctx_budget import est_tokens
+
+    try:
+        text = json.dumps(list(tools), ensure_ascii=False, separators=(",", ":"), default=str)
+    except Exception:
+        text = str(tools)
+    return est_tokens(text)
+
+
+def turn_room_tokens(
+    *,
+    tools: list | None = None,
+    extra_system: str | None = None,
+    include_tool_note: bool = True,
+    concise: bool = True,
+    job: str | None = None,
+    reply_tokens: int | None = None,
+) -> int:
+    """Tokens left for the user turn, the same way chat_messages counts them."""
+    from core.ctx_budget import current_budget, overhead_tokens
+
+    system_prompt = _format_system_prompt(
+        "",
+        job=_job_name(job, concise),
+        tools=tools if tools and include_tool_note else None,
+        extra=extra_system or "",
+        voice=None,
+    )
+    fixed = overhead_tokens(system_prompt) + tool_schema_tokens(tools)
+    return current_budget(fixed_tokens=fixed, reply_tokens=reply_tokens).available_tokens
+
+
+async def condense_turn_prompt(prompt: str, **room_args) -> str:
+    """The prompt, with memory sections condensed when it does not fit. Never raises."""
+    from core.ctx_budget import est_tokens
+
+    try:
+        room = turn_room_tokens(**room_args)
+        if est_tokens(prompt) <= room:
+            return prompt
+        from core.ctx_condense import condense_to_fit
+
+        return await condense_to_fit(prompt, available_tokens=room)
+    except Exception as exc:
+        from core.debuglog import dprint
+
+        dprint(f"[ctx] condense skipped: {type(exc).__name__}")
+        return prompt
+
+
 def chat_messages(
     prompt: str,
     *,
@@ -2684,7 +2786,7 @@ def chat_messages(
     )
     from core.ctx_budget import bind_fixed, fit_user_turn, overhead_tokens, reset_fixed
 
-    fixed = overhead_tokens(system_prompt)
+    fixed = overhead_tokens(system_prompt) + tool_schema_tokens(tools)
     token = bind_fixed(fixed)
     try:
         user = fit_user_turn(prompt, reply_tokens=reply_tokens)
@@ -2862,6 +2964,31 @@ async def call_groq_turn(
     concise: bool = True,
     job: str | None = None,
 ) -> ModelTurn:
+    """Chat completion for Discord; see ``_call_groq_turn``.
+
+    Marks this as the reply request, so a clock reaction on the user's
+    message (core.wait_clock) goes away once the request reaches the model.
+    """
+    from core.wait_clock import reply_call
+
+    with reply_call():
+        return await _call_groq_turn(
+            prompt, user_id, max_completion_tokens, tools, extra_system, images,
+            include_tool_note, concise, job,
+        )
+
+
+async def _call_groq_turn(
+    prompt: str,
+    user_id: int | None = None,
+    max_completion_tokens: int | None = None,
+    tools: list | None = None,
+    extra_system: str | None = None,
+    images: list | None = None,
+    include_tool_note: bool = True,
+    concise: bool = True,
+    job: str | None = None,
+) -> ModelTurn:
     """
     Chat completion for Discord. `tools` is an OpenAI-style tool list.
     A quota miss returns no tool calls, so the caller does not run tools
@@ -2883,6 +3010,11 @@ async def call_groq_turn(
     from core.ctx_budget import clamp_reply_tokens
 
     max_completion_tokens = clamp_reply_tokens(max_completion_tokens)
+    # Memory larger than the window is condensed by the summarizer, not cut.
+    prompt = await condense_turn_prompt(
+        prompt, tools=tools, extra_system=extra_system, include_tool_note=include_tool_note,
+        concise=concise, job=job, reply_tokens=max_completion_tokens,
+    )
     # user_id stays so callers do not change. The pins are already on the user turn.
     messages = chat_messages(
         prompt,
@@ -2914,6 +3046,9 @@ async def call_groq_turn(
             effort = None
             parsed = "parsed"
             budget = max_completion_tokens + _think_room()
+        from core.wait_clock import started as _reply_started
+
+        _reply_started()
         try:
             result = await _groq_sdk_call(
                 messages,
@@ -2990,6 +3125,19 @@ async def call_groq_turn(
             payload.pop("tool_choice", None)
             data = await _ollama_post(url, payload, _headers(), 90)
 
+        if isinstance(data, dict) and "error" in data and _is_overflow_reply(data["error"]):
+            # The estimate was short (tokens are guessed from characters). Ask
+            # once more as if the window were a quarter smaller: memory is
+            # condensed again under that cap. The server and Settings stay as
+            # they are.
+            retry = await _overflow_retry(
+                prompt, model, url, max_completion_tokens,
+                tools=tools, extra_system=extra_system, images=images,
+                include_tool_note=include_tool_note, concise=concise, job=job,
+            )
+            if retry is not None:
+                payload, data = retry
+
         if isinstance(data, dict) and "error" in data:
             error_msg = _error_text(data["error"])
             if is_quota_error(error_msg):
@@ -3012,22 +3160,28 @@ async def call_groq_turn(
             original = raw
 
         if (
-            local_chat
-            and backend == "llamacpp"
+            backend == "llamacpp"
             and msg is not None
             and not calls
             and not (raw or "").strip()
             and _trace_text(msg)
-            and not reasoning_enabled()
+            and (not local_chat or not reasoning_enabled())
         ):
-            # Thinking was asked off and the reply is still only a trace.
-            # Ask once more with thinking off and a bigger budget.
+            # The reply is only a trace: the thinking spent the whole budget
+            # (live 2026-11-30: every Discord reply stopped at n_gen=80 with no
+            # text, even on short prompts). Ask once more with thinking off and
+            # a bigger budget. Discord never shows a trace, so the channel
+            # retries even when thinking is on in Settings, and gets extra room
+            # because its own cap is tiny.
             retry = await _trace_only_retry(
                 prompt, model, url, max_completion_tokens,
                 tools=tools, extra_system=extra_system, images=images,
                 include_tool_note=include_tool_note, concise=concise, job=job,
                 flatten=bool(images) and not _messages_have_images(payload.get("messages")),
+                room=0 if local_chat else CHANNEL_TRACE_RETRY_ROOM,
             )
+            if not local_chat:
+                _note_channel_trace_retry(max_completion_tokens, retry)
             if retry is not None:
                 retry_msg, retry_reason = retry
                 retry_raw = _message_text(retry_msg)
@@ -3065,6 +3219,95 @@ async def call_groq_turn(
     return ModelTurn(reply, thoughts, calls, quota, cut)
 
 
+OVERFLOW_RETRY_SHARE = 0.75
+
+
+def _is_overflow_reply(error) -> bool:
+    from core.ctx_budget import is_overflow_error
+
+    text = _error_text(error) if not isinstance(error, str) else error
+    return is_overflow_error(text) or "chat context too small" in (text or "").lower()
+
+
+async def _overflow_retry(
+    prompt: str,
+    model: str,
+    url: str,
+    visible: int,
+    *,
+    tools=None,
+    extra_system=None,
+    images=None,
+    include_tool_note: bool = True,
+    concise: bool = True,
+    job=None,
+):
+    """One more call after a context overflow, budgeted for 75% of the window.
+
+    Returns (payload, data), or None when it could not be built.
+    """
+    from core import ctx_budget
+    from core.safety import MinorsBlocked
+
+    window = ctx_budget.chat_ctx()
+    token = ctx_budget._ctx_override.set(max(ctx_budget.CTX_MIN // 2, int(window * OVERFLOW_RETRY_SHARE)))
+    try:
+        reply = ctx_budget.clamp_reply_tokens(visible)
+        smaller = await condense_turn_prompt(
+            prompt, tools=tools, extra_system=extra_system, include_tool_note=include_tool_note,
+            concise=concise, job=job, reply_tokens=reply,
+        )
+        messages = chat_messages(
+            smaller, memory_block="", tools=tools, extra_system=extra_system,
+            include_tool_note=include_tool_note, concise=concise, job=job, images=images,
+            reply_tokens=reply,
+        )
+        try:
+            payload = await _build_payload(messages, model, max_tokens=reply, temperature=0.7)
+        except MinorsBlocked:
+            return None
+    finally:
+        ctx_budget._ctx_override.reset(token)
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    try:
+        from core.gui_bridge import log as gui_log
+
+        gui_log(f"Prompt was too big for the {window}-token context; condensed and asked again", channel="chat")
+    except Exception:
+        pass
+    try:
+        data = await _ollama_post(url, payload, _headers(), 90)
+    except Exception:
+        return None
+    return payload, data
+
+
+# Extra tokens for the Discord channel retry after a trace-only reply.
+CHANNEL_TRACE_RETRY_ROOM = 512
+
+
+def _note_channel_trace_retry(visible: int, retry) -> None:
+    """One GUI line so a channel trace-only reply and its retry show in the log."""
+    if retry is None:
+        outcome = "failed"
+    elif _message_text(retry[0]).strip():
+        outcome = "got a reply"
+    else:
+        outcome = "still only a trace"
+    try:
+        from core.gui_bridge import log as gui_log
+
+        gui_log(
+            f"Channel reply was only a thinking trace at {int(visible)} tokens; "
+            f"retried with thinking off: {outcome}",
+            channel="chat",
+        )
+    except Exception:
+        pass
+
+
 async def _trace_only_retry(
     prompt: str,
     model: str,
@@ -3078,15 +3321,20 @@ async def _trace_only_retry(
     concise: bool = True,
     job=None,
     flatten: bool = False,
+    room: int = 0,
 ):
-    """One more local llama.cpp call with thinking off and twice the room.
+    """One more llama.cpp call with thinking off and twice the room.
 
+    ``room`` adds tokens on top (the Discord channel cap is ~64-80 tokens,
+    less than a short trace). Still never more than a quarter of the window.
     Returns (message, finish_reason), or None when the call failed.
     """
     from core.ctx_budget import clamp_reply_tokens
     from core.safety import MinorsBlocked
 
-    bigger = clamp_reply_tokens(max(int(visible) * 2, int(visible) + 256))
+    bigger = clamp_reply_tokens(
+        max(int(visible) * 2, int(visible) + 256, int(visible) + max(0, int(room)))
+    )
     messages = chat_messages(
         prompt,
         memory_block="",

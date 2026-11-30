@@ -103,13 +103,45 @@ def test_local_trace_only_twice_shows_the_trace(llama):
     assert turn.cut is False
 
 
-def test_discord_trace_only_stays_silent_and_does_not_retry(llama):
+def test_discord_trace_only_retries_with_thinking_off_and_room(llama):
+    # Live 2026-11-30: every channel reply stopped at n_gen=80 with only a trace.
     sent, replies = llama
     replies.append(_msg("", "Thinking about it", "length"))
+    replies.append(_msg("Hey, doing good."))
     turn = _turn(4321)
-    assert turn.reply == ""
-    assert len(sent) == 1
+    assert turn.reply == "Hey, doing good."
+    assert len(sent) == 2
     assert sent[0]["max_tokens"] == 61
+    assert sent[1]["max_tokens"] == 61 + client.CHANNEL_TRACE_RETRY_ROOM
+    assert sent[1]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_discord_retries_even_when_thinking_is_on(llama, monkeypatch):
+    sent, replies = llama
+    monkeypatch.setattr(client, "reasoning_enabled", lambda: True)
+    replies.append(_msg("", "Thinking about it", "length"))
+    replies.append(_msg("Sure."))
+    assert _turn(4321).reply == "Sure."
+    assert sent[1]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_discord_retry_budget_stays_under_a_quarter_window(llama, monkeypatch):
+    sent, replies = llama
+    monkeypatch.setattr(budget, "chat_ctx", lambda: 2048)
+    replies.append(_msg("", "Thinking", "length"))
+    replies.append(_msg("Ok."))
+    assert _turn(4321).reply == "Ok."
+    assert sent[1]["max_tokens"] == 512
+
+
+def test_discord_trace_only_twice_stays_silent(llama):
+    sent, replies = llama
+    replies.append(_msg("", "Thinking about it", "length"))
+    replies.append(_msg("", "Still thinking", "length"))
+    turn = _turn(4321)
+    assert turn.reply == ""  # on_message posts the fallback and logs empty-trace
+    assert "Still thinking" not in turn.reply
+    assert len(sent) == 2
 
 
 def test_strip_tags_keeps_a_reply_written_in_brackets():

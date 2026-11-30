@@ -123,6 +123,29 @@ class BotReaderThread(QThread):
         self._running = False
 
 
+def release_llama_servers(reason: str, log) -> None:
+    """Stop llama-servers this window (desktop chat) started, then reap recorded orphans.
+
+    Orphans are servers whose Eche bot is gone. A server another live Eche
+    process owns, and anything not named llama-server, is never touched.
+    """
+    try:
+        from core.runtime.manager import peek_manager
+
+        manager = peek_manager()
+        if manager is not None and manager.resident_rows():
+            log("[INFO] Stopping the desktop chat's llama-server so only one copy of the model runs.")
+            manager.stop_all(reason)
+    except Exception as e:
+        log(f"[WARN] Could not stop the desktop chat's llama-server: {e}")
+    try:
+        from core.runtime.proc_guard import reap_orphans
+
+        reap_orphans(PROJECT_ROOT, log=log)
+    except Exception as e:
+        log(f"[WARN] Could not check for leftover llama-servers: {e}")
+
+
 class LocalChatWorker(QThread):
     finished_ok = pyqtSignal(str)
     finished_err = pyqtSignal(str)
@@ -947,6 +970,11 @@ class MainWindow(QMainWindow):
             if not suppress and not self._warn_no_provider(settings):
                 return
 
+        # One chat llama-server per install: the bot loads its own, so the one
+        # desktop chat started in this window is stopped first. Servers left by
+        # an earlier bot that died before cleaning up are stopped too.
+        release_llama_servers("bot-start", self.append_log)
+
         env = os.environ.copy()
         from core.secrets import ENV_MAP
         for key, env_name in ENV_MAP.items():
@@ -1045,6 +1073,17 @@ class MainWindow(QMainWindow):
                 self.append_log(f"[WARN] Error stopping reader thread: {e}")
             self.reader_thread = None
 
+        # Snapshot the bot's llama-servers first. terminate() on Windows skips the
+        # bot's atexit, and a child that outlives its parent loses its parent link.
+        llama_left = []
+        try:
+            from core.runtime.proc_guard import llama_children
+
+            if self.bot_process is not None:
+                llama_left = llama_children(getattr(self.bot_process, "pid", None))
+        except Exception as e:
+            self.append_log(f"[WARN] Could not list the bot's llama-server processes: {e}")
+
         if self.bot_process and self.bot_process.poll() is None:
             try:
                 self.bot_process.terminate()
@@ -1080,6 +1119,16 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 self.append_log(f"[WARN] Could not kill process PID {proc.pid}: {e}")
 
+        try:
+            from core.runtime.proc_guard import reap_orphans, stop_processes
+
+            # Normally the kill-on-close job already ended them with the bot.
+            stop_processes(llama_left, log=self.append_log)
+            # Servers recorded by a bot that is gone now (this one or an earlier one).
+            reap_orphans(PROJECT_ROOT, log=self.append_log)
+        except Exception as e:
+            self.append_log(f"[WARN] Could not stop the bot's llama-server: {e}")
+
         self.bot_process = None
         BOT_STARTED = False
         self.set_status("offline")
@@ -1103,6 +1152,8 @@ class MainWindow(QMainWindow):
             self.on_stop_clicked()
         except Exception as e:
             self.append_log(f"[WARN] Error stopping bot before update: {e}")
+        # A llama-server holding Eche's DLLs blocks the update's file swap.
+        release_llama_servers("update", self.append_log)
         app = QApplication.instance()
         if app is not None:
             QTimer.singleShot(400, app.quit)

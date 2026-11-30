@@ -32,6 +32,7 @@ if not exist "%PY%" if exist "%SCRIPT_DIR%..\eche_source\.venv\Scripts\python.ex
 set "BUILD_OUT=%SCRIPT_DIR%dist\Eche"
 set "LOG=%SCRIPT_DIR%build_pyinstaller.log"
 set "NOPAUSE=%ECHE_NO_PAUSE%"
+set "PUBLISH_FAILED="
 
 echo.
 echo  ========================================
@@ -220,20 +221,71 @@ if defined PORTABLE (
   )
 
   echo [4/5] Publishing freeze -^> portable ^(Eche.exe + _internal^)...
-  if exist "%PORTABLE%\Eche.exe" (
-    del /f /q "%PORTABLE%\Eche.exe" 2>nul
-    if exist "%PORTABLE%\Eche.exe" (
-      echo [WARN] Could not delete old Eche.exe - is it running? Close it and retry.
+  REM The old Eche.exe and _internal are renamed aside, not deleted, so a failed
+  REM copy can put them back. Live 2026-11-30: rmdir ran first, an orphaned
+  REM llama-server still had MSVCP140/VCRUNTIME140 from _internal loaded, and
+  REM robocopy's default retries ^(1,000,000 x 30 s^) left a gutted install.
+  REM Never rmdir the live _internal, and never use /XD here: a bare /XD config
+  REM or /XD logs also skips _internal\config and _internal\logs (the packaged
+  REM summarizer_prompt.txt, admin_tools.md, audit.jsonl, .gitkeep files).
+  set "PUBLISH_FAILED="
+  REM An earlier update that could not put the old install back left only .old.
+  if not exist "%PORTABLE%\_internal" if exist "%PORTABLE%\_internal.old" ren "%PORTABLE%\_internal.old" "_internal" 2>nul
+  if not exist "%PORTABLE%\Eche.exe" if exist "%PORTABLE%\Eche.exe.old" ren "%PORTABLE%\Eche.exe.old" "Eche.exe" 2>nul
+  if exist "%PORTABLE%\_internal.old" rmdir /s /q "%PORTABLE%\_internal.old" 2>nul
+  if exist "%PORTABLE%\Eche.exe.old" del /f /q "%PORTABLE%\Eche.exe.old" 2>nul
+  if exist "%PORTABLE%\_internal" (
+    REM Stops llama-servers that loaded DLLs from this _internal ^(Eche started them^).
+    REM Any other program holding a file there is named and the publish refuses.
+    pushd "%SCRIPT_DIR%"
+    "%PY%" -m core.runtime.proc_guard "%PORTABLE%"
+    set "LOCKRC=!errorlevel!"
+    popd
+    if not "!LOCKRC!"=="0" set "PUBLISH_FAILED=locked"
+  )
+  if not defined PUBLISH_FAILED if exist "%PORTABLE%\_internal.old" set "PUBLISH_FAILED=stale"
+  if not defined PUBLISH_FAILED if exist "%PORTABLE%\_internal" (
+    ren "%PORTABLE%\_internal" "_internal.old" 2>nul
+    if exist "%PORTABLE%\_internal" set "PUBLISH_FAILED=locked"
+  )
+  if not defined PUBLISH_FAILED if exist "%PORTABLE%\Eche.exe" (
+    ren "%PORTABLE%\Eche.exe" "Eche.exe.old" 2>nul
+    if exist "%PORTABLE%\Eche.exe" set "PUBLISH_FAILED=exe"
+  )
+  if not defined PUBLISH_FAILED (
+    robocopy "%BUILD_OUT%" "%PORTABLE%" /E /R:3 /W:2 /NFL /NDL /NJH /NJS /nc /ns /np /XF Uninstall.exe
+    set "RC=!errorlevel!"
+    if !RC! GEQ 8 set "PUBLISH_FAILED=copy"
+  )
+  if "!PUBLISH_FAILED!"=="copy" (
+    REM Only the half-copied new _internal is removed, and only to put the old one back.
+    if exist "%PORTABLE%\_internal.old" (
+      if exist "%PORTABLE%\_internal" rmdir /s /q "%PORTABLE%\_internal" 2>nul
+      if not exist "%PORTABLE%\_internal" ren "%PORTABLE%\_internal.old" "_internal" 2>nul
+      if exist "%PORTABLE%\_internal.old" echo [FATAL] Could not put the previous _internal back. It is in %PORTABLE%\_internal.old; the next update restores it.
+    )
+    if exist "%PORTABLE%\Eche.exe.old" (
+      if exist "%PORTABLE%\Eche.exe" del /f /q "%PORTABLE%\Eche.exe" 2>nul
+      if not exist "%PORTABLE%\Eche.exe" ren "%PORTABLE%\Eche.exe.old" "Eche.exe" 2>nul
     )
   )
-  if exist "%PORTABLE%\_internal" rmdir /s /q "%PORTABLE%\_internal" 2>nul
-
-  robocopy "%BUILD_OUT%" "%PORTABLE%" /E /NFL /NDL /NJH /NJS /nc /ns /np /XF Uninstall.exe
-  set "RC=!errorlevel!"
-  if !RC! GEQ 8 (
-    echo [WARN] robocopy exit !RC! - portable publish incomplete
-    echo        You can still run: %BUILD_OUT%\Eche.exe
+  if "!PUBLISH_FAILED!"=="exe" (
+    if exist "%PORTABLE%\_internal.old" if not exist "%PORTABLE%\_internal" ren "%PORTABLE%\_internal.old" "_internal" 2>nul
+  )
+  if defined PUBLISH_FAILED (
+    if "!PUBLISH_FAILED!"=="locked" echo [FATAL] Files in %PORTABLE%\_internal are in use. The current install was not changed.
+    if "!PUBLISH_FAILED!"=="stale" echo [FATAL] Could not remove %PORTABLE%\_internal.old from an earlier update. Close Eche and any llama-server, then retry.
+    if "!PUBLISH_FAILED!"=="exe" echo [FATAL] Could not move the old Eche.exe aside - is it running? The current install was put back.
+    if "!PUBLISH_FAILED!"=="copy" echo [FATAL] robocopy exit !RC! - the new build was not published. The previous install was put back.
+    echo        The new build is still at: %BUILD_OUT%\Eche.exe
   ) else (
+    REM Packaged files under _internal\config and _internal\logs must arrive too.
+    for %%F in (config\summarizer_prompt.txt config\admin_tools.md) do (
+      if exist "%BUILD_OUT%\_internal\%%F" if not exist "%PORTABLE%\_internal\%%F" echo [WARN] Packaged file missing after publish: _internal\%%F
+    )
+    if exist "%PORTABLE%\_internal.old" rmdir /s /q "%PORTABLE%\_internal.old" 2>nul
+    if exist "%PORTABLE%\_internal.old" echo [WARN] Could not remove _internal.old yet. The next update removes it.
+    if exist "%PORTABLE%\Eche.exe.old" del /f /q "%PORTABLE%\Eche.exe.old" 2>nul
     for %%D in (assets config cookies logs context memories) do (
       if not exist "%PORTABLE%\%%D" mkdir "%PORTABLE%\%%D"
     )
@@ -277,7 +329,14 @@ if defined PORTABLE if exist "%PORTABLE%\Eche.exe" (
 echo   Log:        %LOG%
 echo.
 
-REM Success if freeze exists (portable publish is best-effort)
+REM A publish that was tried and rolled back is a failure: the old app is still in place.
+if defined PUBLISH_FAILED (
+  echo [FATAL] Portable publish failed ^(!PUBLISH_FAILED!^). See the message above.
+  if not defined NOPAUSE pause
+  exit /b 1
+)
+
+REM Success if freeze exists (portable publish is best-effort when the folder cannot be created)
 if not exist "%BUILD_OUT%\Eche.exe" (
   echo [FATAL] No Eche.exe produced
   if not defined NOPAUSE pause

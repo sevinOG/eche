@@ -647,7 +647,32 @@ def _clean_topics(raw, known_names=()) -> list[str]:
     return out[:5]
 
 
-async def _summarize_json(prompt: str, limit: int = 1200) -> dict | None:
+def summary_failure(raw: str) -> str:
+    """Why a summarizer reply was not usable. A category, never the reply text or a key."""
+    from core.client import drop_safety_preamble
+
+    text = drop_safety_preamble(raw or "").strip()
+    if not text:
+        return "empty reply (the model may have spent the budget on thinking)"
+    if text.upper().startswith("ERROR"):
+        rest = text[6:].strip()
+        detail = re.sub(r"\[.*?\]", "", rest).strip().splitlines()[0] if rest else ""
+        # Provider errors can carry a response body or a URL; neither belongs in the log.
+        detail = re.split(r"(?i)\s*(?:\|\s*)?(?:body:|url=)", detail, maxsplit=1)[0].strip()
+        detail = re.sub(r"(?i)(bearer\s+\S+|sk-[A-Za-z0-9_-]+|gsk_[A-Za-z0-9_-]+|xai-[A-Za-z0-9_-]+)", "***", detail)
+        return "model error" + (f": {detail[:120]}" if detail else "")
+    try:
+        from core.blocklist import REFUSAL
+        from core.guardrails import is_refusal_text
+
+        if text == REFUSAL or is_refusal_text(text):
+            return "refused or blocked"
+    except Exception:
+        pass
+    return f"reply was not JSON ({len(text)} chars; it may have been cut short)"
+
+
+async def _summarize_json(prompt: str, limit: int = 1200, why: list | None = None) -> dict | None:
     from core.client import call_groq_raw
     from core.ctx_budget import summary_tokens
     from core.summarizer_prompt import SUMMARIZER_TEMPERATURE, get_summarizer_model
@@ -659,7 +684,10 @@ async def _summarize_json(prompt: str, limit: int = 1200) -> dict | None:
         max_completion_tokens=summary_tokens(limit),
         temperature=SUMMARIZER_TEMPERATURE,
     )
-    return _parse_json(raw)
+    data = _parse_json(raw)
+    if data is None and why is not None:
+        why.append(summary_failure(raw))
+    return data
 
 
 # ------------------------------------------------------------------ record + close
@@ -777,16 +805,27 @@ async def close_pending(bot, guild_id: int, guild_name=None, *, now: float | Non
     known = _known_names(bot)
     for episode in waiting:
         record = None
+        why: list[str] = []
         try:
-            record = await summarize_episode(episode, known)
+            record = await summarize_episode(episode, known, why=why)
         except Exception as exc:
+            why.append(f"exception {type(exc).__name__}")
             print(f"[episodic] episode summary failed: {type(exc).__name__}", flush=True)
         if record is None:
+            reason = why[-1] if why else "unknown"
             episode["tries"] = int(episode.get("tries") or 0) + 1
+            episode["last_failure"] = reason
             if episode["tries"] < _CLOSE_TRIES:
                 retry.append(episode)
+                print(
+                    f"[episodic] episode summary try {episode['tries']}/{_CLOSE_TRIES} failed: {reason}",
+                    flush=True,
+                )
             else:
-                print(f"[episodic] gave up on an episode after {_CLOSE_TRIES} tries", flush=True)
+                print(
+                    f"[episodic] gave up on an episode after {_CLOSE_TRIES} tries (last: {reason})",
+                    flush=True,
+                )
             continue
         async with _lock(guild_id):
             records = read_records(guild_id)
@@ -809,27 +848,37 @@ async def close_pending(bot, guild_id: int, guild_name=None, *, now: float | Non
     return stored
 
 
-async def summarize_episode(episode: dict, known_names=()) -> dict | None:
-    """One record for a finished episode. None leaves it for a later try."""
+async def summarize_episode(episode: dict, known_names=(), why: list | None = None) -> dict | None:
+    """One record for a finished episode. None leaves it for a later try.
+
+    ``why`` (optional) gets one short reason when the answer is None.
+    """
     from core.summarizer_prompt import build_episode_prompt
+
+    def _no(reason: str):
+        if why is not None:
+            why.append(reason)
+        return None
 
     turns = episode.get("turns") or []
     if not turns:
-        return None
+        return _no("no turns")
     transcript = _transcript(episode)
     if not transcript:
-        return None
+        return _no("nothing left after the memory filter")
     from core.ctx_budget import clip_to_input
 
     transcript = clip_to_input(transcript)
     start, end = float(episode.get("start") or 0), float(episode.get("end") or 0)
     when = f"{_iso(start)} to {_iso(end)}"
-    data = await _summarize_json(build_episode_prompt(transcript, when, len(turns)))
+    data = await _summarize_json(build_episode_prompt(transcript, when, len(turns)), why=why)
     if not data:
+        if why is not None and not why:
+            why.append("reply was not JSON")
         return None
     summary = clean_summary(data.get("summary"), known_names)
     if not summary:
-        return None
+        return _no("summary empty after the privacy filter")
     outcome = str(data.get("outcome") or "").strip().lower()
     tone = " ".join(re.findall(r"[a-z]+", str(data.get("tone") or "").lower())[:2])
     return {
