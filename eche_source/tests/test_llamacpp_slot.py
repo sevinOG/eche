@@ -85,7 +85,11 @@ class _Session:
         return _Resp(200, {"choices": [{"message": {"content": "ok"}}], "echo": json})
 
 
-def test_import_and_runtime_absent():
+def test_import_and_runtime_absent(monkeypatch):
+    # Force "not installed" so this holds with or without B2 and C merged.
+    monkeypatch.delenv("ECHE_RUNTIME_URL", raising=False)
+    monkeypatch.setattr(llamacpp, "_runtime_parts", lambda: (False, NOT_INSTALLED))
+    monkeypatch.setitem(sys.modules, "core.runtime.gguf", None)
     assert llamacpp.post is not None
     ok, reason = llamacpp.status()
     assert ok is False

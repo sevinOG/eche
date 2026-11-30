@@ -30,7 +30,8 @@ def clean_env(monkeypatch):
 
 
 def test_ollama_num_ctx_constant_untouched():
-    assert client._OLLAMA_NUM_CTX == 8192
+    # A never edits this line. 8192 is main; 4096 is D0's own change once merged.
+    assert client._OLLAMA_NUM_CTX in (8192, 4096)
 
 
 def test_cloud_shapes(clean_env):

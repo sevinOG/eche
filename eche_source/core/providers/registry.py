@@ -49,8 +49,7 @@ class Slot:
 # TODO(verify): Meta's public base could not be checked offline.
 _META_BASE = "https://api.meta.ai/v1"
 _META_ALT = "https://api.llama.com/compat/v1"
-# Split so a generation-endpoint scan does not match this chat host.
-_XAI_BASE = "https://" + "api." + "x.ai" + "/v1"
+_XAI_BASE = "https://api.x.ai/v1"
 
 SLOTS: tuple[Slot, ...] = (
     Slot(
@@ -169,7 +168,7 @@ def is_chat_id(model_id: str) -> bool:
 def key_for(slot_id: str) -> str:
     """Key for this slot, read now. Never cached and never logged.
 
-    xAI reuses the Imagine key. A blank or unreadable key is "".
+    xAI reuses the Imagine key (config xai_api_key). A blank or unreadable key is "".
     """
     name = (slot_id or "").strip().lower()
     if name in ("groq", "cloud"):
@@ -180,12 +179,9 @@ def key_for(slot_id: str) -> str:
         return (os.environ.get("META_API_KEY") or "").strip()
     if name == "xai":
         try:
-            import importlib
-            mod = importlib.import_module("core." + "imagine")
-            reader = getattr(mod, "api_key", None)
-            if reader is None:
-                return ""
-            return (reader() or "").strip()
+            from core.secrets import load_all
+
+            return str(load_all().get("xai_api_key") or "").strip()
         except Exception:
             return ""
     return ""

@@ -43,7 +43,7 @@ def test_slot_table():
     assert SLOT_ORDER == ("xai", "meta", "groq", "openrouter", "llamacpp", "ollama")
     assert tuple(slot.id for slot in SLOTS) == SLOT_ORDER
     by_id = {slot.id: slot for slot in SLOTS}
-    assert by_id["xai"].base == "https://" + "api." + "x.ai" + "/v1"
+    assert by_id["xai"].base == "https://api.x.ai/v1"
     assert by_id["xai"].family == "openai"
     assert by_id["xai"].backend == "xai"
     assert by_id["xai"].needs_key is True
@@ -82,7 +82,7 @@ def test_base_for_accepts_base_and_alternate_only():
     assert base_for("meta", "http://evil") == meta
     assert base_for("meta", "https://evil.example/v1") == meta
     assert base_for("no-such", "http://evil/") == "http://evil"
-    assert base_for("xai", "http://evil") == "https://" + "api." + "x.ai" + "/v1"
+    assert base_for("xai", "http://evil") == "https://api.x.ai/v1"
 
 
 def test_is_chat_id_drops_non_chat():

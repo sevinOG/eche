@@ -62,7 +62,7 @@ def test_xai_meta_llamacpp_shapes(clean_env):
     clean_env.setenv("GROQ_MODEL", "grok-3")
     assert client._provider_backend() == "xai"
     assert client._provider_label() == "xAI"
-    assert client._api_url() == "https://" + "api." + "x.ai" + "/v1/chat/completions"
+    assert client._api_url() == "https://api.x.ai/v1/chat/completions"
     assert client._api_key() == SENTINEL
     headers = client._headers()
     assert set(headers) == {"Authorization", "Content-Type"}

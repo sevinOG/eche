@@ -52,20 +52,52 @@ RETIRED = (
 )
 
 
+BASE = "16eca2b207f5c26341a641112fb316d18c470940"
+# Files A edits that D0 (secrets.py migration, Context card) does not. The diff is
+# limited to these so the guard still means "A adds none" after D0 is merged.
+_A_ONLY = (
+    "eche_source/core/providers",
+    "eche_source/core/client.py",
+    "eche_source/core/local_chat.py",
+    "eche_source/core/summarizer_prompt.py",
+    "eche_source/core/audit_hooks.py",
+    "eche_source/gui/main.py",
+    "eche_source/gui/widgets/providerwindow.py",
+)
+
+
+def _git_env() -> dict:
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_CONFIG_")}
+
+
+def _base_present() -> bool:
+    try:
+        subprocess.check_output(
+            ["git", "cat-file", "-e", BASE + "^{commit}"],
+            cwd=str(ROOT.parent),
+            env=_git_env(),
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:
+        return False
+
+
 def test_a_does_not_add_retired_names():
     blob = ""
     for path in (ROOT / "core" / "providers").rglob("*.py"):
         blob += "\n" + path.read_text(encoding="utf-8")
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_CONFIG_")}
-    diff = subprocess.check_output(
-        ["git", "diff", "16eca2b", "--", "eche_source/core", "eche_source/gui"],
-        cwd=str(ROOT.parent),
-        env=env,
-    ).decode("utf-8", errors="replace")
-    added = "\n".join(
-        line[1:] for line in diff.splitlines()
-        if line.startswith("+") and not line.startswith("+++")
-    )
+    added = ""
+    if _base_present():
+        diff = subprocess.check_output(
+            ["git", "diff", BASE, "--", *_A_ONLY],
+            cwd=str(ROOT.parent),
+            env=_git_env(),
+        ).decode("utf-8", errors="replace")
+        added = "\n".join(
+            line[1:] for line in diff.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
     haystack = blob + "\n" + added
     for name in RETIRED:
         assert name not in haystack
@@ -169,6 +201,6 @@ def test_audit_redacts_meta_key():
     from core import audit
     name = "meta_api_key"
     assert name in audit._SECRET_KEYS
-    hidden = audit.redact({"meta_api_key": "secret-value-123456", "note": "ok"})
-    assert "secret-value-123456" not in repr(hidden)
+    hidden = audit.redact("meta_api_key=secret-value-123456 note=ok")
+    assert "secret-value-123456" not in hidden
     assert name in repr(audit._SECRET_KEYS)
