@@ -22,7 +22,7 @@ from urllib.request import Request, urlopen
 GITHUB_OWNER = "sevinOG"
 GITHUB_REPO = "eche"
 GITHUB_BRANCH = "main"
-USER_AGENT = "Eche/2.1.0 (+https://github.com/sevinOG/eche)"
+USER_AGENT = "Eche/2.2.0 (+https://github.com/sevinOG/eche)"
 
 _APP_CANDIDATES = ("eche_source", "echelon_source", "eche-source", "echelon-source")
 _SKIP_DIRS = {".venv", "__pycache__", "dist", "build", ".git", "cookies", "logs", "memories", "context"}

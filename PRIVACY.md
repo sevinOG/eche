@@ -36,8 +36,13 @@ These are **local files** (or Discord channels your bot creates in **your** serv
 | Feature | Provider | Typical data sent |
 |---------|----------|-------------------|
 | Discord bot online | Discord | Messages/events your bot is allowed to see; token for auth |
-| SI chat (if enabled) | e.g. Groq | Prompt text you/the bot builds (may include recent context) + API key |
+| SI chat (if enabled) | Groq cloud (`api.groq.com`), xAI (`api.x.ai`), Meta (`api.meta.ai`, alternate `api.llama.com`), OpenRouter (`openrouter.ai`) | Prompt text you/the bot builds (may include recent context) + that provider's API key. xAI chat reuses the Imagine xAI key. A model-list refresh sends the key and receives model ids. |
+| llama.cpp runtime | `127.0.0.1` only | The local prompt to llama-server on your machine. It does not leave the PC. |
+| Confirmed GGUF download | `huggingface.co`, `hf.co` | The file request for a repo, revision, and file you accepted in the Runtime window (repo, tag or revision, file, size, sha256). Nothing is fetched at startup. |
+| Confirmed llama.cpp release | `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `github-releases.githubusercontent.com` | The pinned release zip you accepted in the Runtime window. |
 | Image search (`?image`) | Unsplash | Search query + access key |
+
+`chat_ctx` (2048 to 8192, default 4096) is one local setting. Memory and history scale with it. It is not sent anywhere by itself. Ollama, when you use it, uses this same window (its old default of 8192 is now 4096).
 | Music / downloads (if used) | YouTube / other via yt-dlp | URLs and public media metadata |
 
 Disable a feature (or omit its API key) if you do not want that traffic.

@@ -10,7 +10,7 @@ Without inference bot reference files and images stay stored on discord only.
 
 Tokens and secrets stay on your machine. See [PRIVACY.md](PRIVACY.md).
 
-**Version:** see [VERSION](VERSION) (currently **2.1.0**)
+**Version:** see [VERSION](VERSION) (currently **2.2.0**)
 
 **Repo:** https://github.com/sevinOG/eche
 
@@ -123,9 +123,19 @@ Copy `dist\Eche-Installer.exe` to `eche_installer\final\` for the public downloa
 
 ---
 
-## SI provider (Groq)
+## SI providers
 
-Cloud mode uses the official **`groq`** Python SDK. Default model:
+Eche can talk to **Groq cloud**, **xAI**, **Meta**, **OpenRouter**, **llama.cpp**, and **Ollama** (optional fallback). Each keeps its own model. xAI chat reuses the Imagine xAI key. Ollama is not required.
+
+There is one **Context window** setting, `chat_ctx`, from 2048 to 8192, default 4096. Memory and history scale with this. llama.cpp and Ollama both use it. Ollama's old default of 8192 is now 4096.
+
+**Runtime** (Settings, next to Provider & Model) lists GGUF files, sets the llama.cpp backend (auto, vulkan, or hip), the llama-server path, and extra GGUF folders. Downloads of llama-server, the checker pair, and the default chat model wait for a confirmation that shows the repo, tag or revision, file, size, and sha256. Nothing is fetched at startup.
+
+llama.cpp and the checker share one GPU queue. Set `ECHE_LOCAL_QUEUE=off` to run local calls with no queue and no GPU lock. The local llama-server listens on 127.0.0.1 only.
+
+Outbound hosts, each only after you opt in: `api.groq.com` (Groq chat and the model list), `api.x.ai` (xAI chat and the model list), `api.meta.ai` and `api.llama.com` (Meta chat and the model list), `openrouter.ai` (OpenRouter chat and the model list), `huggingface.co` and `hf.co` (a confirmed GGUF download), `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, and `github-releases.githubusercontent.com` (a confirmed llama.cpp release download), and `127.0.0.1` (the local llama-server). A model-list call sends the provider key and receives model ids. A GGUF or release download sends the file request only after you accept the confirmation. The loopback runtime receives the local prompt.
+
+Cloud Groq mode uses the official **`groq`** Python SDK. Default model:
 
 ```text
 qwen/qwen3.6-27b
@@ -186,7 +196,7 @@ eche/
 
 1. Launch **Eche.exe** (not a random `.bat` if the EXE exists).
 2. Settings → Discord bot token (stored locally).
-3. **Provider & Model** → Cloud (Groq) → API key from [console.groq.com](https://console.groq.com/) → Model ID `qwen/qwen3.6-27b` if needed → **Save**.
+3. **Provider & Model** → Groq cloud, xAI, Meta, OpenRouter, llama.cpp, or optional Ollama. Groq keys come from [console.groq.com](https://console.groq.com/). xAI chat reuses the Imagine xAI key. llama.cpp uses a local GGUF; open **Runtime** (next to Provider & Model) for the server path, extra GGUF folders, and confirmed downloads. One **Context window** (`chat_ctx`, 2048 to 8192, default 4096) is shared, including by Ollama, so Ollama's old default of 8192 is now 4096. → **Save**.
 4. Run the bot from the control panel.
 
 If you only have source: install Python → `SETUP_AND_BUILD.bat` once → use `..\eche\Eche.exe` or `dist\Eche\Eche.exe`.
@@ -219,7 +229,7 @@ No Eche cloud account. Tokens stay local except what you send to Discord / optio
 
 ## Version
 
-See root [VERSION](VERSION). The source tree is **2.1.0**. A previously built `Eche.exe` or `Eche-Installer.exe` keeps its old version until that program is built again.
+See root [VERSION](VERSION). The source tree is **2.2.0**. A previously built `Eche.exe` or `Eche-Installer.exe` keeps its old version until that program is built again.
 
 **Official download (copy-paste):**  
 https://github.com/sevinOG/eche/raw/main/eche_installer/final/Eche-Installer.exe

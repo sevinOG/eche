@@ -7,7 +7,7 @@ import os
 import sys
 
 APP_NAME = "Eche"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 APP_TITLE = f"{APP_NAME} v{APP_VERSION}"
 
 # Palette (installer-aligned purple + deep dark)
