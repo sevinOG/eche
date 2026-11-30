@@ -766,6 +766,10 @@ def _format_http_error(status: int, body: str, model: str, url: str) -> str:
         return f"{label} server error (HTTP {status}). Body: {snippet}"
 
     if status == 400:
+        from core.ctx_budget import is_overflow_error
+
+        if backend in ("llamacpp", "xai", "meta", "ollama") and is_overflow_error(body):
+            return "Chat context too small - raise it in Settings (max 8192)."
         body_l = body.lower()
         if any(x in body_l for x in ("context length", "too long", "request too large", "exceeds", "prompt is too long")):
             return (
@@ -2638,6 +2642,7 @@ def chat_messages(
     job: str | None = None,
     images: list | None = None,
     voice: str | None = None,
+    reply_tokens: int | None = None,
 ) -> list:
     """System message first, then the user turn. Pictures stay on the user turn."""
     chosen = _job_name(job, concise)
@@ -2648,11 +2653,19 @@ def chat_messages(
         extra=extra_system or "",
         voice=voice,
     )
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": prompt},
-    ]
-    return _attach_images(messages, list(images or []))
+    from core.ctx_budget import bind_fixed, fit_user_turn, overhead_tokens, reset_fixed
+
+    fixed = overhead_tokens(system_prompt)
+    token = bind_fixed(fixed)
+    try:
+        user = fit_user_turn(prompt, reply_tokens=reply_tokens)
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user},
+        ]
+        return _attach_images(messages, list(images or []))
+    finally:
+        reset_fixed(token)
 
 
 # ---------------------------------------------------------------------------
@@ -2834,6 +2847,9 @@ async def call_groq_turn(
         max_completion_tokens = clamp_completion_tokens(
             max_completion_tokens, CHAT_COMPLETION_TOKENS
         )
+    from core.ctx_budget import clamp_reply_tokens
+
+    max_completion_tokens = clamp_reply_tokens(max_completion_tokens)
     # user_id stays so callers do not change. The pins are already on the user turn.
     messages = chat_messages(
         prompt,
@@ -2844,6 +2860,7 @@ async def call_groq_turn(
         concise=concise,
         job=job,
         images=images,
+        reply_tokens=max_completion_tokens,
     )
 
     model = _model()
@@ -3105,7 +3122,12 @@ async def call_groq_simple(prompt: str, max_chars: int = 2000):
     from core.blocklist import REFUSAL
     from core.safety import MinorsBlocked
 
-    max_tokens = tokens_for(max_chars)
+    from core.ctx_budget import clamp_reply_tokens, fit_user_turn, overhead_tokens
+
+    max_tokens = clamp_reply_tokens(tokens_for(max_chars))
+    prompt = fit_user_turn(
+        prompt, fixed_tokens=overhead_tokens(""), reply_tokens=max_tokens
+    )
     model = _model()
     backend = _provider_backend()
 
@@ -3176,8 +3198,13 @@ async def call_groq_raw(
     """
     temp = 0.4 if temperature is None else float(temperature)
     from core.blocklist import REFUSAL
+    from core.ctx_budget import clamp_reply_tokens, fit_user_turn, overhead_tokens
     from core.safety import MinorsBlocked
 
+    max_completion_tokens = clamp_reply_tokens(max_completion_tokens)
+    prompt = fit_user_turn(
+        prompt, fixed_tokens=overhead_tokens(""), reply_tokens=max_completion_tokens
+    )
     use_model = (model or "").strip() or _model()
     backend = _provider_backend()
     messages = [{"role": "user", "content": prompt}]

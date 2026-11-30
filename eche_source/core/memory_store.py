@@ -556,7 +556,7 @@ def prompt_text(profile: dict | None, side: str, limit: int | None = None, *, sk
     from core.content_filter import clean_memory_text
 
     if limit is None:
-        from core.context_caps import get
+        from core.ctx_budget import summary_chars
 
-        limit = get("memory_summary_prompt_chars")
+        limit = summary_chars()
     return clean_memory_text(render(profile, limit, side, skip_texts=skip_texts))

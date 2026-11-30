@@ -8,9 +8,9 @@ from __future__ import annotations
 import json
 import os
 
-# Defaults. The live values are Settings → Memory & Prompts → Context & Memory
-# (memory_recent_messages, memory_fold_every). The quiet time is
-# ECHE_MEMORY_FOLD_IDLE_MINUTES, else FOLD_IDLE_MINUTES.
+# KEEP and FOLD_EVERY are the old defaults. The live prompt size and the
+# fold batch come from the one chat context (core/ctx_budget.py). The quiet
+# time is ECHE_MEMORY_FOLD_IDLE_MINUTES, else FOLD_IDLE_MINUTES.
 KEEP = 3
 # The long-term memory is updated after this many of the person's messages,
 # or once the chat has been quiet for FOLD_IDLE_MINUTES. The fold sees both
@@ -23,17 +23,17 @@ _PENDING_CEILING = 40
 
 
 def keep() -> int:
-    """Full messages the prompt sees for one side."""
-    from core.context_caps import get
+    """Messages kept on disk for one side. The prompt may show fewer."""
+    from core.ctx_budget import recent_row_ceiling
 
-    return get("memory_recent_messages")
+    return recent_row_ceiling()
 
 
 def fold_every() -> int:
     """New messages before the long-term memory is updated."""
-    from core.context_caps import get
+    from core.ctx_budget import fold_every as every
 
-    return get("memory_fold_every")
+    return every()
 
 
 def fold_idle_seconds() -> float:
@@ -47,12 +47,12 @@ def fold_idle_seconds() -> float:
 
 
 def clip_message(text: str, cap: int | None = None) -> str:
-    """One buffered message. Settings → One remembered message; 0 keeps it whole."""
+    """One buffered message. An explicit cap of 0 keeps it whole."""
     body = str(text or "").strip()
     if cap is None:
-        from core.context_caps import get
+        from core.ctx_budget import message_chars
 
-        cap = get("memory_message_chars")
+        cap = message_chars()
     cap = int(cap)
     if cap <= 0 or len(body) <= cap:
         return body
@@ -280,18 +280,19 @@ def users_waiting() -> list[int]:
 
 
 def prompt_lines(user_id: int, side: str) -> list[str]:
-    """Lines the prompt should still see: pin lines waiting on a fold, then the
-    newest messages (Settings → Recent messages kept)."""
+    """Pin lines waiting on a fold, then the newest messages that fit."""
     try:
         state = _load(int(user_id), side)
     except (TypeError, ValueError):
         return []
+    from core.ctx_budget import recent_rows
+
     lines: list[str] = []
-    for line in list(state["stash"]) + list(state["messages"])[-keep():]:
+    for line in list(state["stash"]) + list(state["messages"]):
         text = str(line).strip()
         if text and text not in lines:
             lines.append(text)
-    return lines
+    return recent_rows(lines)
 
 
 def has_stash(user_id: int, side: str) -> bool:

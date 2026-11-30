@@ -569,7 +569,7 @@ async def previous_topic(message) -> str:
     if channel is None or not hasattr(channel, "history"):
         return ""
     try:
-        scan = _thread_cap("thread_topic_scan", 8)
+        scan = _topic_scan()
         async for item in channel.history(limit=scan, before=message):
             text = usable_previous(getattr(item, "content", None) or "")
             if text:
@@ -672,14 +672,31 @@ def name_plan_prompt(brief: str) -> str:
     return f"Assignment:\n{text}"
 
 
-def _thread_cap(key: str, default: int) -> int:
-    """Settings → Context & Memory. The module constant is the default."""
+def _topic_scan() -> int:
     try:
-        from core.context_caps import get
+        from core.ctx_budget import topic_scan
 
-        return get(key)
+        return topic_scan()
     except Exception:
-        return default
+        return 8
+
+
+def _notes_limit() -> int:
+    try:
+        from core.ctx_budget import notes_chars
+
+        return notes_chars()
+    except Exception:
+        return _NOTES_CAP
+
+
+def _posted_limit() -> int:
+    try:
+        from core.ctx_budget import posted_chars
+
+        return posted_chars()
+    except Exception:
+        return 0
 
 
 def append_notes(notes: str, found: str, cap: int | None = None) -> str:
@@ -687,7 +704,7 @@ def append_notes(notes: str, found: str, cap: int | None = None) -> str:
     piece = (found or "").strip()
     if not piece:
         return notes
-    limit = _thread_cap("thread_notes_chars", _NOTES_CAP) if cap is None else int(cap)
+    limit = _notes_limit() if cap is None else int(cap)
     combined = f"{notes}\n\n{piece}".strip() if (notes or "").strip() else piece
     if len(combined) <= limit:
         return combined
@@ -695,11 +712,11 @@ def append_notes(notes: str, found: str, cap: int | None = None) -> str:
 
 
 def posted_so_far(posted: list[str], cap: int | None = None) -> str:
-    """Earlier posts for the next round. 0 keeps all; otherwise the newest text."""
+    """Earlier posts for the next round. An explicit 0 keeps all of them."""
     if not posted:
         return "(nothing yet)"
     text = "\n\n".join(posted)
-    limit = _thread_cap("thread_posted_chars", 0) if cap is None else int(cap)
+    limit = _posted_limit() if cap is None else int(cap)
     if limit <= 0 or len(text) <= limit:
         return text
     tail = text[-limit:]

@@ -3,7 +3,7 @@
 #   * side "user": what Eche knows about the person ("Context for ..." pin)
 #   * side "bot":  Eche's record of its own outputs with them ("Eche with ...")
 #
-# Both live as structured JSON (core/memory_store.py). After memory_fold_every
+# Both live as structured JSON (core/memory_store.py). After a fixed batch
 # of the person's messages, or once the chat has been quiet for
 # 30 minutes (FOLD_IDLE_MINUTES), both sides of the waiting conversation go to the
 # summarizer once per memory. It replies with JSON edits; the code applies
@@ -132,7 +132,7 @@ def _lock(user_id: int) -> asyncio.Lock:
 
 async def _memory_completion(prompt: str, limit: int) -> str:
     """One summarizer call: safety rule first, fixed model, low temperature."""
-    from core.context_caps import summary_tokens
+    from core.ctx_budget import summary_tokens
 
     raw = await call_groq_raw(
         with_summary_rule(prompt),
@@ -174,6 +174,13 @@ async def _ask_ops(prompt: str) -> dict | None:
 def conversation_text(user_rows, bot_rows, limit: int = CONVERSATION_CHARS) -> str:
     """Both sides, oldest first. Lines from an older pin come first."""
     from core.content_filter import clean_memory_text
+
+    try:
+        from core.ctx_budget import input_chars
+
+        limit = min(int(limit), input_chars())
+    except Exception:
+        limit = int(limit)
 
     rows: list[tuple[float, int, str]] = []
     for order, (at, text) in enumerate(user_rows or []):
