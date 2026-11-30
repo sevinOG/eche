@@ -90,6 +90,30 @@ OLLAMA_BASE = "http://127.0.0.1:11434"
 _PRIORITIES = ("chat", "media")
 
 
+async def _off_loop(fn, *args, **kwargs):
+    """Run a blocking model load on a worker thread while this task keeps the gate.
+
+    ``launch_locked`` polls ``/health`` until the weights are in (13-22 s live
+    on 2026-11-30). On the loop thread that froze Discord for the whole load and
+    the loop watchdog dumped stacks in ``_wait_health``. The worker does not
+    take the residency gate; the calling task already holds it. A cancelled
+    wait still lets the load finish before the gate is released, so no other
+    task changes the server table while the load is running.
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kwargs))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        raise
+
+
 class QueueBusy(RuntimeError):
     """Waited too long in line, or the GPU could not be taken. The call fails clearly."""
 
@@ -274,6 +298,7 @@ class LocalQueue:
         self.notice: str | None = None
         self.residency_unknown = False
         self._inflight = 0
+        self._ollama_quiet = False
         self._yield_wait = 0.0
         self._bound_manager = None
         self.listeners: list[Callable[[dict], None]] = []
@@ -725,8 +750,15 @@ class LocalQueue:
             # llama.cpp does not need Ollama. A slow or failed /api/ps (on Windows a closed
             # loopback port can take ~2 s to refuse) counts as no Ollama models. Other apps'
             # resident files still decide, and a present but unreadable one stays unknown.
-            self._log("Ollama did not answer /api/ps; counting no Ollama models for llama.cpp")
+            # Expected whenever Ollama is not running: said once, then only in the debug log.
+            if not self._ollama_quiet:
+                self._ollama_quiet = True
+                self._log("Ollama did not answer /api/ps; counting no Ollama models for llama.cpp "
+                          "(said once until Ollama answers again)")
+            else:
+                dprint("[gpu] Ollama still not answering /api/ps")
             return [], [], read_other_residents(), self._rows(job)
+        self._ollama_quiet = False
         self._note_ps(listed)
         uses = []
         for name, size in listed:
@@ -765,7 +797,7 @@ class LocalQueue:
         before = len(manager.audit)
         deadline = float(manager.clock()) + float(self.prepare_timeout)
         try:
-            server = chat._prepare_locked(deadline, stop_idle_checker=stop_checker)
+            server = await _off_loop(chat._prepare_locked, deadline, stop_idle_checker=stop_checker)
         except Exception as exc:
             if getattr(exc, "code", "") == "chat-server-elsewhere":
                 # Nothing was started. The other process keeps its server.
