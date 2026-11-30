@@ -3012,22 +3012,28 @@ async def call_groq_turn(
             original = raw
 
         if (
-            local_chat
-            and backend == "llamacpp"
+            backend == "llamacpp"
             and msg is not None
             and not calls
             and not (raw or "").strip()
             and _trace_text(msg)
-            and not reasoning_enabled()
+            and (not local_chat or not reasoning_enabled())
         ):
-            # Thinking was asked off and the reply is still only a trace.
-            # Ask once more with thinking off and a bigger budget.
+            # The reply is only a trace: the thinking spent the whole budget
+            # (live 2026-11-30: every Discord reply stopped at n_gen=80 with no
+            # text, even on short prompts). Ask once more with thinking off and
+            # a bigger budget. Discord never shows a trace, so the channel
+            # retries even when thinking is on in Settings, and gets extra room
+            # because its own cap is tiny.
             retry = await _trace_only_retry(
                 prompt, model, url, max_completion_tokens,
                 tools=tools, extra_system=extra_system, images=images,
                 include_tool_note=include_tool_note, concise=concise, job=job,
                 flatten=bool(images) and not _messages_have_images(payload.get("messages")),
+                room=0 if local_chat else CHANNEL_TRACE_RETRY_ROOM,
             )
+            if not local_chat:
+                _note_channel_trace_retry(max_completion_tokens, retry)
             if retry is not None:
                 retry_msg, retry_reason = retry
                 retry_raw = _message_text(retry_msg)
@@ -3065,6 +3071,30 @@ async def call_groq_turn(
     return ModelTurn(reply, thoughts, calls, quota, cut)
 
 
+# Extra tokens for the Discord channel retry after a trace-only reply.
+CHANNEL_TRACE_RETRY_ROOM = 512
+
+
+def _note_channel_trace_retry(visible: int, retry) -> None:
+    """One GUI line so a channel trace-only reply and its retry show in the log."""
+    if retry is None:
+        outcome = "failed"
+    elif _message_text(retry[0]).strip():
+        outcome = "got a reply"
+    else:
+        outcome = "still only a trace"
+    try:
+        from core.gui_bridge import log as gui_log
+
+        gui_log(
+            f"Channel reply was only a thinking trace at {int(visible)} tokens; "
+            f"retried with thinking off: {outcome}",
+            channel="chat",
+        )
+    except Exception:
+        pass
+
+
 async def _trace_only_retry(
     prompt: str,
     model: str,
@@ -3078,15 +3108,20 @@ async def _trace_only_retry(
     concise: bool = True,
     job=None,
     flatten: bool = False,
+    room: int = 0,
 ):
-    """One more local llama.cpp call with thinking off and twice the room.
+    """One more llama.cpp call with thinking off and twice the room.
 
+    ``room`` adds tokens on top (the Discord channel cap is ~64-80 tokens,
+    less than a short trace). Still never more than a quarter of the window.
     Returns (message, finish_reason), or None when the call failed.
     """
     from core.ctx_budget import clamp_reply_tokens
     from core.safety import MinorsBlocked
 
-    bigger = clamp_reply_tokens(max(int(visible) * 2, int(visible) + 256))
+    bigger = clamp_reply_tokens(
+        max(int(visible) * 2, int(visible) + 256, int(visible) + max(0, int(room)))
+    )
     messages = chat_messages(
         prompt,
         memory_block="",
