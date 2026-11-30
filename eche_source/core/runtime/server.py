@@ -41,6 +41,8 @@ _CPU_PROJECTOR = re.compile(
 )
 _BIND_RACE = re.compile(r"(?i)(address already in use|eaddrinuse)")
 _MANAGERS: "weakref.WeakSet[ServerManager]" = weakref.WeakSet()
+_KILL_WAIT_S = 30.0
+_KILL_SETTLE_S = 0.5
 _ATEXIT = False
 
 # b12628 load_tensors lines. Full offload is N/N with N > 0 and no CPU-offload notice.
@@ -142,10 +144,88 @@ class ManagedServer:
         return self.__repr__()
 
 
+class _NoGuard:
+    """Test fakes: no job object, no records, no orphan scan."""
+
+    def on_spawn(self, proc, *, alias, kind, port, exe) -> None:
+        return None
+
+    def on_exit(self, proc) -> None:
+        return None
+
+    def reap(self) -> list:
+        return []
+
+    def foreign_chat(self) -> list:
+        return []
+
+
+class ProcessGuard:
+    """Ties real llama-server children to this bot. See ``core.runtime.proc_guard``.
+
+    Only a real ``subprocess.Popen`` is attached or recorded.
+    """
+
+    def __init__(self, job=None, root=None):
+        self._job = job
+        self._root = root
+
+    def _job_obj(self):
+        if self._job is None:
+            from core.runtime.proc_guard import default_job
+
+            self._job = default_job()
+        return self._job
+
+    def on_spawn(self, proc, *, alias, kind, port, exe) -> None:
+        if not isinstance(proc, subprocess.Popen):
+            return
+        from core.runtime import proc_guard
+
+        try:
+            if not self._job_obj().attach(proc) and os.name == "nt":
+                dprint("[runtime] llama-server not in a kill-on-close job; the record still covers it")
+        except Exception:
+            pass
+        try:
+            proc_guard.write_record(proc, alias=alias, kind=kind, port=port, exe=exe, root=self._root)
+        except Exception:
+            dprint("[runtime] llama-server record write failed")
+
+    def on_exit(self, proc) -> None:
+        if not isinstance(proc, subprocess.Popen):
+            return
+        from core.runtime import proc_guard
+
+        proc_guard.forget_record(proc.pid, root=self._root)
+
+    def reap(self) -> list:
+        from core.runtime import proc_guard
+
+        try:
+            return proc_guard.reap_orphans(self._root)
+        except Exception:
+            dprint("[runtime] orphan scan failed")
+            return []
+
+    def foreign_chat(self) -> list:
+        """Chat llama-servers another live Eche process (GUI or bot) started."""
+        from core.runtime import proc_guard
+
+        try:
+            return proc_guard.live_foreign(self._root, kind="chat")
+        except Exception:
+            dprint("[runtime] chat server scan failed")
+            return []
+
+
 class ServerManager:
     """Starts and stops llama-server children. Methods named ``*_locked`` do not take the gate."""
 
-    def __init__(self, *, popen=None, http_get=None, clock=None, sleep=None, bind_port=None, log_path=None):
+    def __init__(self, *, popen=None, http_get=None, clock=None, sleep=None, bind_port=None, log_path=None, guard=None):
+        if guard is None:
+            guard = ProcessGuard() if popen is None else _NoGuard()
+        self.guard = guard
         self.popen = popen or subprocess.Popen
         self.http_get = http_get or _default_http_get
         self.clock = clock or _monotonic
@@ -210,13 +290,24 @@ class ServerManager:
     def launch_locked(self, launch: Launch) -> tuple[ManagedServer | None, str]:
         """Spawn or reuse ``launch.alias``. Caller holds the residency gate.
 
-        Returns ``(server, status)`` with status ``ok``, ``exit``, ``timeout``, or ``bad``.
-        A bind race retries the port once. A chat start that dies with FA/KV flags
-        retries once with ``-fa auto`` and f16 KV. The checker never takes that retry.
+        Returns ``(server, status)`` with status ``ok``, ``exit``, ``timeout``,
+        ``bad``, or ``busy``. A bind race retries the port once. A chat start that
+        dies with FA/KV flags retries once with ``-fa auto`` and f16 KV. The
+        checker never takes that retry.
+
+        There is never more than one chat llama-server per install: another
+        idle chat server of this process is stopped first, and ``busy`` comes
+        back (nothing spawned) when one is still answering here or another live
+        Eche process (the GUI's desktop chat or the bot) already has one.
         """
         existing = self.live(launch.alias)
         if existing is not None:
             return existing, "ok"
+        # A server left by an earlier bot of this install (killed before atexit
+        # ran) still holds VRAM. Stop it before a second copy is started.
+        self.guard.reap()
+        if launch.kind == "chat" and not self._one_chat_server(launch.alias):
+            return None, "busy"
         flag_retry = False
         bind_retry = False
         fa_mode = "on"
@@ -261,6 +352,31 @@ class ServerManager:
             self._note(event="llama-server-start", alias=launch.alias, port=port, status=status, kind=launch.kind)
             return server, status
 
+    def _one_chat_server(self, alias: str) -> bool:
+        """False when a chat server must not be started now. Logs why."""
+        for other in list(self._servers.values()):
+            if other.kind != "chat" or other.alias == alias or self.live(other.alias) is None:
+                continue
+            if other.loading or other.calls > 0:
+                self._note(event="llama-server-busy", alias=alias, reason="chat-in-use")
+                dprint(f"[runtime] not starting {alias}: chat server {other.alias} is still answering")
+                return False
+            self.stop_locked(other.alias, "replaced-by-" + str(alias))
+        try:
+            foreign = list(self.guard.foreign_chat() or [])
+        except Exception:
+            foreign = []
+        if foreign:
+            owner = foreign[0].get("owner_pid")
+            self._note(event="llama-server-busy", alias=alias, reason="chat-in-other-process")
+            print(
+                f"[runtime] Not starting a second chat llama-server: Eche process {owner} "
+                f"already has one (pid {foreign[0].get('pid')}).",
+                flush=True,
+            )
+            return False
+        return True
+
     def probe_health(self, server: ManagedServer, timeout: float = 1.0) -> str:
         """One ``GET /health``. ``ok`` only on 200. Never raises."""
         try:
@@ -285,6 +401,11 @@ class ServerManager:
         server.loading = False
         server.calls = 0
         self._note(event="llama-server-stop", alias=server.alias, port=server.port, reason=str(reason or ""))
+        # The start marker alone made a stopped server look like it was never shut down.
+        self._write_log(
+            f"--- llama-server stop kind={server.kind} alias={server.alias} port={server.port} "
+            f"reason={str(reason or '')} ---\n"
+        )
         return True
 
     def stop_idle_checker_locked(self) -> bool:
@@ -433,6 +554,10 @@ class ServerManager:
             dprint(f"[runtime] llama-server-spawn-failed alias={launch.alias}")
             return None
         server.proc = proc
+        try:
+            self.guard.on_spawn(proc, alias=launch.alias, kind=launch.kind, port=port, exe=argv[0])
+        except Exception:
+            dprint("[runtime] llama-server guard failed")
         return server
 
     def _absorb(self, server: ManagedServer) -> None:
@@ -576,6 +701,7 @@ class ServerManager:
             return
         try:
             if proc.poll() is not None:
+                self._exited(proc)
                 return
         except Exception:
             return
@@ -591,14 +717,41 @@ class ServerManager:
             except Exception:
                 pass
             try:
-                proc.wait(timeout=0.05)
+                proc.wait(timeout=_KILL_SETTLE_S)
             except Exception:
-                pass
+                # A server unmapping ~20 GB can take a moment to exit. Wait for
+                # that off this thread (it may be the event loop) and drop the
+                # record only once the process is really gone.
+                self._reap_later(proc)
+                return
         except Exception:
             try:
                 proc.kill()
             except Exception:
                 pass
+            self._reap_later(proc)
+            return
+        self._exited(proc)
+
+    def _reap_later(self, proc) -> None:
+        def _wait() -> None:
+            try:
+                proc.wait(timeout=_KILL_WAIT_S)
+            except Exception:
+                dprint("[runtime] llama-server did not exit after kill")
+                return
+            self._exited(proc)
+
+        try:
+            threading.Thread(target=_wait, name="eche-llama-reap", daemon=True).start()
+        except Exception:
+            pass
+
+    def _exited(self, proc) -> None:
+        try:
+            self.guard.on_exit(proc)
+        except Exception:
+            pass
 
 
 def ephemeral_port() -> int:

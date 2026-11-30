@@ -23,6 +23,12 @@ class ChatError(RuntimeError):
     """A chat load or call failed. This is not a checker decision."""
 
 
+class ChatServerElsewhere(ChatError):
+    """Eche already runs one chat llama-server (here or in its other process)."""
+
+    code = "chat-server-elsewhere"
+
+
 class ChatHandle:
     """One chat alias on a shared ``ServerManager``."""
 
@@ -130,6 +136,8 @@ class ChatHandle:
             deadline=float(deadline),
         )
         server, status = self.manager.launch_locked(launch)
+        if status == "busy":
+            raise ChatServerElsewhere("chat-server-elsewhere")
         if status != "ok" or server is None:
             if server is not None:
                 self.manager.stop_locked(self.alias, "chat-start")

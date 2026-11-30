@@ -766,7 +766,11 @@ class LocalQueue:
         deadline = float(manager.clock()) + float(self.prepare_timeout)
         try:
             server = chat._prepare_locked(deadline, stop_idle_checker=stop_checker)
-        except Exception:
+        except Exception as exc:
+            if getattr(exc, "code", "") == "chat-server-elsewhere":
+                # Nothing was started. The other process keeps its server.
+                self._set_notice("chat-server-elsewhere")
+                raise RuntimeLoadFailed("chat-server-elsewhere") from None
             live = manager.live(chat.alias)
             if live is not None:
                 manager.stop_locked(chat.alias, "chat-start")

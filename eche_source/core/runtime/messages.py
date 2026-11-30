@@ -29,6 +29,10 @@ _TEXT = {
         "loaded. Pick a smaller model or a shorter chat context."
     ),
     "llama-does-not-fit": "The local model does not fit on the GPU, so it was not left loaded.",
+    "chat-server-elsewhere": (
+        "The local chat model is already running in Eche's other process (the bot or the "
+        "desktop window), and Eche runs only one copy. Stop that one first."
+    ),
 }
 
 
