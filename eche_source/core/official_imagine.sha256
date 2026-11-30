@@ -5,7 +5,7 @@
 # owned by Administrators, the bot running as a standard account,
 # and the updater running elevated. Signing the manifest with a key
 # kept outside eche_source is the planned real anchor.
-# manifest-sha256: 64847cabd390af7652e6f8bef31a07e96dd0069a7c9756677a7ab7ff9e9af28b
+# manifest-sha256: e1aea03ec5d48152bba1e782ee3c88cb13680dd0691965afa080b3711fa42a4d
 9ab534d3f6a7f453849c20c99d13df0f9e95a6380f2bf153de2471982f49b894  cogs/asset.py
 d557ab32ca55e6d15a187bb3207b2beda02553f864c38048d152a056ea203eaf  core/imagine.py
 2f00b2fdf565fb71ac57b95a4d627c5847c06fe4609072f0c26146632dd8f8ca  core/tools_asset.py
@@ -18,6 +18,6 @@ ec9676234fdd84b96ec5ac9ed2c740fc1a9d0525a9ce15a0f09e902c5c994b4c  core/reply_ima
 e76d725e5e05f8c9fbecbe65b1e133994c28fd118fc2ff601ba9f8e9fadad32d  core/asset_review.py
 1ff84b8ec2abf7e34befec83fbc033aab0e9104eec873ed67300afce9d6485bf  core/asset_limits.py
 9940f48a844a1d8b88c4ee13459dc3394b272258eea1f894c2837a4f67f80777  core/media_scan.py
-bc865b1855bb5d67d3638624471a22711f1f448fd5d7b3a131657edcc23c1966  core/classifier.py
+584d3067507b8287fe0223d98640414b5fc285cbdbd003257478a8c95b8e5542  core/classifier.py
 0eaacf5584d1e81eae2a23eb4bcc0c219a67317846c6d5e150237beb356d9df8  core/secrets.py
 249a7b4833c5456a039d085ced8864a0f8b7f19280a8a86412369bb6cd212412  core/tools.py
