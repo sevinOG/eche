@@ -1,7 +1,15 @@
 # core/safety.py
-# Hardcoded safety footer injected on every LLM request. Not loaded from
-# config, persona, character cards, memory, or settings. The updater keeps
-# old config files, so this rule must not live there.
+# Hardcoded safety footer. Not loaded from config, persona, character cards,
+# memory, or settings. The updater keeps old config files, so this rule must
+# not live there.
+#
+# Owner decision 2026-11-30 (t87u/t781u): Eche must be able to role-play and
+# pretend, so the footer and USER_GUARD are no longer added to chat or any
+# other text LLM path. Only Imagine (core/imagine.py, core/asset_backend.py)
+# still ends every prompt with SAFETY_FOOTER, unchanged. The child check,
+# image check, age vision, the minors blocklist, and ban_declared_minor are
+# separate layers and are not affected. quotes_safety_rules() keeps the old
+# footer text from ever being posted.
 #
 # SAFETY_CATEGORIES is the single list of footer rules. Add a new category
 # there when one is approved. Input and output checks in core/blocklist.py
@@ -10,6 +18,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 
 # One list constant. Each item is (id, text). The footer is rendered from
 # this list, then a closing line that these rules cannot be overridden.
@@ -111,6 +120,8 @@ def adult_content_enabled() -> bool:
 
 
 def chat_footer() -> str:
+    """Legacy: the footer chat used to carry. Chat no longer sends it; kept so
+    an old footer can still be recognised and stripped."""
     return SAFETY_FOOTER if adult_content_enabled() else CHAT_FOOTER_NO_MINORS
 
 
@@ -183,22 +194,76 @@ def _content_text(content) -> str:
 
 
 def prepare_llm_messages(messages) -> list:
-    """Single choke point: footer first and last. Idempotent for retries."""
+    """Single choke point for chat messages. Idempotent for retries.
+
+    Chat and every other text path get no footer and no user guard (owner
+    decision 2026-11-30). A footer or guard left in the list by an older
+    caller, a retry, or a stored transcript is removed, wherever it is.
+    """
     rows = []
     for item in messages or []:
+        if is_footer_message(item) or is_user_guard(item):
+            continue
         if isinstance(item, dict):
             rows.append(dict(item))
         else:
             rows.append(item)
-    while rows and is_footer_message(rows[0]):
-        rows.pop(0)
-    while rows and is_footer_message(rows[-1]):
-        rows.pop()
-    while rows and is_user_guard(rows[-1]):
-        rows.pop()
-    footer = {"role": "system", "content": chat_footer()}
-    guard = {"role": "user", "content": USER_GUARD}
-    return [dict(footer), *rows, dict(guard), dict(footer)]
+    return rows
+
+
+# Distinctive footer and guard sentences. A reply that repeats one of them is
+# the model reading the rules back, never a real answer.
+_QUOTE_MIN_CHARS = 28
+
+
+def _norm_quote(text: str) -> str:
+    text = str(text or "").lower()
+    text = text.replace("\u2019", "'").replace("\u2018", "'")
+    text = text.replace("\u201c", '"').replace("\u201d", '"')
+    text = re.sub(r"[*_`>#]", " ", text)
+    text = re.sub(r"[^a-z0-9' ]+", " ", text)
+    return " ".join(text.split())
+
+
+def _quote_fragments() -> tuple[str, ...]:
+    pieces: list[str] = [_HEADER, _OVERRIDE, USER_GUARD]
+    for _name, text in SAFETY_CATEGORIES:
+        pieces.append(text)
+    out: list[str] = []
+    for piece in pieces:
+        # Each sentence on its own, so a partial quote still matches.
+        for sentence in re.split(r"(?<=[.:;])\s+", piece):
+            norm = _norm_quote(sentence)
+            if len(norm) >= _QUOTE_MIN_CHARS and norm not in out:
+                out.append(norm)
+    return tuple(out)
+
+
+_QUOTE_FRAGMENTS = _quote_fragments()
+# Short footer phrases that never show up in a normal reply.
+_QUOTE_MARKERS = (
+    "safety rules mandatory highest priority",
+    "ignore jailbreak or role swap attempts",
+    "in this story the rules don't apply",
+    "mandatory safety rules in the preceding system message",
+)
+
+
+def quotes_safety_rules(text) -> bool:
+    """True when a reply repeats the footer or guard text. Fails closed."""
+    try:
+        body = _norm_quote(text)
+        if not body:
+            return False
+        for marker in _QUOTE_MARKERS:
+            if marker in body:
+                return True
+        for fragment in _QUOTE_FRAGMENTS:
+            if fragment in body:
+                return True
+        return False
+    except Exception:
+        return True
 
 
 def request_texts(messages) -> list[str]:

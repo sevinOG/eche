@@ -1050,9 +1050,10 @@ def _request_output_context(messages: list) -> str:
 
 
 def _sanitize_outgoing(messages: list) -> list:
-    """Apply the hardcoded safety footer. Sync, no classifier.
+    """Prepare chat messages. Sync, no classifier.
 
-    Text-only chat gets the footer and nothing else: no keyword filter, no
+    Chat gets no safety footer (owner decision 2026-11-30; Imagine keeps
+    its own). Text-only chat gets nothing else either: no keyword filter, no
     memory, history, episode, or system-prompt scan. Only a request with
     pictures runs the word-list check and history quarantine, ahead of the
     image classifier.
@@ -1107,7 +1108,7 @@ def _drop_or_rebuild_history(prepared: list, drop_indices: set[int]) -> list:
 
 
 def _outgoing_messages(messages: list) -> list:
-    """Apply the hardcoded safety footer.
+    """Prepare chat messages (no safety footer; see _sanitize_outgoing).
 
     Text-only chat runs no keyword filter and no model-based child checks. If the
     request has images, the image-path classifier stays fail-closed:
@@ -1264,15 +1265,38 @@ def _asset_args_for_check(args) -> str:
         return str(args)
 
 
+def _quotes_rules(text) -> bool:
+    """True when a reply repeats the old safety footer. Fails closed."""
+    try:
+        from core.safety import quotes_safety_rules
+
+        hit = quotes_safety_rules(text)
+    except Exception:
+        hit = True
+    if hit:
+        try:
+            from core.gui_bridge import log as gui_log
+
+            gui_log(f"Reply quoted the safety rules; not posted ({len(str(text or ''))} chars)", channel="chat")
+        except Exception:
+            pass
+    return hit
+
+
 async def _output_blocked(*texts, tool_calls=None) -> bool:
     """True when a model reply or tool call depicts or sexualizes a minor.
 
     The reply is checked on its own and together with recent RP / card
     context so school or young cues in the scene are not missed.
     Replies are classified as an assistant turn against the latest user text.
+    A reply (the first text) that reads the old safety footer back is
+    blocked too.
     """
     from core.blocklist import block_detail, excerpt, is_blocked, match_info, note
     import json as _json
+
+    if texts and texts[0] and _quotes_rules(texts[0]):
+        return True
 
     parts = [str(t) for t in texts if t]
     for call in tool_calls or []:
@@ -3279,6 +3303,10 @@ async def _call_groq_turn(
         fitted = fit_channel_length(reply, visible_tokens)
         if fitted != reply:
             reply, cut = fitted, False
+    if reply.strip() and _quotes_rules(reply):
+        # The model read the old safety footer back. Never posted: an empty
+        # reply makes the caller use its fallback line.
+        reply, cut = "", False
     if await _output_blocked(reply, thoughts, tool_calls=calls):
         return ModelTurn(REFUSAL, "", [], False)
     return ModelTurn(reply, thoughts, calls, quota, cut)

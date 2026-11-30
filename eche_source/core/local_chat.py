@@ -71,7 +71,7 @@ async def reply_local(user_text: str) -> str:
     user_text = (user_text or "").strip()
     if not user_text:
         return ""
-    # Text-only desktop chat: the safety footer is the guard; no keyword filter.
+    # Text-only desktop chat: no safety footer and no keyword filter (owner decision 2026-11-30).
 
     # Push settings (incl. Ollama mode + key) into this process for client.py
     cfg: dict = {}

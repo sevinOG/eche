@@ -79,7 +79,9 @@ class ChatTextHasNoModelChecksTests(unittest.TestCase):
             self.assertFalse(blocked)
             self.assertEqual(calls, [])
 
-    def test_footer_still_applied_to_text_chat(self):
+    def test_text_chat_gets_no_footer_text_unchanged(self):
+        # Owner decision 2026-11-30: no footer in chat. The footer text and
+        # its hash are unchanged for Imagine.
         from core.safety import SAFETY_FOOTER, footer_sha256, prepare_llm_messages
         self.assertEqual(
             footer_sha256(),
@@ -90,7 +92,8 @@ class ChatTextHasNoModelChecksTests(unittest.TestCase):
             (m.get("content") if isinstance(m.get("content"), str) else "")
             for m in messages
         )
-        self.assertIn(SAFETY_FOOTER, blob)
+        self.assertNotIn(SAFETY_FOOTER, blob)
+        self.assertEqual(messages, [{"role": "user", "content": "Hey"}])
 
     def test_gui_copy_says_image_path_cannot_be_turned_off(self):
         ui = Path(settings_help.__file__).resolve().parents[0].joinpath("settingswindow.py").read_text(encoding="utf-8")

@@ -226,14 +226,11 @@ def clamp_reply_tokens(reply: int | None = None, ctx: int | None = None) -> int:
 
 
 def overhead_tokens(system: str = "") -> int:
-    """Footer, guard, and system text. The user turn is not included."""
-    from core.safety import SAFETY_FOOTER, USER_GUARD
-
-    head = SAFETY_FOOTER + "\n"
-    if system:
-        head += system + "\n"
-    tail = "\n" + USER_GUARD + "\n" + SAFETY_FOOTER
-    return est_tokens(head) + est_tokens(tail)
+    """System text. Chat no longer carries a safety footer or user guard
+    (owner decision 2026-11-30). The user turn is not included."""
+    if not system:
+        return 0
+    return est_tokens(system + "\n")
 
 
 def current_budget(

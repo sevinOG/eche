@@ -6,14 +6,14 @@ for any system message that is not the first one, and some templates insist
 that user and assistant turns alternate. Live 2026-11-30 the bot posted
 "llama.cpp (local) HTTP 500 ... raise_exception('Syste..." to Discord.
 
-Eche's safety layer (core.safety.prepare_llm_messages) sends the footer as a
-system message first AND last, with a user-role guard before the last one.
-That layer is not changed. Only the wire copy for llama.cpp is reshaped:
+Chat no longer carries the safety footer (owner decision 2026-11-30), but a
+caller may still put a system message later in the list. Only the wire copy
+for llama.cpp is reshaped:
 
 - all leading system messages become one system message, in order;
 - a later system message keeps its place in the conversation: its text is
   added to the user turn right before it (or the next user turn when an
-  assistant turn is in between), so the footer is still both first and last;
+  assistant turn is in between);
 - consecutive user turns, and consecutive plain assistant turns, are joined;
   assistant turns with tool_calls and tool results are left as they are;
 - a final assistant turn (a prefill) stays last.

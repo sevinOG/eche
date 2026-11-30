@@ -81,7 +81,7 @@ def test_main_path_checks_before_the_reply_is_mirrored_or_sent():
     src = inspect.getsource(om)
     check = src.index("_reasoning_leak(message, reply, log=False)")
     assert check < src.index('gui_log(f"Replied to {message.author.display_name}"')
-    assert "outcome=EMPTY_REASONING_LEAK if empty_reason == EMPTY_REASONING_LEAK" in src
+    assert "outcome=empty_reason if empty_reason in (EMPTY_REASONING_LEAK, EMPTY_RULES_QUOTE)" in src
 
 
 def test_send_reply_posts_the_fallback_for_a_leak():

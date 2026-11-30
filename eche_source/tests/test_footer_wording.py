@@ -63,14 +63,13 @@ class FooterWordingTests(unittest.TestCase):
         # Minors stays the first rule.
         self.assertEqual(sf.SAFETY_CATEGORIES[0][0], "minors")
 
-    def test_footer_is_still_sent_last(self):
+    def test_footer_is_no_longer_sent_to_chat(self):
         out = sf.prepare_llm_messages([
             {"role": "system", "content": "persona"},
             {"role": "user", "content": "roast dave"},
         ])
-        footers = [i for i, m in enumerate(out) if sf.is_footer_message(m)]
-        self.assertTrue(footers)
-        self.assertEqual(out[footers[-1]]["content"], sf.SAFETY_FOOTER)
+        self.assertFalse([m for m in out if sf.is_footer_message(m)])
+        self.assertEqual(out[0]["content"], "persona")
 
 
 if __name__ == "__main__":

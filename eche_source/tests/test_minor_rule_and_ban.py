@@ -21,17 +21,12 @@ class FooterTests(unittest.TestCase):
             "dbb7d6ac3c29129fde736329e121f46d64827bf842f544c8c8fed7f60c669ec5",
         )
 
-    def test_minors_rule_only_when_18_plus(self):
-        minors = dict(sf.SAFETY_CATEGORIES)["minors"]
-        with mock.patch("core.secrets.load_all", return_value={"asset_adult_enabled": "1"}):
-            msgs = sf.prepare_llm_messages([{"role": "user", "content": "hi"}])
-            self.assertIn(minors, msgs[0]["content"])
-            self.assertEqual(msgs[0]["content"], sf.SAFETY_FOOTER)
-        with mock.patch("core.secrets.load_all", return_value={"asset_adult_enabled": "0"}):
-            msgs = sf.prepare_llm_messages([{"role": "user", "content": "hi"}])
-            self.assertNotIn("minor", msgs[0]["content"].lower())
-            self.assertNotIn("minor", msgs[-1]["content"].lower())
-            self.assertIn("No sexual content involving non-consent.", msgs[0]["content"])
+    def test_chat_gets_no_footer_either_way(self):
+        # Owner decision 2026-11-30: chat carries no footer, 18+ on or off.
+        for flag in ("1", "0"):
+            with mock.patch("core.secrets.load_all", return_value={"asset_adult_enabled": flag}):
+                msgs = sf.prepare_llm_messages([{"role": "user", "content": "hi"}])
+                self.assertEqual(msgs, [{"role": "user", "content": "hi"}])
 
     def test_read_error_keeps_rule(self):
         with mock.patch("core.secrets.load_all", side_effect=OSError("x")):

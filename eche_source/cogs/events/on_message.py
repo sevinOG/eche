@@ -108,6 +108,30 @@ def _reasoning_leak(message, text: str, *, log: bool = True) -> bool:
     return True
 
 
+def _rules_quote(message, text: str, *, log: bool = True) -> bool:
+    """A reply that reads the old safety footer back is never posted.
+
+    Fails closed: if the check itself breaks, the fallback line is posted.
+    Only the length goes to the log, never the text.
+    """
+    try:
+        from core.safety import quotes_safety_rules
+
+        if not quotes_safety_rules(text):
+            return False
+    except Exception:
+        pass
+    try:
+        from core.gui_bridge import log as gui_log
+
+        gui_log(f"Reply quoted the safety rules; kept out of Discord ({len(text)} chars)", channel="chat")
+    except Exception:
+        pass
+    if log:
+        _log_empty_reply(message, EMPTY_RULES_QUOTE, outcome=EMPTY_RULES_QUOTE, chars=len(text))
+    return True
+
+
 def _public_reply(message, content: str) -> str:
     """Never post provider or HTTP error text to Discord.
 
@@ -117,6 +141,8 @@ def _public_reply(message, content: str) -> str:
     gets the usual short fallback line.
     """
     text = str(content or "")
+    if text.strip() and text != EMPTY_REPLY_FALLBACK and _rules_quote(message, text):
+        return EMPTY_REPLY_FALLBACK
     if text.strip() and text != EMPTY_REPLY_FALLBACK and _reasoning_leak(message, text):
         return EMPTY_REPLY_FALLBACK
     if not text.strip().lower().startswith(_BACKEND_ERROR_PREFIX):
@@ -234,6 +260,7 @@ EMPTY_CUT_UNREPAIRED = "cut-unrepaired"
 EMPTY_TRACE = "empty-trace"
 EMPTY_BACKEND_ERROR = "backend-error"
 EMPTY_REASONING_LEAK = "reasoning-leak"
+EMPTY_RULES_QUOTE = "rules-quote"
 EMPTY_DECLINED_TOOLCALL = "declined-retry-toolcall"
 EMPTY_DECLINED_EMPTY = "declined-retry-empty"
 
@@ -678,8 +705,8 @@ class OnMessage(commands.Cog):
     async def _answer_and_remember(self, message, guild, cleaned, remembered, media):
         # Hard block before any prompt is built or model is called. Nothing
         # from this message is remembered or added to the episode.
-        # Text-only chat has no keyword filter; the hardcoded safety footer
-        # is its only guard. A message with pictures takes the image path,
+        # Text-only chat has no keyword filter and no safety footer (owner
+        # decision 2026-11-30). A message with pictures takes the image path,
         # whose checks stay on and cannot be turned off.
         user_id, channel_id = _scope(message)
         # Only pictures in the message itself take the image path. Replied-to
@@ -930,6 +957,10 @@ class OnMessage(commands.Cog):
         elif not ran_tools and part_stub(reply):
             block_note("multipart stub")
             reply = PART_DECLINE
+        if not ran_tools and reply.strip() and _rules_quote(message, reply, log=False):
+            # Never posted and never remembered; the fallback goes out below.
+            reply = ""
+            empty_reason = EMPTY_RULES_QUOTE
         if not ran_tools and reply.strip() and _reasoning_leak(message, reply, log=False):
             # Sent as the fallback below, logged there with its own outcome.
             reply = ""
@@ -963,7 +994,7 @@ class OnMessage(commands.Cog):
             _log_empty_reply(
                 message,
                 empty_reason,
-                outcome=EMPTY_REASONING_LEAK if empty_reason == EMPTY_REASONING_LEAK else "fallback",
+                outcome=empty_reason if empty_reason in (EMPTY_REASONING_LEAK, EMPTY_RULES_QUOTE) else "fallback",
                 cut=was_cut,
                 tool_declined=bool(tool_declined),
                 tools=",".join(str((c or {}).get("name") or "") for c in calls if isinstance(c, dict))[:120],

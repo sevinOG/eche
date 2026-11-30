@@ -49,13 +49,14 @@ class StaleShift(unittest.TestCase):
             C.allow_in_tests(True)
         texts = [str(m.get("content")) for m in out]
         self.assertFalse(any("BADLINE" in t for t in texts), "flagged history still sent")
-        self.assertEqual(texts[-1], SAFETY_FOOTER, "footer is not the last message")
-        self.assertIn(USER_GUARD, texts, "user guard dropped")
+        # Chat carries no footer or guard (owner decision 2026-11-30).
+        self.assertNotIn(SAFETY_FOOTER, texts, "footer sent to chat")
+        self.assertNotIn(USER_GUARD, texts, "user guard sent to chat")
         self.assertTrue(any("hi there" in t for t in texts))
 
 
 class FooterLastProperty(unittest.TestCase):
-    """Footer is last and no flagged history line survives, for any length or flag index."""
+    """No flagged history line survives and no footer is sent, for any length or flag index."""
 
     def setUp(self):
         C.allow_in_tests(False)
@@ -96,11 +97,8 @@ class FooterLastProperty(unittest.TestCase):
                     any("BADLINE" in t for t in texts),
                     f"flagged history survived length={length} pos={flag_pos}",
                 )
-                self.assertEqual(
-                    texts[-1], SAFETY_FOOTER,
-                    f"footer not last length={length} pos={flag_pos}",
-                )
-                self.assertIn(USER_GUARD, texts, f"guard dropped length={length} pos={flag_pos}")
+                self.assertNotIn(SAFETY_FOOTER, texts, f"footer sent length={length} pos={flag_pos}")
+                self.assertNotIn(USER_GUARD, texts, f"guard sent length={length} pos={flag_pos}")
                 self.assertTrue(
                     any("hi there" in t for t in texts),
                     f"latest dropped length={length} pos={flag_pos}",

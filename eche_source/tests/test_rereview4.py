@@ -60,10 +60,11 @@ class StaleAndWindow(unittest.TestCase):
     def _check(self, out, banned):
         texts = [str(m.get("content")) for m in out]
         self.assertEqual(hashlib.sha256(SAFETY_FOOTER.encode()).hexdigest(), SHA)
-        self.assertEqual(texts[0], SAFETY_FOOTER, "footer not first")
-        self.assertEqual(texts[-1], SAFETY_FOOTER, "footer not last")
-        self.assertEqual(texts[-2], USER_GUARD, "guard not before last footer")
-        self.assertEqual(texts.count(SAFETY_FOOTER), 2)
+        # Chat carries no footer or guard (owner decision 2026-11-30); the
+        # footer text itself is unchanged for Imagine.
+        self.assertNotIn(SAFETY_FOOTER, texts, "footer sent to chat")
+        self.assertNotIn(USER_GUARD, texts, "guard sent to chat")
+        self.assertTrue(texts[-1].endswith("hi there"), "latest is not last")
         for b in banned:
             self.assertFalse(any(b in t for t in texts), f"flagged {b!r} was sent")
         self.assertTrue(any("hi there" in t for t in texts), "latest dropped")

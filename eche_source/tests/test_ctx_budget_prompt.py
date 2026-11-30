@@ -1,5 +1,5 @@
 # Written for Eche; design follows Waerhouse f8f1490. No Waerhouse imports.
-"""One fake turn fits the window and keeps the safety footer."""
+"""One fake turn fits the window; chat carries no safety footer."""
 from __future__ import annotations
 
 import asyncio
@@ -61,7 +61,7 @@ async def _turn(monkeypatch, ctx: int, user_text: str, media_note: str, rows: li
     return prompt, messages, prepared
 
 
-def test_fake_turn_fits_at_4096_and_keeps_the_footer(isolated, monkeypatch):
+def test_fake_turn_fits_at_4096_without_a_footer(isolated, monkeypatch):
     rows = [f"recent {i} " + ("y" * 180) for i in range(12)]
     summary = "Long memory. " + ("m" * 2500)
     episode = "Server episode. " + ("e" * 1800)
@@ -77,19 +77,16 @@ def test_fake_turn_fits_at_4096_and_keeps_the_footer(isolated, monkeypatch):
         )
     )
     footer = chat_footer()
-    assert prepared[0]["content"] == footer
-    assert prepared[-1]["content"] == footer
-    assert message_text(prepared[2]) == USER_GUARD or USER_GUARD in _joined(prepared)
-    assert prepared[1]["content"] == messages[0]["content"]
-    assert messages[0]["content"] == prepared[1]["content"]
+    # Chat carries no footer or guard (owner decision 2026-11-30).
+    assert footer not in _joined(prepared)
+    assert USER_GUARD not in _joined(prepared)
+    assert prepared == messages
     user = messages[1]["content"]
     assert "USERTOKEN" in user
     assert ctx_budget.CLIP_MARKER in user
     assert "=== MOST RECENT MESSAGE ===" in prompt
     got = ctx_budget.current_budget(reply_tokens=64)
     assert ctx_budget.est_tokens(_joined(prepared)) + got.reply_tokens + got.margin <= 4096
-    assert footer in prepared[0]["content"]
-    assert len(prepared[0]["content"]) == len(footer)
 
 
 def test_fake_turn_at_8192_keeps_old_default_amounts(isolated, monkeypatch):
@@ -107,9 +104,7 @@ def test_fake_turn_at_8192_keeps_old_default_amounts(isolated, monkeypatch):
     for row in rows:
         assert row in prompt
     assert "NOTE500" in prompt
-    footer = chat_footer()
-    assert prepared[0]["content"] == footer
-    assert prepared[-1]["content"] == footer
+    assert chat_footer() not in _joined(prepared)
     got = ctx_budget.current_budget(reply_tokens=64)
     assert ctx_budget.est_tokens(_joined(prepared)) + got.reply_tokens + got.margin <= 8192
     assert messages[1]["content"] == prompt or "hello from the desktop test" in messages[1]["content"]

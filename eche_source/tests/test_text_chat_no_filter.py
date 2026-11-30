@@ -100,12 +100,12 @@ class TextChatNoFilterTests(unittest.TestCase):
         self.assertEqual(turn.reply, "hey")
         self.assertTrue(self.sent)
 
-    def test_memory_and_episode_are_sent_unchanged_with_footer_first_and_last(self):
+    def test_memory_and_episode_are_sent_unchanged_without_footer(self):
         prompt = _prompt("hi")
         run(cl.call_groq_turn(prompt, job="channel"))
         messages = self.sent[-1]["messages"]
-        self.assertEqual(messages[0]["content"], sf.SAFETY_FOOTER)
-        self.assertEqual(messages[-1]["content"], sf.SAFETY_FOOTER)
+        self.assertFalse(any(sf.is_footer_message(m) for m in messages))
+        self.assertFalse(any(sf.is_user_guard(m) for m in messages))
         self.assertEqual(sf.footer_sha256(), FOOTER_SHA)
         blob = "\n".join(str(m.get("content")) for m in messages)
         self.assertIn("two-year-old cartoon", blob)

@@ -41,12 +41,31 @@ def _render(template, messages):
     return env.from_string(template).render(messages=messages, add_generation_prompt=True)
 
 
+_LATE = "Late system note."
+
+
 def _eche_messages():
-    """What Eche really sends: footer first and last, a user guard, the system prompt."""
+    """A chat list with a late system message (chat has no footer since
+    2026-11-30, but a caller can still add a system note after the turn)."""
     return prepare_llm_messages([
         {"role": "system", "content": "You are Eche."},
         {"role": "user", "content": "=== MOST RECENT MESSAGE ===\nana: hi"},
+        {"role": "system", "content": _LATE},
     ])
+
+
+def test_prepared_chat_has_no_footer_or_guard():
+    rows = prepare_llm_messages([
+        {"role": "system", "content": chat_footer()},
+        {"role": "system", "content": "You are Eche."},
+        {"role": "user", "content": "ana: hi"},
+        {"role": "user", "content": USER_GUARD},
+        {"role": "system", "content": SAFETY_FOOTER},
+    ])
+    assert rows == [
+        {"role": "system", "content": "You are Eche."},
+        {"role": "user", "content": "ana: hi"},
+    ]
 
 
 def test_raw_eche_messages_break_a_qwen_template():
@@ -60,11 +79,10 @@ def test_normalized_messages_render(template):
     assert system_count_ok(out)
     assert out[0]["role"] == "system"
     text = _render(template, out)
-    footer = chat_footer()
-    # The footer is still first and last, the guard still there, nothing dropped.
-    assert text.count(footer) == 2
-    assert text.index(footer) < text.index("You are Eche.") < text.index("ana: hi") < text.index(USER_GUARD)
-    assert text.rindex(footer) > text.index(USER_GUARD)
+    # Nothing dropped, order kept, and no footer or guard added.
+    assert text.index("You are Eche.") < text.index("ana: hi") < text.index(_LATE)
+    assert chat_footer() not in text
+    assert USER_GUARD not in text
 
 
 def test_prefill_stays_last_and_renders():
