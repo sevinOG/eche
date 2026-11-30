@@ -47,7 +47,7 @@ def test_static_provider_card():
     xai_key_lines = [line for line in text.splitlines() if 'key="xai_api_key"' in line]
     assert len(xai_key_lines) == 1
     assert 'key="xai_chat_api_key"' not in text
-    assert "Chat uses your Imagine xAI key." in text
+    assert "One stored key: the same key Imagine uses." in text
     assert "No local models found." in text
     from core.audit_hooks import QT_SLOT_ALLOWLIST
     assert "model list" in QT_SLOT_ALLOWLIST["_refresh_provider_models"]

@@ -437,10 +437,18 @@ class SettingsWindow(QWidget):
         xai_l = QVBoxLayout(xai_wrap)
         xai_l.setContentsMargins(0, 0, 0, 0)
         xai_l.setSpacing(8)
-        xai_note = QLabel("Chat uses your Imagine xAI key. Add that key on the Imagine card.")
+        xai_key_lab = QLabel("Grok (xAI) API key")
+        xai_key_lab.setObjectName("FieldLabel")
+        xai_l.addWidget(xai_key_lab)
+        xai_note = QLabel("One stored key: the same key Imagine uses. Changing it here changes it there.")
         xai_note.setObjectName("FieldHint")
         xai_note.setWordWrap(True)
         xai_l.addWidget(xai_note)
+        # Mirror of the Imagine "xai_api_key" field. Only that field is in _secret_edits, so the
+        # key is saved once; _link_xai_key_edits keeps the two in step both ways.
+        self.grok_key_edit = _make_secret_edit()
+        self.grok_key_edit.setObjectName("grok_api_key_mirror")
+        xai_l.addWidget(self.grok_key_edit)
         xai_l.addWidget(self._install_model_combo(
             "Model ID (xAI)",
             "Leave blank until you pick one. Refresh fills the list.",
@@ -493,6 +501,21 @@ class SettingsWindow(QWidget):
         lc_line.setClearButtonEnabled(True)
         self._public_edits["llamacpp_model"] = lc_line
         lc_l.addWidget(self.llamacpp_model_combo)
+        lc_row = QHBoxLayout()
+        lc_row.setSpacing(6)
+        self.extra_folders_btn = QPushButton("Additional model folders")
+        self.extra_folders_btn.setObjectName("ghost")
+        self.extra_folders_btn.setToolTip(
+            "Eche scans its own models folder and ~/models. Add other folders with GGUF files here."
+        )
+        self.extra_folders_btn.clicked.connect(self.open_extra_folders)
+        lc_row.addWidget(self.extra_folders_btn)
+        lc_row.addStretch(1)
+        lc_l.addLayout(lc_row)
+        self.runtime_status = QLabel("")
+        self.runtime_status.setObjectName("FieldHint")
+        self.runtime_status.setWordWrap(True)
+        lc_l.addWidget(self.runtime_status)
         self._llamacpp_only.append(lc_wrap)
         body.addWidget(lc_wrap)
 
@@ -504,11 +527,14 @@ class SettingsWindow(QWidget):
         self.prov_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.prov_btn.clicked.connect(self.open_provider_window)
         prov_row.addWidget(self.prov_btn, stretch=1)
-        self.runtime_btn = QPushButton("Runtime")
-        self.runtime_btn.setObjectName("ghost")
-        self.runtime_btn.setMinimumHeight(40)
-        self.runtime_btn.clicked.connect(self.open_runtime_window)
-        prov_row.addWidget(self.runtime_btn)
+        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn.setObjectName("ghost")
+        self.refresh_btn.setMinimumHeight(40)
+        self.refresh_btn.setToolTip(
+            "Rescan llama-server and the model folders. Offers the pinned llama-server install if it is missing."
+        )
+        self.refresh_btn.clicked.connect(self.refresh_runtime)
+        prov_row.addWidget(self.refresh_btn)
         prov_row.addWidget(self._info_button("provider"))
         body.addLayout(prov_row)
 
@@ -701,6 +727,7 @@ class SettingsWindow(QWidget):
             "Required for ?asset. There is no fallback generator.",
             secret=True, key="xai_api_key", help_key="xai_api_key",
         ))
+        self._link_xai_key_edits()
         self.asset_enabled_box = QCheckBox("Enable ?asset")
         self.asset_enabled_box.setObjectName("asset_enabled")
         self.asset_enabled_box.setToolTip(
@@ -1453,6 +1480,25 @@ class SettingsWindow(QWidget):
         block.addWidget(edit)
         return block
 
+    def _link_xai_key_edits(self) -> None:
+        """Keep the Grok key field and the Imagine key field showing the same stored xAI key."""
+        main = self._secret_edits.get("xai_api_key")
+        mirror = getattr(self, "grok_key_edit", None)
+        if main is None or mirror is None:
+            return
+
+        def copy(source, target):
+            def apply(text: str) -> None:
+                if target.text() != text:
+                    target.blockSignals(True)
+                    target.setText(text)
+                    target.blockSignals(False)
+            source.textChanged.connect(apply)
+
+        copy(main, mirror)
+        copy(mirror, main)
+        mirror.setText(main.text())
+
     def _token_limits(self) -> tuple[int, int, int, int]:
         from core.client import (
             CHAT_COMPLETION_TOKENS,
@@ -1725,6 +1771,14 @@ class SettingsWindow(QWidget):
                 line.setText("")
         if line is not None and not names and not (line.text() or "").strip():
             line.setPlaceholderText("No local models found.")
+        try:
+            from gui.widgets.runtime_actions import find_server_text
+
+            server_text, _found = find_server_text()
+        except Exception:
+            server_text = "llama-server: unknown."
+        count = "1 local model" if len(names) == 1 else f"{len(names)} local models"
+        self._show_runtime_status(f"{server_text} · {count} found.")
         combo.blockSignals(False)
 
     def _typed_slot_key(self, slot_id: str) -> str:
@@ -2016,12 +2070,47 @@ class SettingsWindow(QWidget):
         mode = QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
         for edit in self._secret_edits.values():
             edit.setEchoMode(mode)
+        mirror = getattr(self, "grok_key_edit", None)
+        if mirror is not None:
+            mirror.setEchoMode(mode)
 
     def open_provider_window(self):
         self.provider_window = ProviderWindow(settings_window=self)
         self.provider_window.show()
         self.provider_window.raise_()
         self.provider_window.activateWindow()
+
+    def _runtime_actions(self):
+        actions = getattr(self, "_runtime_actions_obj", None)
+        if actions is None:
+            from gui.widgets.runtime_actions import RuntimeActions
+
+            actions = RuntimeActions(self)
+            actions.status.connect(self._show_runtime_status)
+            actions.rescanned.connect(self._fill_llamacpp_models)
+            self._runtime_actions_obj = actions
+        return actions
+
+    def _show_runtime_status(self, text: str) -> None:
+        label = getattr(self, "runtime_status", None)
+        if label is not None:
+            label.setText(self._scrub_ui(text))
+
+    def refresh_runtime(self):
+        """Rescan llama-server, the automatic models folders, and the additional folders."""
+        self._runtime_actions().refresh()
+
+    def open_extra_folders(self):
+        from gui.widgets.runtime_actions import ExtraFoldersDialog
+
+        dialog = ExtraFoldersDialog(self)
+        if dialog.exec():
+            try:
+                self.data = load_settings()
+            except Exception:
+                pass
+            self._fill_llamacpp_models()
+            self._show_runtime_status(self._runtime_actions().summary())
 
     def open_runtime_window(self):
         from gui.widgets.runtimewindow import RuntimeWindow

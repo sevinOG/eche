@@ -1,5 +1,5 @@
 # Written for Eche; design follows Waerhouse f8f1490. No Waerhouse imports.
-"""Only the Runtime window may pass allow_runtime_paths=True."""
+"""Only the owner GUI (Runtime window, Settings extra-folders dialog) may pass allow_runtime_paths=True."""
 from __future__ import annotations
 
 import ast
@@ -26,4 +26,4 @@ def test_only_the_runtime_window_passes_the_flag():
                     value = keyword.value
                     if isinstance(value, ast.Constant) and value.value is True:
                         hits.append(path.relative_to(ROOT).as_posix())
-    assert hits == ["gui/widgets/runtimewindow.py"]
+    assert sorted(hits) == ["gui/widgets/runtime_actions.py", "gui/widgets/runtimewindow.py"]

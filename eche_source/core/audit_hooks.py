@@ -26,7 +26,14 @@ BACKGROUND_ALLOWLIST: dict[str, str] = {
 # Qt slots that are UI chrome only. Operator slots must be reviewed and probed
 # instead. Each entry needs a reason.
 QT_SLOT_ALLOWLIST: dict[str, str] = {
+    "_add": "folder picker for additional model folders; persist is probed via save_all",
     "_bootstrap": "window layout bootstrap",
+    "_done": "Refresh download finished UI callback; downloads are confirmed and hash-checked",
+    "_fill_llamacpp_models": "read-only local GGUF list and llama-server status refresh",
+    "_remove": "removes a row from the additional model folders list; nothing saved",
+    "_show_runtime_status": "status label update",
+    "open_extra_folders": "opens the additional model folders dialog; persist is probed via save_all",
+    "refresh_runtime": "rescan; any download needs an explicit confirm dialog first",
     "_browse_data_folder": "folder picker dialog",
     "_browse_files": "file picker; install is probed via _on_drop_files",
     "_browse_project": "folder picker dialog",
