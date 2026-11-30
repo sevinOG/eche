@@ -9,10 +9,14 @@ from core.local_chat_memory import load_turns
 
 
 def _strip_tags(text: str) -> str:
-    text = text or ""
-    text = re.sub(r"<[^>]+>", "", text)
+    original = text or ""
+    text = re.sub(r"<[^>]+>", "", original)
     text = re.sub(r"\s+", " ", text)
     text = text.strip().strip("[]")
+    if not text and original.strip():
+        # A reply written only inside angle brackets is still a reply.
+        text = re.sub(r"\s+", " ", original.replace("<", " ").replace(">", " "))
+        text = text.strip().strip("[]").strip()
     return text
 
 
@@ -112,7 +116,12 @@ async def reply_local(user_text: str) -> str:
         from core import audit as audit_mod
 
         audit_mod.bind(user_id="local", channel_id="desktop")
-        out = await cl.call_groq(flat, user_id="local")
+        # Desktop chat gets its own budget, not the Discord channel cap.
+        out = await cl.call_groq(
+            flat,
+            user_id=cl.LOCAL_CHAT_USER,
+            max_completion_tokens=cl.local_completion_tokens(),
+        )
         if isinstance(out, tuple):
             text = out[0]
         else:

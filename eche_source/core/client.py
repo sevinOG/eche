@@ -188,6 +188,34 @@ def thread_completion_tokens() -> int:
     )
 
 
+# Desktop chat is not a Discord message. It gets at least this many tokens,
+# still never more than a quarter of the chat window.
+LOCAL_COMPLETION_TOKENS = 512
+LOCAL_CHAT_USER = "local"
+TRACE_ONLY_NOTE = "(The model only returned a thinking trace, no reply.)"
+_TRACE_SHOW_CHARS = 1500
+
+
+def local_completion_tokens() -> int:
+    """Tokens for one desktop chat reply. Not the Discord channel cap."""
+    from core.ctx_budget import clamp_reply_tokens
+
+    want = max(LOCAL_COMPLETION_TOKENS, thread_completion_tokens())
+    return clamp_reply_tokens(want)
+
+
+def _is_local_chat(user_id) -> bool:
+    return str(user_id if user_id is not None else "").strip() == LOCAL_CHAT_USER
+
+
+def _trace_only_reply(trace: str) -> str:
+    """Desktop chat only: say the model only thought, and show that trace."""
+    body = " ".join(str(trace or "").split())
+    if len(body) > _TRACE_SHOW_CHARS:
+        body = body[: _TRACE_SHOW_CHARS - 3].rstrip() + "..."
+    return f"{TRACE_ONLY_NOTE} {body}".strip()
+
+
 def tokens_for(char_budget: int) -> int:
     """Completion tokens that stay under char_budget at CHARS_PER_TOKEN."""
     return max(16, int(char_budget) // CHARS_PER_TOKEN)
@@ -2842,8 +2870,12 @@ async def call_groq_turn(
     from core.blocklist import REFUSAL
     from core.safety import MinorsBlocked
 
+    local_chat = _is_local_chat(user_id)
     if max_completion_tokens is None:
-        max_completion_tokens = channel_completion_tokens()
+        if local_chat:
+            max_completion_tokens = local_completion_tokens()
+        else:
+            max_completion_tokens = channel_completion_tokens()
     else:
         max_completion_tokens = clamp_completion_tokens(
             max_completion_tokens, CHAT_COMPLETION_TOKENS
@@ -2979,6 +3011,32 @@ async def call_groq_turn(
         if msg and not original.strip():
             original = raw
 
+        if (
+            local_chat
+            and backend == "llamacpp"
+            and msg is not None
+            and not calls
+            and not (raw or "").strip()
+            and _trace_text(msg)
+            and not reasoning_enabled()
+        ):
+            # Thinking was asked off and the reply is still only a trace.
+            # Ask once more with thinking off and a bigger budget.
+            retry = await _trace_only_retry(
+                prompt, model, url, max_completion_tokens,
+                tools=tools, extra_system=extra_system, images=images,
+                include_tool_note=include_tool_note, concise=concise, job=job,
+                flatten=bool(images) and not _messages_have_images(payload.get("messages")),
+            )
+            if retry is not None:
+                retry_msg, retry_reason = retry
+                retry_raw = _message_text(retry_msg)
+                if retry_raw.strip() or _trace_text(retry_msg):
+                    msg = retry_msg
+                    reason = retry_reason
+                    raw = retry_raw
+                    original = _raw_content_text(msg.get("content")) or retry_raw
+
     if not calls and (original or "").strip():
         # Model typed the call instead of using the tool API. Read it from
         # the raw text, before think tags are taken out of the reply.
@@ -2990,8 +3048,11 @@ async def call_groq_turn(
 
     if not (raw or "").strip() and _trace_text(msg):
         # The trace belongs in the reasoning window. A dot is not the reply,
-        # and a second generation would only think again.
+        # and a second generation would only think again. Discord stays
+        # silent; desktop chat says so and shows the trace.
         reply, thoughts = "", ""
+        if local_chat and not calls:
+            reply = _trace_only_reply(_trace_text(msg))
         reason = ""
     else:
         reply, thoughts = _finalize_sections(raw)
@@ -3002,6 +3063,60 @@ async def call_groq_turn(
     if await _output_blocked(reply, thoughts, tool_calls=calls):
         return ModelTurn(REFUSAL, "", [], False)
     return ModelTurn(reply, thoughts, calls, quota, cut)
+
+
+async def _trace_only_retry(
+    prompt: str,
+    model: str,
+    url: str,
+    visible: int,
+    *,
+    tools=None,
+    extra_system=None,
+    images=None,
+    include_tool_note: bool = True,
+    concise: bool = True,
+    job=None,
+    flatten: bool = False,
+):
+    """One more local llama.cpp call with thinking off and twice the room.
+
+    Returns (message, finish_reason), or None when the call failed.
+    """
+    from core.ctx_budget import clamp_reply_tokens
+    from core.safety import MinorsBlocked
+
+    bigger = clamp_reply_tokens(max(int(visible) * 2, int(visible) + 256))
+    messages = chat_messages(
+        prompt,
+        memory_block="",
+        tools=tools,
+        extra_system=extra_system,
+        include_tool_note=include_tool_note,
+        concise=concise,
+        job=job,
+        images=images,
+        reply_tokens=bigger,
+    )
+    try:
+        payload = await _build_payload(
+            messages, model, max_tokens=bigger, temperature=0.7, reasoning=False
+        )
+    except MinorsBlocked:
+        return None
+    _quiet_reasoning(payload)
+    if flatten:
+        _flatten_image_messages(payload.get("messages"))
+    try:
+        data = await _ollama_post(url, payload, _headers(), 90)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or "error" in data:
+        return None
+    msg = _extract_message(data)
+    if not isinstance(msg, dict):
+        return None
+    return msg, _choice_finish_reason(data)
 
 
 async def settle_cut_reply(

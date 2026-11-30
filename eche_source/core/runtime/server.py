@@ -381,6 +381,10 @@ class ServerManager:
             argv.append("--no-webui")
         if flags.reasoning:
             argv.extend(["--reasoning", "off"])
+        if launch.kind != "checker" and getattr(flags, "no_reasoning_preserve", False):
+            # Reasoning off does not stop a template that preserves traces by
+            # default; that trace then spends the whole reply budget.
+            argv.append("--no-reasoning-preserve")
         if "--no-kv-offload" in argv or "--no-mmproj-offload" in argv:
             raise ValueError("refusing a degraded offload flag")
         if _HOST != "127.0.0.1" or "--host" not in argv:
@@ -432,6 +436,10 @@ class ServerManager:
         return server
 
     def _absorb(self, server: ManagedServer) -> None:
+        # One marker per start so a swapped server's lines are easy to find.
+        self._write_log(
+            f"--- llama-server start kind={server.kind} alias={server.alias} port={server.port} ---\n"
+        )
         stream = getattr(server.proc, "stdout", None)
         if stream is None:
             server.eof.set()
@@ -464,10 +472,14 @@ class ServerManager:
         scrubbed at EOF.
         """
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        # A buffered pipe's read(4096) waits for 4096 bytes or EOF, so a quiet
+        # server's lines only reached the log when it exited. read1 returns
+        # what is there now.
+        reader = getattr(stream, "read1", None) or stream.read
         pending = ""
         while True:
             try:
-                chunk = stream.read(4096)
+                chunk = reader(4096)
             except Exception:
                 break
             if not chunk:

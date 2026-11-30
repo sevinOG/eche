@@ -33,6 +33,7 @@ class ServerFlags:
     jinja: bool = False
     no_webui: bool = False
     reasoning: bool = False
+    no_reasoning_preserve: bool = False
 
 
 @dataclass(frozen=True)
@@ -359,6 +360,7 @@ def _parse_help(text: str) -> ServerFlags:
         jinja="--jinja" in low,
         no_webui="--no-webui" in low,
         reasoning=bool(re.search(r"(?:^|\s)(?:-rea,\s*)?--reasoning(?=[\s\[=,])", low)),
+        no_reasoning_preserve="--no-reasoning-preserve" in low,
     )
 
 

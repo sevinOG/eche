@@ -231,11 +231,58 @@ def _read_capped(response) -> tuple[bytes, bool]:
     return b"".join(chunks), False
 
 
-def _status_error(status: int) -> dict:
+_ERROR_BODY_CHARS = 120
+
+
+def _error_detail(body, secrets=()) -> str:
+    """One short line from an error body. Keys are removed and the length is capped."""
+    if isinstance(body, (bytes, bytearray)):
+        body = bytes(body[:4096]).decode("utf-8", errors="replace")
+    text = str(body or "")[:4096]
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        parsed = None
+    if isinstance(parsed, dict):
+        err = parsed.get("error", parsed)
+        if isinstance(err, dict):
+            err = err.get("message") or err.get("msg") or err.get("detail") or ""
+        if isinstance(err, str) and err.strip():
+            text = err
+    text = _scrub(text)
+    for secret in secrets or ():
+        secret = str(secret or "")
+        if len(secret) >= 8:
+            text = text.replace(secret, "[redacted]")
+    # Never a traceback, only its last line.
+    if "Traceback (most recent call last)" in text:
+        lines = [line for line in text.splitlines() if line.strip()]
+        text = lines[-1] if lines else ""
+    text = " ".join(text.split())
+    if len(text) > _ERROR_BODY_CHARS:
+        text = text[: _ERROR_BODY_CHARS - 3].rstrip() + "..."
+    return text
+
+
+def _status_error(status: int, body=None, secrets=()) -> dict:
+    detail = _error_detail(body, secrets) if body else ""
+    if detail:
+        return {"error": f"llama.cpp (local) HTTP {int(status)}: {detail}"}
     return {"error": f"llama.cpp (local) HTTP {int(status)}."}
 
 
-def _json_body(response) -> dict:
+def _error_body(response) -> bytes:
+    try:
+        raw, _too_big = _read_capped(response)
+        return raw[:4096]
+    except Exception:
+        try:
+            return str(getattr(response, "text", "") or "").encode("utf-8", errors="replace")[:4096]
+        except Exception:
+            return b""
+
+
+def _json_body(response, secrets=()) -> dict:
     try:
         status = getattr(response, "status_code", None)
         try:
@@ -243,7 +290,7 @@ def _json_body(response) -> dict:
         except (TypeError, ValueError):
             return {"error": _CONN}
         if status_i != 200:
-            return _status_error(status_i)
+            return _status_error(status_i, _error_body(response), secrets)
         parsed = None
         reader = getattr(response, "json", None)
         if reader is not None and getattr(response, "iter_content", None) is None:
@@ -445,7 +492,7 @@ def _post_managed(server, payload: dict, timeout: float) -> dict:
         )
     except Exception:
         return {"error": _CONN}
-    return _json_body(response)
+    return _json_body(response, (getattr(server, "api_key", "") or "",))
 
 
 def _queue_error(exc: BaseException) -> dict:
