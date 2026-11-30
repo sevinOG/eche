@@ -3010,6 +3010,10 @@ async def _call_groq_turn(
     from core.ctx_budget import clamp_reply_tokens
 
     max_completion_tokens = clamp_reply_tokens(max_completion_tokens)
+    visible_tokens = max_completion_tokens
+    max_completion_tokens = _first_call_tokens(
+        max_completion_tokens, local_chat=local_chat, backend=_provider_backend(),
+    )
     # Memory larger than the window is condensed by the summarizer, not cut.
     prompt = await condense_turn_prompt(
         prompt, tools=tools, extra_system=extra_system, include_tool_note=include_tool_note,
@@ -3105,6 +3109,8 @@ async def _call_groq_turn(
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        if backend == "llamacpp" and not _reasoning_for(payload) and _thinks_anyway(model):
+            _prefill_no_think(payload)
         if _messages_have_images(payload.get("messages")) and _ollama_lacks_vision(
             url, str(payload.get("model") or "")
         ):
@@ -3173,15 +3179,17 @@ async def _call_groq_turn(
             # a bigger budget. Discord never shows a trace, so the channel
             # retries even when thinking is on in Settings, and gets extra room
             # because its own cap is tiny.
+            if not _reasoning_for(payload) or payload.get("_prefilled"):
+                _note_thinks_anyway(model)  # thinking was asked off and it thought anyway
             retry = await _trace_only_retry(
-                prompt, model, url, max_completion_tokens,
+                prompt, model, url, visible_tokens,
                 tools=tools, extra_system=extra_system, images=images,
                 include_tool_note=include_tool_note, concise=concise, job=job,
                 flatten=bool(images) and not _messages_have_images(payload.get("messages")),
                 room=0 if local_chat else CHANNEL_TRACE_RETRY_ROOM,
             )
             if not local_chat:
-                _note_channel_trace_retry(max_completion_tokens, retry)
+                _note_channel_trace_retry(visible_tokens, retry)
             if retry is not None:
                 retry_msg, retry_reason = retry
                 retry_raw = _message_text(retry_msg)
@@ -3284,12 +3292,70 @@ async def _overflow_retry(
     return payload, data
 
 
+# llama.cpp models whose chat template ignores enable_thinking=false (live
+# 2026-11-30: Inkling-2-Mini and the Qwen3.8 27B GGUF thought for the whole
+# 80-, 592- and 616-token budgets with thinking off). Learned per alias on
+# the first trace-only reply; after that every thinking-off call to that
+# alias closes the think block up front instead of wasting a call.
+_THINKS_ANYWAY: set[str] = set()
+NO_THINK_PREFILL = "<think>\n\n</think>\n\n"
+
+
+def _thinks_anyway(model: str) -> bool:
+    return str(model or "").strip().lower() in _THINKS_ANYWAY
+
+
+def _note_thinks_anyway(model: str) -> None:
+    key = str(model or "").strip().lower()
+    if key and key not in _THINKS_ANYWAY:
+        _THINKS_ANYWAY.add(key)
+        try:
+            from core.gui_bridge import log as gui_log
+
+            gui_log(f"{model} keeps thinking with thinking off; its replies now start after an empty "
+                    "think block", channel="chat")
+        except Exception:
+            pass
+
+
+def _prefill_no_think(payload: dict) -> None:
+    """llama.cpp: end the prompt with a closed, empty think block.
+
+    The model continues after </think>, so the whole budget goes to the
+    visible reply even when its template ignores enable_thinking. llama.cpp
+    refuses an assistant prefill while thinking is on, so thinking is off.
+    """
+    messages = list(payload.get("messages") or [])
+    if messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "assistant" \
+            and messages[-1].get("content") == NO_THINK_PREFILL:
+        return
+    messages.append({"role": "assistant", "content": NO_THINK_PREFILL})
+    payload["messages"] = messages
+    payload["chat_template_kwargs"] = {"enable_thinking": False}
+    payload["_prefilled"] = True
+
+
+def _first_call_tokens(visible: int, *, local_chat: bool, backend: str) -> int:
+    """Discord on llama.cpp with thinking on in Settings: room for the trace too.
+
+    The trace never reaches Discord, and an 80-token cap is all trace. Still
+    never more than a quarter of the window.
+    """
+    if local_chat or backend != "llamacpp" or not reasoning_enabled():
+        return int(visible)
+    from core.ctx_budget import clamp_reply_tokens
+
+    return clamp_reply_tokens(int(visible) + _think_room())
+
+
 # Extra tokens for the Discord channel retry after a trace-only reply.
 CHANNEL_TRACE_RETRY_ROOM = 512
 
 
 def _note_channel_trace_retry(visible: int, retry) -> None:
     """One GUI line so a channel trace-only reply and its retry show in the log."""
+    from core.ctx_budget import clamp_reply_tokens
+
     if retry is None:
         outcome = "failed"
     elif _message_text(retry[0]).strip():
@@ -3300,8 +3366,9 @@ def _note_channel_trace_retry(visible: int, retry) -> None:
         from core.gui_bridge import log as gui_log
 
         gui_log(
-            f"Channel reply was only a thinking trace at {int(visible)} tokens; "
-            f"retried with thinking off: {outcome}",
+            f"Channel reply was only a thinking trace at {int(visible)} tokens; retried with "
+            f"thinking off, the think block closed, and up to "
+            f"{clamp_reply_tokens(int(visible) + CHANNEL_TRACE_RETRY_ROOM)} tokens: {outcome}",
             channel="chat",
         )
     except Exception:
@@ -3353,6 +3420,9 @@ async def _trace_only_retry(
     except MinorsBlocked:
         return None
     _quiet_reasoning(payload)
+    if _provider_backend() == "llamacpp":
+        # enable_thinking=false alone was ignored live; close the think block.
+        _prefill_no_think(payload)
     if flatten:
         _flatten_image_messages(payload.get("messages"))
     try:
@@ -3613,6 +3683,9 @@ async def call_groq_raw(
         )
     except MinorsBlocked:
         return REFUSAL
+    llama = backend == "llamacpp"
+    if llama and _thinks_anyway(use_model):
+        _prefill_no_think(payload)
     data = await _async_post(url, payload, _headers(), timeout=90)
 
     if "error" in data:
@@ -3624,7 +3697,17 @@ async def call_groq_raw(
             f"ERROR: {_provider_label()} bad response shape (no content). "
             f"[{_config_snapshot()}]"
         )
-    # Empty when the model spent the reply on a trace. The caller retries
-    # the fold later instead of storing the trace.
     text = drop_safety_preamble(_strip_think(_message_text(msg)))
+    if llama and not text.strip() and _trace_text(msg) and not payload.get("_prefilled"):
+        # Thinking was off and the model thought anyway until the budget ran
+        # out (live: the memory summarizer got 616 tokens of trace and no
+        # JSON). Once more, starting after a closed think block.
+        _note_thinks_anyway(use_model)
+        _prefill_no_think(payload)
+        data = await _async_post(url, payload, _headers(), timeout=90)
+        if "error" in data:
+            return f"ERROR: {data['error']}"
+        msg = _extract_message(data)
+        text = drop_safety_preamble(_strip_think(_message_text(msg))) if msg is not None else ""
+    # Still empty: the caller retries the fold later instead of storing a trace.
     return REFUSAL if await _output_blocked(text) else text
