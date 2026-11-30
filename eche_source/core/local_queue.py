@@ -324,6 +324,9 @@ class LocalQueue:
         engine, priority, model, footprint_bytes, resident_key = self._checked(
             model, engine, footprint_bytes, resident_key, priority, chat,
         )
+        from core.wait_clock import on_start
+
+        fn = on_start(fn)
         try:
             job = self._enqueue(
                 model, fn, base, label, run_timeout, engine, footprint_bytes, resident_key, priority, chat,
@@ -1247,6 +1250,9 @@ async def run_local(url: str, model: str, fn: Callable[[], Awaitable], *, label:
             if not key:
                 raise ValueError("llamacpp job needs a chat handle")
             raise ResidencyUnknown("residency-unknown")
+    from core.wait_clock import on_start
+
+    fn = on_start(fn)  # the reply's clock reaction goes when this job really starts
     if not enabled() or (str(engine) != "llamacpp" and not is_local(url)):
         return await fn()
     base = OLLAMA_BASE if str(engine) == "llamacpp" else base_of(url)

@@ -22,6 +22,8 @@ LISTENER_SUCCESS_ALLOWLIST: dict[str, str] = {
 BACKGROUND_ALLOWLIST: dict[str, str] = {
     "_watch_asset_mode": "polls read_asset_mode; toggle changes are audited and probed via save_all",
     "_work": "core.local_queue worker; every job it runs is a chat or watch call that writes its own api/tool audit row",
+    "_later": "core.wait_clock timer; only adds a clock reaction to the message whose on_message row is audited",
+    "_remove": "core.wait_clock; only removes that clock reaction again",
 }
 
 # Qt slots that are UI chrome only. Operator slots must be reviewed and probed

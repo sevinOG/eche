@@ -1946,6 +1946,9 @@ async def _ollama_post(url: str, payload: dict, headers: dict, timeout: int = 90
         return loop.run_in_executor(None, lambda: _sync_post(url, payload, headers, timeout))
 
     if _provider_backend() != "ollama":
+        from core.wait_clock import started as _reply_started
+
+        _reply_started()  # a remote provider never queues: the reply starts now
         return await direct()
     try:
         from core import local_queue
@@ -2880,6 +2883,31 @@ async def call_groq_turn(
     concise: bool = True,
     job: str | None = None,
 ) -> ModelTurn:
+    """Chat completion for Discord; see ``_call_groq_turn``.
+
+    Marks this as the reply request, so a clock reaction on the user's
+    message (core.wait_clock) goes away once the request reaches the model.
+    """
+    from core.wait_clock import reply_call
+
+    with reply_call():
+        return await _call_groq_turn(
+            prompt, user_id, max_completion_tokens, tools, extra_system, images,
+            include_tool_note, concise, job,
+        )
+
+
+async def _call_groq_turn(
+    prompt: str,
+    user_id: int | None = None,
+    max_completion_tokens: int | None = None,
+    tools: list | None = None,
+    extra_system: str | None = None,
+    images: list | None = None,
+    include_tool_note: bool = True,
+    concise: bool = True,
+    job: str | None = None,
+) -> ModelTurn:
     """
     Chat completion for Discord. `tools` is an OpenAI-style tool list.
     A quota miss returns no tool calls, so the caller does not run tools
@@ -2932,6 +2960,9 @@ async def call_groq_turn(
             effort = None
             parsed = "parsed"
             budget = max_completion_tokens + _think_room()
+        from core.wait_clock import started as _reply_started
+
+        _reply_started()
         try:
             result = await _groq_sdk_call(
                 messages,

@@ -82,7 +82,11 @@ def _memory_lock(user_id: int) -> asyncio.Lock:
 async def _send_reply(message, content: str):
     """Reply to the Discord message. Longer text continues in following messages."""
     from core.client import discord_chunks
+    from core.wait_clock import current as _wait_clock
 
+    clock = _wait_clock()
+    if clock is not None:
+        clock.responding()  # something is being posted: no clock from here on
     chunks = discord_chunks(content)
     if not chunks:
         return None
@@ -581,9 +585,15 @@ class OnMessage(commands.Cog):
             + list(getattr(media, "reply_parts", None) or [])
             + list(getattr(media, "video_parts", None) or [])
         )
+        from core.wait_clock import watching
+
         try:
-            async with _memory_lock(message.author.id):
-                await self._answer_and_remember(message, guild, cleaned, remembered, media)
+            # A clock reaction shows only if the reply has not started after a
+            # short delay (queue, model load, summarizer). It is always gone when
+            # this block ends: reply, error, cancel, or fallback.
+            async with watching(message, me=getattr(self.bot, "user", None)):
+                async with _memory_lock(message.author.id):
+                    await self._answer_and_remember(message, guild, cleaned, remembered, media)
         finally:
             reset_precleared_images(token)
 
