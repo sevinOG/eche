@@ -485,6 +485,24 @@ if __name__ == "__main__":
 """
 
 
+# Skipped by name at any depth (never program data). Everything else in
+# _SKIP_DIRS is skipped only at the top of the source tree: a bare robocopy
+# /XD logs also skips every nested folder named logs (live 2026-11-30, a
+# bare /XD config logs left _internal\config and _internal\logs behind).
+_SKIP_ANY_DEPTH = (".git", ".venv", "__pycache__")
+
+
+def robocopy_skip_dirs(stage: str) -> str:
+    """The /XD arguments for the source copy. Top-level folders are full quoted paths."""
+    parts = [name for name in _SKIP_ANY_DEPTH if name in _SKIP_DIRS]
+    root = str(stage).rstrip("\\/")
+    for name in sorted(_SKIP_DIRS):
+        if name in _SKIP_ANY_DEPTH:
+            continue
+        parts.append(f'"{root}\\{name}"')
+    return " ".join(parts)
+
+
 def _save_installed_updater(target: str) -> str:
     """Copy the installed core/app_update.py aside before the copy overwrites it."""
     src = Path(target) / "core" / "app_update.py"
@@ -543,15 +561,15 @@ def write_handoff_script(
         helper_s = _write_purge_helper(stage_s, target_s, fallback_s)
     fd, path = tempfile.mkstemp(prefix="eche-update-", suffix=".bat")
     os.close(fd)
-    skip_dirs = " ".join(_SKIP_DIRS)
-    skip_files = " ".join(_SKIP_FILES)
+    skip_dirs = robocopy_skip_dirs(stage_s) if stage_s else ""
+    skip_files = " ".join(sorted(_SKIP_FILES))
     stage_block = ""
     if stage_s:
         stage_block = f"""
 echo Copying source into:
 echo   {target_s}
 if not exist "{target_s}" mkdir "{target_s}"
-robocopy "{stage_s}" "{target_s}" /E /NFL /NDL /NJH /NJS /nc /ns /np /XD {skip_dirs} /XF {skip_files}
+robocopy "{stage_s}" "{target_s}" /E /R:3 /W:2 /NFL /NDL /NJH /NJS /nc /ns /np /XD {skip_dirs} /XF {skip_files}
 if !errorlevel! GEQ 8 (
   echo [Eche] Could not copy the staged source. Robocopy code !errorlevel!.
   pause
