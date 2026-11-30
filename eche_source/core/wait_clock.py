@@ -2,11 +2,11 @@
 """A clock reaction on the user's Discord message while a reply is slow to start.
 
 Waiting in the GPU queue, a model load, or the summarizer condensing memory can
-take a while before the model starts on the reply. If the reply has not started
-after ``DELAY_S`` the bot reacts with a clock on the user's message. The clock is
-removed as soon as the model starts on the reply (the reply request reaches the
-model), and always when the turn ends: error, cancel, or the empty-trace fallback.
-Fast replies never get one.
+take a while, and so can the generation itself. If nothing has been posted after
+``DELAY_S`` the bot reacts with a clock on the user's message. The clock stays
+until the reply is actually posted (the user asked for this 2026-11-30; it used
+to go as soon as the model started), and always goes when the turn ends: error,
+cancel, or the fallback line. Fast replies never get one.
 
 Only the reply request itself counts as "started". It is marked with
 ``reply_call()``; summarizer, memory, and other calls in the same turn are not.
@@ -47,6 +47,7 @@ class WaitClock:
         self.closed = False
         self._timer: asyncio.Task | None = None
         self._adding = False
+        self._posting = False
         self._work: list[asyncio.Task] = []
 
     def start(self) -> None:
@@ -60,7 +61,7 @@ class WaitClock:
             await asyncio.sleep(self.delay)
         except asyncio.CancelledError:
             return
-        if self.started or self.closed:
+        if self.started or self.closed or self._posting:
             return
         self._adding = True
         await self._add()
@@ -91,8 +92,21 @@ class WaitClock:
         except Exception as exc:
             _dprint(f"[wait-clock] remove failed: {type(exc).__name__}")
 
+    def posting(self) -> None:
+        """The reply is about to be sent: no new clock, but one already there stays until posted()."""
+        self._posting = True
+        if self._timer is not None and not self._timer.done() and not self._adding:
+            self._timer.cancel()
+
+    async def posted(self) -> None:
+        """The reply is on Discord: the clock goes now."""
+        self.responding()
+        pending = [t for t in self._work if not t.done()]
+        if pending:
+            await asyncio.wait(pending, timeout=_REMOVE_TIMEOUT_S)
+
     def responding(self) -> None:
-        """The model started on the reply: no clock from now on."""
+        """Something was posted: no clock from now on, and one already there goes."""
         if self.started:
             return
         self.started = True
@@ -158,28 +172,12 @@ def side_call():
 
 
 def started() -> None:
-    """Called where the reply request reaches the model."""
-    if not _reply.get():
-        return
-    clock = _current.get()
-    if clock is not None:
-        clock.responding()
+    """Called where the reply request reaches the model. The clock stays: it
+    goes when the reply is posted (or the turn ends), not when generation starts."""
+    return None
 
 
 def on_start(fn):
-    """Wrap a queued coroutine factory so the clock goes when the job really starts.
-
-    The clock and the reply mark are read now, in the caller's context; the
-    queue worker runs the job in its own task.
-    """
-    if not _reply.get():
-        return fn
-    clock = _current.get()
-    if clock is None:
-        return fn
-
-    async def run():
-        clock.responding()
-        return await fn()
-
-    return run
+    """Queued reply jobs: kept for callers. The clock no longer goes when the
+    job starts; it goes when the reply is posted or the turn ends."""
+    return fn

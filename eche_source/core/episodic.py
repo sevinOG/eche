@@ -594,13 +594,13 @@ def _parse_json(raw: str) -> dict | None:
             return None
     except Exception:
         pass
-    return first_json_object(text)
+    return first_json_object(text, repair=True)
 
 
 _FENCE = re.compile(r"```(?:json|JSON)?[ \t]*\n?(.*?)```", re.S)
 
 
-def first_json_object(text: str) -> dict | None:
+def first_json_object(text: str, *, repair: bool = False) -> dict | None:
     """The first JSON object in a model reply, or None.
 
     Local models wrap JSON in think blocks, code fences, or a sentence before
@@ -623,6 +623,19 @@ def first_json_object(text: str) -> dict | None:
     decoder = json.JSONDecoder()
     for chunk in candidates:
         pos = chunk.find("{")
+        if repair and pos >= 0:
+            # The outermost object first: when it was cut at the token cap, an
+            # inner item that did close is not the answer (it is one memory
+            # edit, not the edit list). Keep its complete items instead.
+            try:
+                data, _end = decoder.raw_decode(chunk, pos)
+            except json.JSONDecodeError:
+                data = repair_json_object(chunk[pos:])
+                if data is not None:
+                    print("[memory] a cut-short or loose JSON reply was repaired; only its complete items "
+                          "were kept", flush=True)
+            if isinstance(data, dict):
+                return data
         while pos >= 0:
             try:
                 data, _end = decoder.raw_decode(chunk, pos)
@@ -632,6 +645,114 @@ def first_json_object(text: str) -> dict | None:
                 return data
             pos = chunk.find("{", pos + 1)
     return None
+
+
+def _strip_trailing_commas(text: str) -> str:
+    """Drop a comma right before a closing bracket, outside strings."""
+    out: list[str] = []
+    in_str = esc = False
+    for ch in text:
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "}]":
+            while out and out[-1] in " \t\r\n":
+                out.pop()
+            if out and out[-1] == ",":
+                out.pop()
+        out.append(ch)
+    return "".join(out)
+
+
+def _has_content(value) -> bool:
+    if isinstance(value, dict):
+        return any(_has_content(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_content(v) for v in value)
+    if isinstance(value, str):
+        return bool(value.strip())
+    return value is not None
+
+
+def repair_json_object(text: str) -> dict | None:
+    """A reply that is almost one JSON object, made valid without inventing data.
+
+    Fixes trailing commas and curly quotes used as JSON quotes. A reply cut
+    at the token cap is closed after its last complete item: a partial string,
+    key, or nested object is dropped whole, never finished. The cut can only
+    fall between top-level keys or between items of a list (lists inside
+    lists too), so a half-written memory fact is never kept. A repair that
+    keeps nothing returns None: an empty edit list must not look like "no
+    change" when the model was only cut off. Think blocks follow
+    first_json_object: an unclosed one is the trace, not an answer.
+    """
+    from core.client import _strip_think
+
+    raw = str(text or "")
+    low = raw.lower()
+    if "<think" in low and "</think>" not in low:
+        return None
+    body = _strip_think(raw)
+    if '"' not in body and ("\u201c" in body or "\u201d" in body):
+        body = body.replace("\u201c", '"').replace("\u201d", '"')
+    start = body.find("{")
+    if start < 0:
+        return None
+    body = body[start:]
+
+    def allowed(stack) -> bool:
+        return bool(stack) and stack[0] == "{" and all(c == "[" for c in stack[1:])
+
+    stack: list[str] = []
+    in_str = esc = False
+    cut: tuple[int, list[str]] | None = None
+    for i, ch in enumerate(body):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+            if allowed(stack) and (ch == "[" or len(stack) == 1):
+                cut = (i + 1, list(stack))
+        elif ch in "}]":
+            if not stack or stack[-1] != ("{" if ch == "}" else "["):
+                return None
+            stack.pop()
+            if not stack:
+                try:
+                    data = json.loads(_strip_trailing_commas(body[: i + 1]))
+                except json.JSONDecodeError:
+                    return None
+                return data if isinstance(data, dict) and _has_content(data) else None
+            if allowed(stack):
+                cut = (i + 1, list(stack))
+        elif ch == "," and allowed(stack):
+            cut = (i, list(stack))
+    if cut is None:
+        return None
+    end, open_stack = cut
+    head = body[:end].rstrip().rstrip(",")
+    closers = "".join("}" if c == "{" else "]" for c in reversed(open_stack))
+    try:
+        data = json.loads(_strip_trailing_commas(head + closers))
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) and _has_content(data) else None
 
 
 def _known_names(bot) -> list[str]:
@@ -698,21 +819,35 @@ def summary_failure(raw: str) -> str:
             return "refused or blocked"
     except Exception:
         pass
+    finish = ""
+    try:
+        from core.client import last_raw_finish
+
+        finish = (last_raw_finish() or "").strip().lower()
+    except Exception:
+        finish = ""
+    if finish in {"length", "max_tokens"}:
+        return f"cut at the token cap before the JSON closed ({len(text)} chars)"
+    if "<think" in text.lower() and "</think>" not in text.lower():
+        return f"only a thinking trace, no JSON ({len(text)} chars)"
+    if "{" not in text:
+        return f"prose, no JSON object ({len(text)} chars)"
     return f"reply was not JSON ({len(text)} chars; it may have been cut short)"
 
 
 async def _summarize_json(prompt: str, limit: int = 1200, why: list | None = None) -> dict | None:
-    from core.client import call_groq_raw
-    from core.ctx_budget import summary_tokens
+    from core.client import call_groq_raw, json_reply
+    from core.ctx_budget import json_reply_tokens
     from core.summarizer_prompt import SUMMARIZER_TEMPERATURE, get_summarizer_model
     from core.summary_safety import with_summary_rule
 
-    raw = await call_groq_raw(
-        with_summary_rule(prompt),
-        model=get_summarizer_model(),
-        max_completion_tokens=summary_tokens(limit),
-        temperature=SUMMARIZER_TEMPERATURE,
-    )
+    with json_reply():
+        raw = await call_groq_raw(
+            with_summary_rule(prompt),
+            model=get_summarizer_model(),
+            max_completion_tokens=json_reply_tokens(limit),
+            temperature=SUMMARIZER_TEMPERATURE,
+        )
     data = _parse_json(raw)
     if data is None and why is not None:
         why.append(summary_failure(raw))

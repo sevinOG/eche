@@ -366,6 +366,27 @@ def summary_tokens(char_target: int) -> int:
     return max(SUMMARY_TOKEN_MIN, chars // SUMMARY_CHARS_PER_TOKEN + _SUMMARY_TOKEN_HEADROOM)
 
 
+# JSON replies (memory edits, episode summaries) are dense: about three
+# characters a token, plus keys and quotes. Live 2026-11-30 every failed
+# summarizer call stopped exactly at its cap (616 and 316 tokens) while the
+# ones that landed stopped under it.
+JSON_CHARS_PER_TOKEN = 3
+JSON_TOKEN_HEADROOM = 256
+JSON_TOKEN_MIN = 1024
+JSON_TOKEN_MAX = 2048
+
+
+def json_reply_tokens(char_target: int, ctx: int | None = None) -> int:
+    """max_tokens for one JSON summarizer reply: 1024-2048, never more than a third of the window."""
+    try:
+        chars = max(0, int(char_target))
+    except (TypeError, ValueError):
+        chars = 0
+    want = min(JSON_TOKEN_MAX, max(JSON_TOKEN_MIN, chars // JSON_CHARS_PER_TOKEN + JSON_TOKEN_HEADROOM))
+    window = chat_ctx() if ctx is None else _clamp_window(int(ctx))
+    return max(SUMMARY_TOKEN_MIN, min(want, max(1, window // 3)))
+
+
 def summary_target_tokens() -> int:
     return summary_tokens(summary_pin_chars())
 

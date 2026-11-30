@@ -451,7 +451,7 @@ class FoldRetries(TempRoot):
         self.assertIn("my own outputs", prompts[0][0])
         self.assertEqual(len(ms.load(self.UID, "user")["sections"]["identity"]), 1)
         self.assertEqual(pr.pending_count(self.UID, "user"), 0)
-        self.assertEqual(pr.load_fold_state(self.UID), {"done": {}, "fails": 0, "retry_at": 0.0})
+        self.assertEqual(pr.load_fold_state(self.UID), {"done": {}, "fails": 0})
 
     def test_new_messages_mean_a_new_batch(self):
         self._chat()
@@ -461,37 +461,37 @@ class FoldRetries(TempRoot):
         _r, _w, prompts = self._run_fold(["{}", "{}"])
         self.assertEqual(len(prompts), 2)
 
-    def test_backoff_then_drop(self):
+    def test_failures_retry_without_waiting_then_drop(self):
+        # The user retired the backoff timer (2026-11-30): every trigger tries again.
         self._chat()
         start = 1_800_000_000.0
         with mock.patch.object(cs.time, "time", return_value=start):
-            for attempt in range(1, 3):
+            for attempt in range(1, pr.DROP_AFTER):
                 self.assertFalse(self._run_fold(["no", "no"])[0])
-                self.assertEqual(pr.load_fold_state(self.UID)["fails"], attempt)
-                self.assertEqual(pr.load_fold_state(self.UID)["retry_at"], 0.0)
-            self.assertFalse(self._run_fold(["no", "no"])[0])
-            state = pr.load_fold_state(self.UID)
-            self.assertEqual(state["fails"], 3)
-            self.assertEqual(state["retry_at"], start + 3600)
-            # While backing off: no model call, no idle/count reason.
+                state = pr.load_fold_state(self.UID)
+                self.assertEqual(state["fails"], attempt)
+                self.assertNotIn("retry_at", state)
+                self.assertEqual(pr.pending_count(self.UID, "user"), 8)
+                # No wait: the next trigger asks the model again right away.
+                self.assertNotEqual(cs.fold_reason(self.UID, start + 1), "")
             _r, _w, prompts = self._run_fold(["no", "no"])
-            self.assertEqual(prompts, [])
-            self.assertEqual(cs.fold_reason(self.UID, start + 60), "")
-        for attempt in range(4, 6):
-            with mock.patch.object(cs.time, "time", return_value=start + attempt * 4000):
-                self.assertFalse(self._run_fold(["no", "no"])[0])
-            self.assertEqual(pr.pending_count(self.UID, "user"), 8)
-        with mock.patch.object(cs.time, "time", return_value=start + 30000):
-            self.assertFalse(self._run_fold(["no", "no"])[0])
+            self.assertEqual(len(prompts), 2)
         self.assertEqual(pr.pending_count(self.UID, "user"), 0)
         self.assertEqual(pr.pending_count(self.UID, "bot"), 0)
         self.assertEqual(pr.load_fold_state(self.UID)["fails"], 0)
-        self.assertEqual(ms.load(self.UID, "user"), ms.load(self.UID, "user"))
 
-    def test_owner_repair_ignores_backoff(self):
+    def test_old_fold_state_with_retry_at_still_loads_and_does_not_wait(self):
         self._chat()
-        recent_state = {"done": {}, "fails": 3, "retry_at": 9e12}
-        pr.save_fold_state(self.UID, recent_state)
+        pr.save_fold_state(self.UID, {"done": {"user": [8, 8]}, "fails": 3, "retry_at": 9e12})
+        self.assertEqual(pr.load_fold_state(self.UID), {"done": {"user": [8, 8]}, "fails": 3})
+        self.assertNotEqual(cs.fold_reason(self.UID), "")
+        result, _w, prompts = self._run_fold(["{}"])
+        self.assertTrue(result)
+        self.assertEqual(len(prompts), 1)  # the side that already saved is not asked again
+
+    def test_owner_repair_runs_after_failures(self):
+        self._chat()
+        pr.save_fold_state(self.UID, {"done": {}, "fails": 3})
         result, _w, prompts = self._run_fold(["{}", "{}"], force=True)
         self.assertTrue(result)
         self.assertEqual(len(prompts), 2)
@@ -508,7 +508,7 @@ class FoldRetries(TempRoot):
     def test_wipe_removes_fold_state(self):
         from core import memory_wipe
 
-        pr.save_fold_state(self.UID, {"done": {}, "fails": 2, "retry_at": 0.0})
+        pr.save_fold_state(self.UID, {"done": {}, "fails": 2})
         memory_wipe.clear_local_memory()
         self.assertFalse(os.path.exists(pr._fold_state_path(self.UID)))
 

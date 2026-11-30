@@ -82,6 +82,32 @@ def _memory_lock(user_id: int) -> asyncio.Lock:
 _BACKEND_ERROR_PREFIX = "sorry, i hit a backend error"
 
 
+def _reasoning_leak(message, text: str, *, log: bool = True) -> bool:
+    """The model's reasoning written as prose is never posted.
+
+    Its own audit outcome (reasoning-leak), not success and not a plain
+    fallback, so a leak shows in the activity log. Only the length goes to
+    the log, never the text.
+    """
+    try:
+        from core.client import reasoning_prose
+
+        if not reasoning_prose(text):
+            return False
+    except Exception:
+        return False
+    try:
+        from core.gui_bridge import log as gui_log
+
+        gui_log(f"Reasoning kept out of Discord ({len(text)} chars of the model's own planning)",
+                channel="chat")
+    except Exception:
+        pass
+    if log:
+        _log_empty_reply(message, EMPTY_REASONING_LEAK, outcome=EMPTY_REASONING_LEAK, chars=len(text))
+    return True
+
+
 def _public_reply(message, content: str) -> str:
     """Never post provider or HTTP error text to Discord.
 
@@ -91,6 +117,8 @@ def _public_reply(message, content: str) -> str:
     gets the usual short fallback line.
     """
     text = str(content or "")
+    if text.strip() and text != EMPTY_REPLY_FALLBACK and _reasoning_leak(message, text):
+        return EMPTY_REPLY_FALLBACK
     if not text.strip().lower().startswith(_BACKEND_ERROR_PREFIX):
         return content
     try:
@@ -117,12 +145,23 @@ def _public_reply(message, content: str) -> str:
 
 async def _send_reply(message, content: str):
     """Reply to the Discord message. Longer text continues in following messages."""
-    from core.client import discord_chunks
     from core.wait_clock import current as _wait_clock
 
     clock = _wait_clock()
     if clock is not None:
-        clock.responding()  # something is being posted: no clock from here on
+        clock.posting()  # no new clock; one already there stays until the reply is up
+    try:
+        return await _post_chunks(message, content)
+    finally:
+        if clock is not None:
+            # Posted, or the send failed: the clock goes either way. The end of
+            # the turn (wait_clock.watching) removes it too on cancel.
+            await clock.posted()
+
+
+async def _post_chunks(message, content: str):
+    from core.client import discord_chunks
+
     content = _public_reply(message, content)
     chunks = discord_chunks(content)
     if not chunks:
@@ -194,18 +233,19 @@ EMPTY_REPLY_FALLBACK = "Sorry, lost my train of thought \u2014 say that again?"
 EMPTY_CUT_UNREPAIRED = "cut-unrepaired"
 EMPTY_TRACE = "empty-trace"
 EMPTY_BACKEND_ERROR = "backend-error"
+EMPTY_REASONING_LEAK = "reasoning-leak"
 EMPTY_DECLINED_TOOLCALL = "declined-retry-toolcall"
 EMPTY_DECLINED_EMPTY = "declined-retry-empty"
 
 
-def _log_empty_reply(message, reason: str, **detail) -> None:
+def _log_empty_reply(message, reason: str, *, outcome: str = "fallback", **detail) -> None:
     """One GUI line and one audit row for a chat turn that had nothing to send."""
     who = getattr(getattr(message, "author", None), "display_name", None) or "user"
     try:
         # The on_message activity row must not say outcome=success for a fallback.
         from core.audit_hooks import note_outcome
 
-        note_outcome("fallback", reason=reason)
+        note_outcome(outcome, reason=reason)
     except Exception:
         pass
     try:
@@ -890,6 +930,10 @@ class OnMessage(commands.Cog):
         elif not ran_tools and part_stub(reply):
             block_note("multipart stub")
             reply = PART_DECLINE
+        if not ran_tools and reply.strip() and _reasoning_leak(message, reply, log=False):
+            # Sent as the fallback below, logged there with its own outcome.
+            reply = ""
+            empty_reason = EMPTY_REASONING_LEAK
 
         if ran_tools:
             if getattr(self.bot, "next_reply_override", False):
@@ -919,6 +963,7 @@ class OnMessage(commands.Cog):
             _log_empty_reply(
                 message,
                 empty_reason,
+                outcome=EMPTY_REASONING_LEAK if empty_reason == EMPTY_REASONING_LEAK else "fallback",
                 cut=was_cut,
                 tool_declined=bool(tool_declined),
                 tools=",".join(str((c or {}).get("name") or "") for c in calls if isinstance(c, dict))[:120],

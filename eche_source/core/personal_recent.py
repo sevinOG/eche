@@ -324,11 +324,11 @@ def clear_folded(user_id: int, side: str, count: int | None = None) -> None:
 # Fold progress: which memory side already took the waiting batch, and how
 # many updates in a row have failed. memories/user-{id}/fold_state.json.
 # A side that already saved this batch is not asked again on a retry (its
-# edits would be applied twice). After BACKOFF_AFTER failures in a row the
-# next try waits BACKOFF_SECONDS; after DROP_AFTER the waiting batch is
-# dropped (memory stays as it was).
-BACKOFF_AFTER = 3
-BACKOFF_SECONDS = 3600
+# edits would be applied twice). A failed update is tried again on the next
+# trigger (message count or idle), with no wait; after DROP_AFTER failures in
+# a row the waiting batch is dropped (memory stays as it was), so the buffer
+# cannot grow without end (_PENDING_CEILING applies as well). Older files may
+# still carry "retry_at" from the retired backoff; it is ignored.
 DROP_AFTER = 6
 FOLD_STATE = "fold_state.json"
 
@@ -338,8 +338,8 @@ def _fold_state_path(user_id: int) -> str:
 
 
 def load_fold_state(user_id: int) -> dict:
-    """{"done": {side: [user_pending, bot_pending]}, "fails": n, "retry_at": t}."""
-    empty = {"done": {}, "fails": 0, "retry_at": 0.0}
+    """{"done": {side: [user_pending, bot_pending]}, "fails": n}. An old "retry_at" is ignored."""
+    empty = {"done": {}, "fails": 0}
     path = _fold_state_path(int(user_id))
     if not os.path.isfile(path):
         return empty
@@ -363,11 +363,7 @@ def load_fold_state(user_id: int) -> dict:
         fails = max(0, int(data.get("fails") or 0))
     except (TypeError, ValueError):
         fails = 0
-    try:
-        retry_at = float(data.get("retry_at") or 0.0)
-    except (TypeError, ValueError):
-        retry_at = 0.0
-    return {"done": done, "fails": fails, "retry_at": retry_at}
+    return {"done": done, "fails": fails}
 
 
 def save_fold_state(user_id: int, state: dict) -> None:
@@ -386,11 +382,3 @@ def reset_fold_state(user_id: int) -> None:
     except FileNotFoundError:
         pass
 
-
-def backing_off(user_id: int, now: float | None = None) -> bool:
-    """True while a failing person's memory update is waiting out its backoff."""
-    now = _now() if now is None else float(now)
-    try:
-        return load_fold_state(int(user_id))["retry_at"] > now
-    except (TypeError, ValueError):
-        return False

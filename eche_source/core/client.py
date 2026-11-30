@@ -10,6 +10,7 @@ import os
 import re
 import json
 import asyncio
+import contextlib
 import contextvars
 from dataclasses import dataclass, field
 import requests
@@ -2356,6 +2357,42 @@ def _keep_reasoning(data: dict, model: str) -> None:
         pass
 
 
+# Reasoning written as plain prose, outside any think tag. A Discord reply
+# talks to people ("you"), not about "the user", and does not plan itself.
+_PROSE_TALKS_ABOUT_USER = re.compile(
+    r"\b(?:the|this) user(?:'s)?\s+(?:asks?|asked|is asking|says?|said|wants?|wanted|seems|"
+    r"mentioned|is (?:saying|referring|talking|trying)|just|posted|sent|shared|replied)\b",
+    re.IGNORECASE,
+)
+_PROSE_PLANNING = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"\bI should (?:describe|respond|reply|answer|say|keep|mention|acknowledge|point out|probably|"
+    r"stay|be|make|ask|note|explain)\b",
+    r"\bI need to (?:describe|respond|reply|answer|figure|check|make sure|keep|stay)\b",
+    r"\blet me (?:think|describe|figure|check|craft|draft|consider)\b",
+    r"\bmy (?:reply|response|answer) (?:should|will|needs)\b",
+    r"\bI'?ll (?:respond|reply|describe|answer|go with|keep it)\b",
+    r"\b(?:stay|staying|keep|keeping) in character\b",
+    r"\bEche(?:'s)? (?:persona|personality|should|would)\b",
+    r"\b(?:so|okay|ok|alright),? (?:the|they|so) (?:user|image|message|request)\b",
+))
+
+
+def reasoning_prose(text: str) -> bool:
+    """True when a reply is the model's own reasoning written as prose.
+
+    Live 2026-11-30 14:09 ET Inkling posted "So the image is the result of
+    that edit. The user asks what it's supposed to be. I should describe
+    it. ..." after an empty think block. One talk-about-the-user phrase, or
+    two planning phrases, mark it; a normal reply has neither.
+    """
+    body = " ".join(str(text or "").split())
+    if not body:
+        return False
+    if _PROSE_TALKS_ABOUT_USER.search(body):
+        return True
+    return sum(1 for pattern in _PROSE_PLANNING if pattern.search(body)) >= 2
+
+
 def _without_scratchpad(text: str) -> str:
     """Drop a leading planning paragraph when a later paragraph is the reply."""
     raw = (text or "").strip()
@@ -3015,7 +3052,7 @@ async def _call_groq_turn(
     max_completion_tokens = clamp_reply_tokens(max_completion_tokens)
     visible_tokens = max_completion_tokens
     max_completion_tokens = _first_call_tokens(
-        max_completion_tokens, local_chat=local_chat, backend=_provider_backend(),
+        max_completion_tokens, local_chat=local_chat, backend=_provider_backend(), model=_model(),
     )
     # Memory larger than the window is condensed by the summarizer, not cut.
     prompt = await condense_turn_prompt(
@@ -3118,7 +3155,14 @@ async def _call_groq_turn(
                 # Discord never shows the trace: keep it short and out of the reply.
                 payload["reasoning"] = {"effort": "low", "exclude": True}
         if backend == "llamacpp" and not _reasoning_for(payload) and _thinks_anyway(model):
-            _prefill_no_think(payload)
+            # A model that always thinks: let it think in its own tags, with
+            # room for the trace, and keep the trace out of the reply. The
+            # empty-think prefill made Inkling reason in plain prose after
+            # the closed block, and that prose was posted (live 2026-11-30
+            # 14:09 ET: "So the image is ... The user asks ... I should
+            # describe it."). Summarizer JSON keeps the prefill: its grammar
+            # allows no prose.
+            _think_in_tags(payload)
         if _messages_have_images(payload.get("messages")) and _ollama_lacks_vision(
             url, str(payload.get("model") or "")
         ):
@@ -3325,10 +3369,18 @@ def _note_thinks_anyway(model: str) -> None:
         try:
             from core.gui_bridge import log as gui_log
 
-            gui_log(f"{model} keeps thinking with thinking off; its replies now start after an empty "
-                    "think block", channel="chat")
+            gui_log(f"{model} keeps thinking with thinking off; chat now lets it think in its tags "
+                    "(trace kept out of replies) and memory JSON starts after an empty think block",
+                    channel="chat")
         except Exception:
             pass
+
+
+def _think_in_tags(payload: dict) -> None:
+    """llama.cpp: thinking on for this call, so the server parses the trace out."""
+    payload["chat_template_kwargs"] = {"enable_thinking": True}
+    payload["_reasoning"] = "on"
+    payload["_always_thinks"] = True
 
 
 def _prefill_no_think(payload: dict) -> None:
@@ -3355,7 +3407,7 @@ CLOUD_REPLY_BACKENDS = frozenset({"cloud", "openrouter", "xai", "meta"})
 CLOUD_REPLY_HEADROOM = 512
 
 
-def _first_call_tokens(visible: int, *, local_chat: bool, backend: str) -> int:
+def _first_call_tokens(visible: int, *, local_chat: bool, backend: str, model: str = "") -> int:
     """API max_tokens for one reply whose visible target is `visible`.
 
     Discord on llama.cpp with thinking on in Settings: room for the trace
@@ -3375,7 +3427,7 @@ def _first_call_tokens(visible: int, *, local_chat: bool, backend: str) -> int:
             # _meta_reasoning adds META_REASONING_ROOM on top when it builds the payload.
             want -= META_REASONING_ROOM
         return max(visible, clamp_reply_tokens(want))
-    if backend != "llamacpp" or not reasoning_enabled():
+    if backend != "llamacpp" or not (reasoning_enabled() or _thinks_anyway(model)):
         return visible
     return max(visible, clamp_reply_tokens(visible + _think_room()))
 
@@ -3675,6 +3727,49 @@ async def call_groq_simple(prompt: str, max_chars: int = 2000):
 # ---------------------------------------------------------------------------
 # RAW TEXT CALL — summarizer, LawManager, tools
 # ---------------------------------------------------------------------------
+# Why the last call_groq_raw stopped ("stop", "length", ...) in this task, for
+# the summarizers' failure log. Never the reply text.
+_raw_finish: contextvars.ContextVar[str] = contextvars.ContextVar("eche_raw_finish", default="")
+
+
+def last_raw_finish() -> str:
+    return _raw_finish.get()
+
+
+def _json_mode_rejected(error) -> bool:
+    low = _error_text(error).lower() if not isinstance(error, str) else error.lower()
+    return any(word in low for word in ("response_format", "grammar", "json_schema", "json schema"))
+
+
+_json_request: contextvars.ContextVar[bool] = contextvars.ContextVar("eche_json_request", default=False)
+
+
+@contextlib.contextmanager
+def json_reply():
+    """call_groq_raw inside this block asks for one JSON object (see call_groq_json)."""
+    token = _json_request.set(True)
+    try:
+        yield
+    finally:
+        _json_request.reset(token)
+
+
+async def call_groq_json(
+    prompt: str,
+    model: str | None = None,
+    max_completion_tokens: int = 1024,
+    temperature: float | None = None,
+) -> str:
+    """call_groq_raw for a reply that must be one JSON object (summarizers).
+
+    max_tokens is the caller's, already sized to the window (not the chat
+    reply quarter), and llama.cpp is asked for response_format json_object so
+    the model cannot write prose or a trace before the JSON.
+    """
+    with json_reply():
+        return await call_groq_raw(prompt, model, max_completion_tokens, temperature)
+
+
 async def call_groq_raw(
     prompt: str,
     model: str | None = None,
@@ -3685,13 +3780,17 @@ async def call_groq_raw(
     Sends a prompt and returns ONLY the model's text.
     Optional model= overrides the chat model (memory summarizer).
     temperature defaults to 0.4; the memory summarizer asks for 0.2.
+    Called through call_groq_json, the reply is asked for as JSON.
     """
+    json_mode = _json_request.get()
     temp = 0.4 if temperature is None else float(temperature)
     from core.blocklist import REFUSAL
     from core.ctx_budget import clamp_reply_tokens, fit_user_turn, overhead_tokens
     from core.safety import MinorsBlocked
 
-    max_completion_tokens = clamp_reply_tokens(max_completion_tokens)
+    _raw_finish.set("")
+    if not json_mode:
+        max_completion_tokens = clamp_reply_tokens(max_completion_tokens)
     prompt = fit_user_turn(
         prompt, fixed_tokens=overhead_tokens(""), reply_tokens=max_completion_tokens
     )
@@ -3740,12 +3839,21 @@ async def call_groq_raw(
     except MinorsBlocked:
         return REFUSAL
     llama = backend == "llamacpp"
+    if llama and json_mode:
+        # A grammar from the server: JSON from the first token, no prose or trace.
+        payload["response_format"] = {"type": "json_object"}
     if llama and _thinks_anyway(use_model):
         _prefill_no_think(payload)
     data = await _async_post(url, payload, _headers(), timeout=90)
+    if isinstance(data, dict) and "error" in data and payload.get("response_format") \
+            and _json_mode_rejected(data["error"]):
+        # An older server without JSON mode: ask once more without it.
+        payload.pop("response_format", None)
+        data = await _async_post(url, payload, _headers(), timeout=90)
 
     if "error" in data:
         return f"ERROR: {data['error']}"
+    _raw_finish.set(str(_choice_finish_reason(data) or ""))
 
     msg = _extract_message(data)
     if msg is None:
@@ -3764,6 +3872,7 @@ async def call_groq_raw(
         if "error" in data:
             return f"ERROR: {data['error']}"
         msg = _extract_message(data)
+        _raw_finish.set(str(_choice_finish_reason(data) or ""))
         text = drop_safety_preamble(_strip_think(_message_text(msg))) if msg is not None else ""
     # Still empty: the caller retries the fold later instead of storing a trace.
     return REFUSAL if await _output_blocked(text) else text
