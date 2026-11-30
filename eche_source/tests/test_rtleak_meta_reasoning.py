@@ -74,7 +74,8 @@ def test_first_call_asks_minimal_reasoning_with_room(meta):
     replies.append(_Resp(_choice("Hey!")))
     assert _turn().reply == "Hey!"
     assert bodies[0]["reasoning_effort"] == "minimal"
-    assert bodies[0]["max_tokens"] == 80 + client.META_REASONING_ROOM
+    # Cloud headroom (eche-live-fixes-2), the reasoning room included once.
+    assert bodies[0]["max_tokens"] == 80 + client.CLOUD_REPLY_HEADROOM
     assert not any(str(k).startswith("_") for k in bodies[0])
 
 
@@ -111,7 +112,8 @@ def test_thinking_on_uses_the_model_default(meta, monkeypatch):
     replies.append(_Resp(_choice("Hi.")))
     assert _turn().reply == "Hi."
     assert "reasoning_effort" not in bodies[0]
-    assert bodies[0]["max_tokens"] == 80 + client.META_REASONING_ROOM
+    # Cloud headroom (eche-live-fixes-2), the reasoning room included once.
+    assert bodies[0]["max_tokens"] == 80 + client.CLOUD_REPLY_HEADROOM
 
 
 def test_none_effort_never_goes_out(meta):

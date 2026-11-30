@@ -1624,6 +1624,9 @@ def _after_http_ok(payload: dict, visible: int, stage: int, data: dict) -> int |
         if _provider_backend() != "openrouter":
             return None
         _quiet_reasoning(payload)
+        # Some models reason even when asked not to, and OpenRouter bills
+        # that against max_tokens (live 2026-11-30: 80/80, then 160/160).
+        payload["max_tokens"] = max(int(payload.get("max_tokens") or 0), int(visible) + 1024)
         return 1
     if _provider_backend() == "openrouter":
         _relax_reasoning(payload, visible)
@@ -2012,7 +2015,7 @@ async def _async_post(url: str, payload: dict, headers: dict, timeout: int = 45)
     if _provider_backend() == "llamacpp":
         from core.providers.llamacpp import post as _llamacpp_post
         return await _llamacpp_post(payload, timeout)
-    visible = int(payload.get("max_tokens") or 256)
+    visible = int(payload.get("_visible") or payload.get("max_tokens") or 256)
     stage = 0
     if _provider_backend() == "ollama":
         # Chat, checkers' sibling path, and the episodic summary must not
@@ -3109,6 +3112,11 @@ async def _call_groq_turn(
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        if backend in CLOUD_REPLY_BACKENDS and max_completion_tokens > visible_tokens:
+            payload["_visible"] = visible_tokens
+            if backend == "openrouter" and _reasoning_for(payload) and "reasoning" not in payload:
+                # Discord never shows the trace: keep it short and out of the reply.
+                payload["reasoning"] = {"effort": "low", "exclude": True}
         if backend == "llamacpp" and not _reasoning_for(payload) and _thinks_anyway(model):
             _prefill_no_think(payload)
         if _messages_have_images(payload.get("messages")) and _ollama_lacks_vision(
@@ -3222,6 +3230,11 @@ async def _call_groq_turn(
     if quota:
         calls = []
     cut = reply_was_cut(reason) and not calls and not quota
+    if not local_chat and not calls and not quota and max_completion_tokens > visible_tokens:
+        # The API had headroom; the channel target is still the visible cap.
+        fitted = fit_channel_length(reply, visible_tokens)
+        if fitted != reply:
+            reply, cut = fitted, False
     if await _output_blocked(reply, thoughts, tool_calls=calls):
         return ModelTurn(REFUSAL, "", [], False)
     return ModelTurn(reply, thoughts, calls, quota, cut)
@@ -3335,17 +3348,51 @@ def _prefill_no_think(payload: dict) -> None:
     payload["_prefilled"] = True
 
 
-def _first_call_tokens(visible: int, *, local_chat: bool, backend: str) -> int:
-    """Discord on llama.cpp with thinking on in Settings: room for the trace too.
+# Cloud backends whose models may reason and bill the reasoning against
+# max_tokens. The visible target stays the channel cap (prompt and trim);
+# the API gets headroom so a short reasoning pass cannot eat the reply.
+CLOUD_REPLY_BACKENDS = frozenset({"cloud", "openrouter", "xai", "meta"})
+CLOUD_REPLY_HEADROOM = 512
 
-    The trace never reaches Discord, and an 80-token cap is all trace. Still
-    never more than a quarter of the window.
+
+def _first_call_tokens(visible: int, *, local_chat: bool, backend: str) -> int:
+    """API max_tokens for one reply whose visible target is `visible`.
+
+    Discord on llama.cpp with thinking on in Settings: room for the trace
+    too; an 80-token cap is all trace. Cloud backends: headroom for reasoning
+    (live 2026-11-30: OpenRouter models stopped at 80/80 and 160/160 with no
+    text). Desktop chat already has a big budget. Still never more than a
+    quarter of the window, and never less than the visible target.
     """
-    if local_chat or backend != "llamacpp" or not reasoning_enabled():
-        return int(visible)
+    visible = int(visible)
+    if local_chat:
+        return visible
     from core.ctx_budget import clamp_reply_tokens
 
-    return clamp_reply_tokens(int(visible) + _think_room())
+    if backend in CLOUD_REPLY_BACKENDS:
+        want = max(visible * 4, visible + CLOUD_REPLY_HEADROOM)
+        if backend == "meta":
+            # _meta_reasoning adds META_REASONING_ROOM on top when it builds the payload.
+            want -= META_REASONING_ROOM
+        return max(visible, clamp_reply_tokens(want))
+    if backend != "llamacpp" or not reasoning_enabled():
+        return visible
+    return max(visible, clamp_reply_tokens(visible + _think_room()))
+
+
+def fit_channel_length(text: str, visible: int) -> str:
+    """Long output trimmed to about `visible` tokens, at a finished sentence when
+    there is one, else at a whole word with an ellipsis. Short text is unchanged."""
+    from core.ctx_budget import chars_for_tokens, est_tokens
+
+    body = (text or "").strip()
+    if not body or est_tokens(body) <= int(visible):
+        return text
+    head = body[: max(1, chars_for_tokens(int(visible)))]
+    finished = complete_sentences(head)
+    if finished and len(finished) >= len(head) // 3:
+        return finished
+    return trim_cut_text(head) or finished
 
 
 # Extra tokens for the Discord channel retry after a trace-only reply.
@@ -3449,7 +3496,7 @@ async def settle_cut_reply(
     """Post only finished sentences when the token cap stopped the model.
 
     One repair call when the cut reply contains no finished sentence. The
-    repair gets a bigger cap (max(160, 2x)); if it still has no finished
+    repair gets a real budget (cap + 1024); if it still has no finished
     sentence, the original cut text is posted, trimmed at its last whole word
     plus an ellipsis, so a capped turn never ends in silence.
     """
@@ -3483,6 +3530,10 @@ async def settle_cut_reply(
         return turn
     if repaired.quota:
         return repaired
+    if (repaired.reply or "").strip() and not repaired.tool_calls:
+        fitted = fit_channel_length(repaired.reply, max_completion_tokens)
+        if fitted != repaired.reply:
+            repaired.reply, repaired.cut = fitted, False
     if repaired.cut:
         cut_text = repaired.reply or ""
         repaired.reply = complete_sentences(cut_text)
@@ -3494,15 +3545,20 @@ async def settle_cut_reply(
 
 
 REPAIR_MIN_TOKENS = 160
+REPAIR_ROOM = 1024
 
 
 def repair_tokens(cap: int | None) -> int:
-    """Cap for the one repair call: at least 160, else double the reply cap."""
+    """Cap for the one repair call: the reply cap plus room for reasoning.
+
+    Twice an 80-token cap was still all reasoning on OpenRouter (live
+    2026-11-30). The repaired text is fitted back to the channel length.
+    """
     try:
         base = int(cap or 0)
     except Exception:
         base = 0
-    return max(REPAIR_MIN_TOKENS, 2 * base)
+    return max(REPAIR_MIN_TOKENS, max(base, 0) + REPAIR_ROOM)
 
 
 _TRIM_TAIL = " ,;:-\u2013\u2014([{\"'"
