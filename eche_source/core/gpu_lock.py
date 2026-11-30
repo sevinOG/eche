@@ -45,6 +45,10 @@ CHECKER_LOCK_MARGIN_S = 15.0
 APP_NAME = "eche"
 _APP_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 _RESIDENT_NAME_RE = re.compile(r"^gpu\.resident\.([a-z0-9_-]{1,32})\.json$")
+# Eche's own per-process file: gpu.resident.eche-<pid>.json (GUI and bot each
+# write only their own). gpu.resident.eche.json is the legacy shared name,
+# read for one version and no longer written.
+_PER_PID_RE = re.compile(r"^gpu\.resident\.eche-([0-9]{1,10})\.json$")
 _POLL_S = 0.05
 _LOCK_BYTES = 1
 
@@ -167,9 +171,22 @@ def _check_app(app: str) -> str:
 
 
 def resident_json_path(app: str = APP_NAME) -> Path:
-    """This app's advisory resident file beside the lock. Not a shared file."""
+    """``gpu.resident.<app>.json`` beside the lock. Eche itself now writes
+    ``own_resident_path()`` (one file per process); this name is read only.
+    """
     name = _check_app(app)
     return lock_file_path().parent / f"gpu.resident.{name}.json"
+
+
+def own_resident_path(pid: int | None = None) -> Path:
+    """This process's own resident file: ``gpu.resident.eche-<pid>.json``."""
+    return lock_file_path().parent / f"gpu.resident.{APP_NAME}-{int(pid or os.getpid())}.json"
+
+
+def per_pid_of(path) -> int | None:
+    """The pid in a per-process Eche resident file name, else None."""
+    match = _PER_PID_RE.fullmatch(os.path.basename(os.fspath(path)))
+    return int(match.group(1)) if match else None
 
 
 def resident_json_paths() -> list[Path]:

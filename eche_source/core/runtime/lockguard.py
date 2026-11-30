@@ -204,29 +204,81 @@ class ahold_media:
         return await inner.__aexit__(exc_type, exc, tb)
 
 
+_cleanup_registered = False
+_cleanup_mu = threading.Lock()
+
+
 def write_own_resident(models) -> None:
-    """Rewrite ``gpu.resident.eche.json``, including an empty model list.
+    """Rewrite this process's ``gpu.resident.eche-<pid>.json``, including an empty list.
+
+    The GUI and the bot are separate processes; each writes only its own file,
+    so neither can overwrite the other's claim. The legacy shared
+    ``gpu.resident.eche.json`` is no longer written. The file is deleted on a
+    clean exit; after a crash readers skip it because its pid is dead.
 
     Caller holds the residency gate, or is the worker that gate hopped to.
     This does not take the gate and does not open the lock file.
     """
     assert_lock_path_unchanged()
-    from core.gpu_lock import APP_NAME, resident_json_path
+    from core.gpu_lock import APP_NAME, own_resident_path
     from core.runtime.residency import write_resident_file
 
+    path = own_resident_path()
     write_resident_file(
-        resident_json_path(APP_NAME),
+        path,
         app=APP_NAME,
         pid=os.getpid(),
         models=list(models or []),
         updated=time.time(),
+        started=_own_start_time(),
     )
+    _register_cleanup()
+
+
+def remove_own_resident() -> bool:
+    """Delete this process's resident file. True when it is gone. Never raises."""
+    try:
+        from core.gpu_lock import own_resident_path
+
+        path = own_resident_path()
+    except Exception:
+        return False
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _register_cleanup() -> None:
+    global _cleanup_registered
+    with _cleanup_mu:
+        if _cleanup_registered:
+            return
+        import atexit
+
+        atexit.register(remove_own_resident)
+        _cleanup_registered = True
+
+
+def _own_start_time() -> float | None:
+    try:
+        import psutil
+
+        return float(psutil.Process(os.getpid()).create_time())
+    except Exception:
+        return None
 
 
 def read_other_residents():
-    """Other apps' resident files. A missing lock directory is a known-empty card.
+    """Other processes' resident files. A missing lock directory is a known-empty card.
 
-    A present file that cannot be parsed stays unknown (``residency`` does that).
+    Every ``gpu.resident.*.json`` counts except this process's own file: other
+    apps, and the other Eche process (GUI or bot). A present file that cannot
+    be parsed stays unknown (``residency`` does that). A per-process file
+    whose pid is dead is skipped.
     """
     assert_lock_path_unchanged()
     from core.gpu_lock import lock_file_path
@@ -239,7 +291,7 @@ def read_other_residents():
         return ResidentView(True, ())
     if not exists:
         return ResidentView(False, ())
-    return read_resident_directory(pid_alive=_pid_alive, exclude_app="eche")
+    return read_resident_directory(pid_alive=_pid_alive, exclude_pid=os.getpid())
 
 
 def _pid_alive(pid: int) -> bool:

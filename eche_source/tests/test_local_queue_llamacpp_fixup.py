@@ -501,7 +501,7 @@ def test_final_publish_keeps_concurrent_ensure_row(tmp_path, monkeypatch):
     assert thread is not None
     thread.join(timeout=5)
     assert not thread.is_alive()
-    path = gpu_lock.resident_json_path(gpu_lock.APP_NAME)
+    path = gpu_lock.own_resident_path()  # per process since the shared file was retired
     payload = json.loads(path.read_text(encoding="utf-8"))
     aliases = [row["alias"] for row in payload["models"]]
     assert "ensure-checker" in aliases

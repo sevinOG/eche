@@ -441,7 +441,7 @@ def test_vram_evicts_idle_chat_and_fails_closed(box):
     endpoint = box.runtime.ensure(timeout_s=30)
     assert endpoint.port > 0
     assert both.proc.terminated is False
-    payload = json.loads((box.lock.parent / "gpu.resident.eche.json").read_text(encoding="utf-8"))
+    payload = json.loads((box.lock.parent / f"gpu.resident.eche-{os.getpid()}.json").read_text(encoding="utf-8"))
     aliases = {row["alias"] for row in payload["models"]}
     assert ALIAS in aliases and "chat-small" in aliases
     assert payload["app"] == "eche"
