@@ -1334,14 +1334,17 @@ async def _build_payload(
     # Off is the settings default. "none" asks for the answer only so a trace
     # does not spend the reply budget or land in chat. On leaves the provider's
     # own thinking in place, and the trace is still kept out of the reply.
-    # xAI rejects reasoning_effort on several models. Meta's compatibility API
-    # is unverified, so those fields are left off both. llama.cpp uses its
-    # chat template flag instead.
+    # xAI rejects reasoning_effort on several models, so it is left off.
+    # Meta's Muse models always reason, privately, and the reasoning counts
+    # against max_tokens; see _meta_reasoning. llama.cpp uses its chat
+    # template flag instead.
     backend = _provider_backend()
     thinking = _reasoning_for(payload)
     if backend == "llamacpp":
         payload["chat_template_kwargs"] = {"enable_thinking": bool(thinking)}
-    elif backend in ("xai", "meta"):
+    elif backend == "meta":
+        _meta_reasoning(payload, thinking)
+    elif backend == "xai":
         payload.pop("reasoning_effort", None)
         payload.pop("reasoning", None)
     elif not thinking:
@@ -1349,6 +1352,30 @@ async def _build_payload(
         if backend == "openrouter":
             payload["reasoning"] = {"effort": "none", "exclude": True}
     return payload
+
+
+# Meta Model API (dev.meta.ai/docs/reasoning, read 2026-11-30): Muse Wonder,
+# Spark, and Ember always reason; the reasoning is private (never in the
+# response) and counts toward max_tokens. reasoning_effort is top level;
+# "none" returns HTTP 400 on those models, "minimal" is the shortest pass, and
+# the default on muse-wonder-1.0 is "max". Live 2026-11-30: every Meta reply
+# ended finish_reason=length with completion_tokens == max_tokens and no text.
+META_REASONING_ROOM = 256
+META_RETRY_ROOM = 1024
+_META_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+
+
+def _meta_reasoning(payload: dict, thinking: bool) -> None:
+    """Thinking off: the shortest reasoning pass. Room for it on top of the reply."""
+    payload.pop("reasoning", None)
+    if thinking:
+        payload.pop("reasoning_effort", None)
+    else:
+        payload["reasoning_effort"] = "minimal"
+    visible = int(payload.get("max_tokens") or 0)
+    if visible > 0 and "_visible" not in payload:
+        payload["_visible"] = visible
+        payload["max_tokens"] = visible + META_REASONING_ROOM
 
 
 def reasoning_enabled() -> bool:
@@ -1577,6 +1604,13 @@ def _after_http_ok(payload: dict, visible: int, stage: int, data: dict) -> int |
     """Retry once when the visible reply was lost to a thinking trace."""
     if stage != 0 or not _swallowed_answer(data):
         return None
+    if _provider_backend() == "meta":
+        # The private reasoning used the whole budget. Once more with the
+        # shortest reasoning pass and room for it on top of the reply.
+        payload["max_tokens"] = int(visible) + META_RETRY_ROOM
+        if not _reasoning_for(payload):
+            payload["reasoning_effort"] = "minimal"
+        return 1
     if _provider_backend() == "ollama":
         # Only a request that sent think can be asked again with it off.
         # A model that thinks inline without the field cannot be turned off.
@@ -1611,7 +1645,13 @@ def _request_body(payload: dict) -> dict:
             "response" + "Modalities",
         }
     }
-    if _provider_backend() in ("xai", "meta", "llamacpp"):
+    backend = _provider_backend()
+    if backend == "meta":
+        # Only a documented effort level goes out; never "none" (HTTP 400).
+        body.pop("reasoning", None)
+        if body.get("reasoning_effort") not in _META_EFFORTS:
+            body.pop("reasoning_effort", None)
+    elif backend in ("xai", "llamacpp"):
         body.pop("reasoning_effort", None)
         body.pop("reasoning", None)
     return body
@@ -1868,7 +1908,7 @@ def _sync_post(url: str, payload: dict, headers: dict, timeout: int = 45) -> dic
     missing = _no_model_result(payload)
     if missing:
         return missing
-    visible = int(payload.get("max_tokens") or 256)
+    visible = int(payload.get("_visible") or payload.get("max_tokens") or 256)
     stage = 0
     for _ in range(3):
         send_url, body = _ollama_request(url, payload)
