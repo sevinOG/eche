@@ -486,6 +486,8 @@ def read_resident_file(path, *, pid_alive) -> ResidentView:
         return ResidentView(True, ())
     if not alive:
         return ResidentView(False, ())
+    if not _same_process(pid, data.get("started")):
+        return ResidentView(False, ())  # the pid was reused: the writer is gone
     raw_models = data.get("models", [])
     if raw_models is None:
         raw_models = []
@@ -509,8 +511,13 @@ def read_resident_file(path, *, pid_alive) -> ResidentView:
     return ResidentView(False, tuple(models))
 
 
-def write_resident_file(path, *, app: str, pid: int, models, updated: float) -> None:
-    """Atomically write this process's advisory resident list. No secrets."""
+def write_resident_file(path, *, app: str, pid: int, models, updated: float,
+                        started: float | None = None) -> None:
+    """Atomically write this process's advisory resident list. No secrets.
+
+    ``started`` is the writer's process start time, so a reader can tell a
+    reused pid from the writer.
+    """
     payload = {
         "app": str(app or ""),
         "pid": int(pid),
@@ -524,11 +531,28 @@ def write_resident_file(path, *, app: str, pid: int, models, updated: float) -> 
         ],
         "updated": float(updated),
     }
+    if started is not None:
+        payload["started"] = float(started)
     text = json.dumps(payload, sort_keys=True)
     _atomic_write_text(path, text)
 
 
-def read_all_resident_files(paths, *, pid_alive, exclude_app: str | None = None) -> ResidentView:
+def _same_process(pid: int, started) -> bool:
+    """False only when the live pid provably started after the writer did."""
+    if started is None:
+        return True
+    try:
+        started = float(started)
+        import psutil
+
+        now = float(psutil.Process(int(pid)).create_time())
+    except Exception:
+        return True  # cannot tell: keep the claim (fail closed)
+    return abs(now - started) <= 2.0
+
+
+def read_all_resident_files(paths, *, pid_alive, exclude_app: str | None = None,
+                            exclude_pid: int | None = None) -> ResidentView:
     """Union of per-app resident files addressed by ``paths``.
 
     An absent path contributes nothing (a missing file is not corruption).
@@ -537,7 +561,10 @@ def read_all_resident_files(paths, *, pid_alive, exclude_app: str | None = None)
     the wrong shape, has negative bytes, is missing a pid, or whose pid
     liveness check raises makes the whole view unknown. Models already
     parsed from the good files are kept. ``exclude_app`` drops that app's
-    models (this process lists its own residents separately). Names ending
+    models; ``exclude_pid`` drops only that process's file (this process
+    lists its own residents separately). A per-process Eche file
+    (``gpu.resident.eche-<pid>.json``) whose pid is dead is skipped without
+    being read, so a crash cannot leave a claim or an "unknown". Names ending
     in ``.tmp`` are leftover atomic writes and are ignored. This does not
     scan a directory; :func:`read_resident_directory` does that.
     """
@@ -554,9 +581,28 @@ def read_all_resident_files(paths, *, pid_alive, exclude_app: str | None = None)
             continue
         if not present:
             continue
+        from core.gpu_lock import per_pid_of
+
+        file_pid = per_pid_of(path)
+        if file_pid is not None:
+            if exclude_pid is not None and file_pid == int(exclude_pid):
+                continue
+            try:
+                alive = bool(pid_alive(file_pid))
+            except Exception:
+                unknown = True
+                continue
+            if not alive:
+                continue  # its process exited or crashed: no claim, not corrupt
         view = read_resident_file(path, pid_alive=pid_alive)
         if view.unknown:
             unknown = True
+            continue
+        payload_pid = _payload_pid(path)
+        if file_pid is not None and payload_pid is not None and payload_pid != file_pid:
+            unknown = True  # a per-process file that names another pid is not trusted
+            continue
+        if exclude_pid is not None and payload_pid == int(exclude_pid):
             continue
         if exclude_app is not None and _payload_app(path) == exclude_app:
             continue
@@ -564,7 +610,8 @@ def read_all_resident_files(paths, *, pid_alive, exclude_app: str | None = None)
     return ResidentView(unknown, tuple(models))
 
 
-def read_resident_directory(*, pid_alive, exclude_app: str | None = None) -> ResidentView:
+def read_resident_directory(*, pid_alive, exclude_app: str | None = None,
+                            exclude_pid: int | None = None) -> ResidentView:
     """Union every ``gpu.resident.*.json`` beside the lock file.
 
     A directory-listing error is unknown, not an empty card. Tests pass a
@@ -576,7 +623,17 @@ def read_resident_directory(*, pid_alive, exclude_app: str | None = None) -> Res
         paths = resident_json_paths()
     except OSError:
         return ResidentView(True, ())
-    return read_all_resident_files(paths, pid_alive=pid_alive, exclude_app=exclude_app)
+    return read_all_resident_files(paths, pid_alive=pid_alive, exclude_app=exclude_app,
+                                   exclude_pid=exclude_pid)
+
+
+def _payload_pid(path) -> int | None:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return int(data["pid"])
+    except Exception:
+        return None
 
 
 def _payload_app(path) -> str | None:
