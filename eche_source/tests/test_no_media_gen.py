@@ -111,6 +111,7 @@ _GROK_SEARCH = ROOT / "core" / "search_grok.py"
 _ENDPOINT_NEEDLE_OK = {
     _WEB_SEARCH: {"generativelanguage.googleapis.com"},
     _GROK_SEARCH: {"api.x.ai"},
+    ROOT / "core" / "providers" / "registry.py": {"api.x.ai"},
 }
 # The minors matcher still recognizes a leftover "?asset …" prompt. That is
 # not a generation client.

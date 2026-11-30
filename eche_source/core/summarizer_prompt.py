@@ -312,8 +312,9 @@ def get_summarizer_model() -> str:
     reads the same from one update to the next.
     Order: SUMMARIZER_MODEL / settings → DEFAULT_SUMMARIZER_MODEL.
     A router id (openrouter/auto) and deprecated Groq ids are skipped. The
-    chat model is not used, except on the local Ollama provider where the
-    default id does not exist (and only when it is not a router).
+    chat model is not used, except on Ollama, llama.cpp, xAI, and Meta,
+    where the default id is a Groq model and does not exist (and only when
+    the chat id is not a router).
     """
     raw = (os.getenv("SUMMARIZER_MODEL") or "").strip()
     if not raw:
@@ -327,7 +328,7 @@ def get_summarizer_model() -> str:
         chosen = raw
     else:
         chosen = DEFAULT_SUMMARIZER_MODEL
-        if _backend() == "ollama":
+        if _backend() in ("ollama", "llamacpp", "xai", "meta"):
             chat = (os.getenv("GROQ_MODEL") or "").strip()
             if chat and not _is_deprecated_model(chat) and not is_router_model(chat):
                 chosen = chat

@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 import sys
 
-from PyQt6.QtCore import Qt, QUrl, QTimer, QProcess
+from PyQt6.QtCore import Qt, QUrl, QTimer, QProcess, QThread, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QWidget,
@@ -53,7 +53,21 @@ _REASONING_KEYS = {
     "cloud": "reasoning_cloud",
     "openrouter": "reasoning_openrouter",
     "ollama": "reasoning_ollama",
+    "xai": "reasoning_cloud",
+    "meta": "reasoning_cloud",
+    "llamacpp": "reasoning_ollama",
 }
+_PROVIDER_IDS = ("cloud", "openrouter", "xai", "meta", "llamacpp", "ollama")
+_MODEL_SLOT = {
+    "cloud": "groq",
+    "openrouter": "openrouter",
+    "xai": "xai",
+    "meta": "meta",
+}
+_PLACEHOLDER_MODELS = (
+    "No local models found.",
+    "No GGUF models found. Add a folder in Settings -> Local runtime",
+)
 _OLLAMA_PLACEHOLDER_PREFIXES = ("Fetching", "Ollama not", "No local")
 
 try:
@@ -70,6 +84,34 @@ except Exception:
 
     def package_root():
         return PROJECT_ROOT
+
+
+class ProviderModelWorker(QThread):
+    """Fetch /models off the UI thread. The signal carries ids and a plain error."""
+
+    done = pyqtSignal(str, list, str)
+
+    def __init__(self, slot_id: str, key: str):
+        super().__init__()
+        self._slot_id = slot_id
+        self._key = key
+
+    def run(self) -> None:
+        import requests
+        from core.providers.registry import models_for
+
+        session = requests.Session()
+        session.trust_env = False
+        try:
+            view = models_for(self._slot_id, self._key, session, refresh=True)
+        except Exception:
+            self.done.emit(self._slot_id, [], "The model list could not be fetched. Try again.")
+            return
+        models = [str(item) for item in (view.get("models") or []) if isinstance(item, str)]
+        error = str(view.get("error") or "")
+        if not (self._key or "").strip() and not error:
+            error = "Add a key, then refresh the list."
+        self.done.emit(self._slot_id, models, error)
 
 
 def load_settings():
@@ -132,6 +174,13 @@ class SettingsWindow(QWidget):
         self._cloud_only: list = []
         self._ollama_only: list = []
         self._openrouter_only: list = []
+        self._xai_only: list = []
+        self._meta_only: list = []
+        self._llamacpp_only: list = []
+        self._model_worker = None
+        self._model_combos: dict[str, QComboBox] = {}
+        self._model_errors: dict[str, QLabel] = {}
+        self._refresh_buttons: list = []
         self._pending_ollama_model = _OLLAMA_DEFAULT
         self._ollama_process: QProcess | None = None
         self._reasoning_flags = {name: False for name in _REASONING_KEYS}
@@ -267,6 +316,9 @@ class SettingsWindow(QWidget):
         self._cloud_only = []
         self._ollama_only = []
         self._openrouter_only = []
+        self._xai_only = []
+        self._meta_only = []
+        self._llamacpp_only = []
 
         be_block = QVBoxLayout()
         be_block.setSpacing(8)
@@ -278,8 +330,8 @@ class SettingsWindow(QWidget):
         be_top.addWidget(self._info_button("provider_backend"))
         be_block.addLayout(be_top)
         be_hint = QLabel(
-            "Groq is the default cloud. OpenRouter uses its own key and model id. "
-            "Ollama runs on this PC. Only fields for the selected mode are shown."
+            "Groq is the default cloud. OpenRouter, xAI, and Meta each keep a key and a model. "
+            "llama.cpp and Ollama run on this PC. Only fields for the selected mode are shown."
         )
         be_hint.setObjectName("FieldHint")
         be_hint.setWordWrap(True)
@@ -288,6 +340,9 @@ class SettingsWindow(QWidget):
         self.provider_combo.setMinimumHeight(34)
         self.provider_combo.addItem("Cloud — Groq (default)", "cloud")
         self.provider_combo.addItem("OpenRouter", "openrouter")
+        self.provider_combo.addItem("xAI", "xai")
+        self.provider_combo.addItem("Meta", "meta")
+        self.provider_combo.addItem("llama.cpp", "llamacpp")
         self.provider_combo.addItem("Local — Ollama", "ollama")
         self.provider_combo.currentIndexChanged.connect(self._on_provider_backend_changed)
         be_block.addWidget(self.provider_combo)
@@ -306,18 +361,15 @@ class SettingsWindow(QWidget):
         self._cloud_only.append(api_wrap)
         body.addWidget(api_wrap)
 
-        # Cloud-only: model text
-        model_inner = QVBoxLayout()
-        model_inner.setContentsMargins(0, 0, 0, 0)
-        model_inner.addLayout(self._field_block(
+        cloud_models = self._install_model_combo(
             "Model ID (Cloud)",
-            f"Default: {_CLOUD_DEFAULT}",
-            secret=False, key="cloud_model", help_key="groq_model",
-        ))
-        model_wrap = QWidget()
-        model_wrap.setLayout(model_inner)
-        self._cloud_only.append(model_wrap)
-        body.addWidget(model_wrap)
+            f"Default: {_CLOUD_DEFAULT}. Type an id or refresh the list.",
+            "cloud_model",
+            "groq",
+            "groq_model",
+        )
+        self._cloud_only.append(cloud_models)
+        body.addWidget(cloud_models)
 
         # Ollama-only
         ol_wrap = QWidget()
@@ -356,10 +408,12 @@ class SettingsWindow(QWidget):
             "From openrouter.ai/keys — stored separately from the Groq key",
             secret=True, key="openrouter_api_key", help_key="openrouter_api_key",
         ))
-        or_l.addLayout(self._field_block(
+        or_l.addWidget(self._install_model_combo(
             "Model ID (OpenRouter)",
-            f"Default: {_OPENROUTER_DEFAULT}. Paste any author/slug from the models page.",
-            secret=False, key="openrouter_model", help_key="openrouter_model",
+            f"Default: {_OPENROUTER_DEFAULT}. Type an id or refresh the list.",
+            "openrouter_model",
+            "openrouter",
+            "openrouter_model",
         ))
         or_links = QHBoxLayout()
         or_links.setSpacing(8)
@@ -375,6 +429,69 @@ class SettingsWindow(QWidget):
         or_l.addLayout(or_links)
         self._openrouter_only.append(or_wrap)
         body.addWidget(or_wrap)
+
+        xai_wrap = QWidget()
+        xai_l = QVBoxLayout(xai_wrap)
+        xai_l.setContentsMargins(0, 0, 0, 0)
+        xai_l.setSpacing(8)
+        xai_note = QLabel("Chat uses your Imagine xAI key. Add that key on the Imagine card.")
+        xai_note.setObjectName("FieldHint")
+        xai_note.setWordWrap(True)
+        xai_l.addWidget(xai_note)
+        xai_l.addWidget(self._install_model_combo(
+            "Model ID (xAI)",
+            "Leave blank until you pick one. Refresh fills the list.",
+            "xai_model",
+            "xai",
+            "provider_backend",
+        ))
+        self._xai_only.append(xai_wrap)
+        body.addWidget(xai_wrap)
+
+        meta_wrap = QWidget()
+        meta_l = QVBoxLayout(meta_wrap)
+        meta_l.setContentsMargins(0, 0, 0, 0)
+        meta_l.setSpacing(12)
+        meta_l.addLayout(self._field_block(
+            "Meta API Key",
+            "Paste the Meta key. It is stored separately from the Groq key.",
+            secret=True, key="meta_api_key", help_key="provider_backend",
+        ))
+        meta_l.addWidget(self._install_model_combo(
+            "Model ID (Meta)",
+            "Leave blank until you pick one. Refresh fills the list.",
+            "meta_model",
+            "meta",
+            "provider_backend",
+        ))
+        self._meta_only.append(meta_wrap)
+        body.addWidget(meta_wrap)
+
+        lc_wrap = QWidget()
+        lc_l = QVBoxLayout(lc_wrap)
+        lc_l.setContentsMargins(0, 0, 0, 0)
+        lc_l.setSpacing(8)
+        lc_top = QHBoxLayout()
+        lc_lab = QLabel("llama.cpp model")
+        lc_lab.setObjectName("FieldLabel")
+        lc_top.addWidget(lc_lab)
+        lc_top.addStretch()
+        lc_top.addWidget(self._info_button("provider_backend"))
+        lc_l.addLayout(lc_top)
+        lc_hint = QLabel("GGUF models already on this PC. No cloud key.")
+        lc_hint.setObjectName("FieldHint")
+        lc_hint.setWordWrap(True)
+        lc_l.addWidget(lc_hint)
+        self.llamacpp_model_combo = QComboBox()
+        self.llamacpp_model_combo.setEditable(True)
+        self.llamacpp_model_combo.setMinimumHeight(34)
+        lc_line = self.llamacpp_model_combo.lineEdit()
+        lc_line.setPlaceholderText("No local models found.")
+        lc_line.setClearButtonEnabled(True)
+        self._public_edits["llamacpp_model"] = lc_line
+        lc_l.addWidget(self.llamacpp_model_combo)
+        self._llamacpp_only.append(lc_wrap)
+        body.addWidget(lc_wrap)
 
         prov_row = QHBoxLayout()
         prov_row.setSpacing(6)
@@ -464,7 +581,7 @@ class SettingsWindow(QWidget):
 
         layout.addWidget(self._card(
             "Provider & model",
-            "Provider = who runs the SI. Groq, OpenRouter, and Ollama each keep their own fields.",
+            "Provider = who runs the SI. Groq, OpenRouter, xAI, Meta, llama.cpp, and Ollama each keep their own fields.",
             body,
         ))
         token_body = QVBoxLayout()
@@ -1537,16 +1654,184 @@ class SettingsWindow(QWidget):
             return default
         return clamp_completion_tokens(raw, default)
 
+    def _install_model_combo(self, label: str, hint: str, key: str, slot_id: str, help_key: str) -> QWidget:
+        """Editable model combo. The line edit stays in _public_edits."""
+        wrap = QWidget()
+        lay = QVBoxLayout(wrap)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        top = QHBoxLayout()
+        lab = QLabel(label)
+        lab.setObjectName("FieldLabel")
+        top.addWidget(lab)
+        top.addStretch()
+        if help_key in FIELD_HELP:
+            top.addWidget(self._info_button(help_key))
+        lay.addLayout(top)
+        if hint:
+            hint_label = QLabel(hint)
+            hint_label.setObjectName("FieldHint")
+            hint_label.setWordWrap(True)
+            lay.addWidget(hint_label)
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setMinimumHeight(34)
+        line = combo.lineEdit()
+        line.setClearButtonEnabled(True)
+        self._public_edits[key] = line
+        self._model_combos[slot_id] = combo
+        lay.addWidget(combo)
+        error = QLabel("")
+        error.setObjectName("FieldHint")
+        error.setWordWrap(True)
+        error.hide()
+        self._model_errors[slot_id] = error
+        lay.addWidget(error)
+        button = QPushButton("Refresh models")
+        button.setObjectName("ghost")
+        button.setMinimumHeight(34)
+        button.setProperty("slot_id", slot_id)
+        button.clicked.connect(self._refresh_provider_models)
+        self._refresh_buttons.append(button)
+        lay.addWidget(button)
+        return wrap
+
+    def _model_text(self, key: str) -> str:
+        edit = self._public_edits.get(key)
+        text = edit.text().strip() if edit is not None else ""
+        if text in _PLACEHOLDER_MODELS or text.startswith("No local models"):
+            return ""
+        return text
+
+    def _scrub_ui(self, text: str) -> str:
+        raw = str(text or "")
+        for edit in self._secret_edits.values():
+            secret = edit.text().strip()
+            if secret and len(secret) >= 8 and secret in raw:
+                raw = raw.replace(secret, "")
+        return raw.strip()
+
+    def _apply_model_list(self, slot_id: str, models: list, error: str) -> None:
+        combo = self._model_combos.get(slot_id)
+        if combo is None:
+            return
+        current = combo.currentText().strip()
+        if current in _PLACEHOLDER_MODELS:
+            current = ""
+        combo.blockSignals(True)
+        combo.clear()
+        for model in models:
+            combo.addItem(str(model), str(model))
+        if current:
+            idx = combo.findText(current)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            else:
+                combo.setEditText(current)
+        combo.blockSignals(False)
+        label = self._model_errors.get(slot_id)
+        if label is not None:
+            shown = self._scrub_ui(error)
+            label.setText(shown)
+            label.setVisible(bool(shown))
+
+    def _fill_cached_models(self, slot_id: str) -> None:
+        try:
+            from core.providers.registry import models_for
+            view = models_for(slot_id, "", None, refresh=False)
+            models = list(view.get("models") or [])
+        except Exception:
+            models = []
+        self._apply_model_list(slot_id, models, "")
+
+    def _fill_llamacpp_models(self) -> None:
+        combo = getattr(self, "llamacpp_model_combo", None)
+        if combo is None:
+            return
+        try:
+            from core.providers.llamacpp import list_models
+            names = list_models()
+        except Exception:
+            names = []
+        current = combo.currentText().strip()
+        if current in _PLACEHOLDER_MODELS:
+            current = ""
+        combo.blockSignals(True)
+        combo.clear()
+        for name in names:
+            combo.addItem(name, name)
+        if current:
+            idx = combo.findText(current)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            else:
+                combo.setEditText(current)
+        line = combo.lineEdit()
+        if line is not None and not names and not (line.text() or "").strip():
+            line.setPlaceholderText("No local models found.")
+        combo.blockSignals(False)
+
+    def _typed_slot_key(self, slot_id: str) -> str:
+        field = {"groq": "inf_api_key", "openrouter": "openrouter_api_key", "meta": "meta_api_key"}.get(slot_id, "")
+        typed = ""
+        if field:
+            edit = self._secret_edits.get(field)
+            if edit is not None:
+                typed = edit.text().strip()
+        if typed:
+            return typed
+        from core.providers.registry import key_for
+        return key_for("groq" if slot_id == "groq" else slot_id)
+
+    def _refresh_provider_models(self) -> None:
+        """Start a worker. This slot does not fetch on the UI thread."""
+        running = getattr(self, "_model_worker", None)
+        if running is not None and running.isRunning():
+            return
+        button = self.sender()
+        slot_id = ""
+        if button is not None:
+            slot_id = str(button.property("slot_id") or "")
+            button.setEnabled(False)
+        if not slot_id:
+            return
+        key = self._typed_slot_key(slot_id)
+        worker = ProviderModelWorker(slot_id, key)
+        worker.done.connect(self._on_provider_models)
+        self._model_worker = worker
+        worker.start()
+
+    def _on_provider_models(self, slot_id: str, models: list, error: str) -> None:
+        for button in self._refresh_buttons:
+            button.setEnabled(True)
+        self._apply_model_list(str(slot_id or ""), list(models or []), str(error or ""))
+
+    def _share_reasoning(self, backend: str) -> None:
+        key = _REASONING_KEYS.get(backend, "")
+        flag = bool(self._reasoning_flags.get(backend))
+        for name, stored in _REASONING_KEYS.items():
+            if stored == key:
+                self._reasoning_flags[name] = flag
+
     def _apply_provider_ui(self):
         if not hasattr(self, "provider_combo"):
             return
         backend = self.provider_combo.currentData() or "cloud"
-        for w in self._cloud_only:
-            w.setVisible(backend == "cloud")
-        for w in self._ollama_only:
-            w.setVisible(backend == "ollama")
-        for w in self._openrouter_only:
-            w.setVisible(backend == "openrouter")
+        groups = (
+            (self._cloud_only, "cloud"),
+            (self._ollama_only, "ollama"),
+            (self._openrouter_only, "openrouter"),
+            (getattr(self, "_xai_only", []), "xai"),
+            (getattr(self, "_meta_only", []), "meta"),
+            (getattr(self, "_llamacpp_only", []), "llamacpp"),
+        )
+        for widgets, name in groups:
+            for widget in widgets:
+                widget.setVisible(backend == name)
+        for slot_id in _MODEL_SLOT.values():
+            self._fill_cached_models(slot_id)
+        if backend == "llamacpp":
+            self._fill_llamacpp_models()
         if backend == "ollama":
             self._refresh_ollama_models()
         self._sync_reasoning_box()
@@ -1598,7 +1883,9 @@ class SettingsWindow(QWidget):
             self._reasoning_models.pop(tag, None)
 
     def _on_reasoning_toggled(self, checked: bool) -> None:
-        self._reasoning_flags[self._selected_backend()] = bool(checked)
+        backend = self._selected_backend()
+        self._reasoning_flags[backend] = bool(checked)
+        self._share_reasoning(backend)
 
     def _on_provider_backend_changed(self, _index: int = 0):
         self._apply_provider_ui()
@@ -1638,7 +1925,7 @@ class SettingsWindow(QWidget):
 
         if hasattr(self, "provider_combo"):
             backend = (self.data.get("provider_backend") or "cloud").strip().lower()
-            if backend not in ("cloud", "ollama", "openrouter"):
+            if backend not in _PROVIDER_IDS:
                 backend = "cloud"
             idx = self.provider_combo.findData(backend)
             self.provider_combo.blockSignals(True)
@@ -1856,7 +2143,10 @@ class SettingsWindow(QWidget):
         for key, edit in self._secret_edits.items():
             payload[key] = edit.text().strip()
         for key, edit in self._public_edits.items():
-            if key in ("cloud_model", "groq_model", "ollama_model", "openrouter_model"):
+            if key in (
+                "cloud_model", "groq_model", "ollama_model", "openrouter_model",
+                "xai_model", "meta_model", "llamacpp_model",
+            ):
                 continue
             payload[key] = edit.text().strip()
 
@@ -1893,18 +2183,30 @@ class SettingsWindow(QWidget):
             if typed:
                 openrouter_m = typed
         payload["openrouter_model"] = openrouter_m or _OPENROUTER_DEFAULT
+        payload["xai_model"] = self._model_text("xai_model")
+        payload["meta_model"] = self._model_text("meta_model")
+        payload["llamacpp_model"] = self._model_text("llamacpp_model")
 
         try:
             from core.media_scan import reject_image_model
             payload["cloud_model"] = reject_image_model(payload["cloud_model"], _CLOUD_DEFAULT)
             payload["ollama_model"] = reject_image_model(payload["ollama_model"], _OLLAMA_DEFAULT)
             payload["openrouter_model"] = reject_image_model(payload["openrouter_model"], _OPENROUTER_DEFAULT)
+            payload["xai_model"] = reject_image_model(payload["xai_model"], "")
+            payload["meta_model"] = reject_image_model(payload["meta_model"], "")
+            payload["llamacpp_model"] = reject_image_model(payload["llamacpp_model"], "")
         except Exception:
             pass
         if backend == "ollama":
             payload["groq_model"] = payload["ollama_model"]
         elif backend == "openrouter":
             payload["groq_model"] = payload["openrouter_model"]
+        elif backend == "xai":
+            payload["groq_model"] = payload.get("xai_model") or ""
+        elif backend == "meta":
+            payload["groq_model"] = payload.get("meta_model") or ""
+        elif backend == "llamacpp":
+            payload["groq_model"] = payload.get("llamacpp_model") or ""
         else:
             payload["groq_model"] = payload["cloud_model"]
 
@@ -1965,7 +2267,9 @@ class SettingsWindow(QWidget):
             ):
                 payload[key] = str(self.data.get(key) or "").strip()
         if hasattr(self, "reasoning_box"):
-            self._reasoning_flags[self._selected_backend()] = self.reasoning_box.isChecked()
+            selected = self._selected_backend()
+            self._reasoning_flags[selected] = self.reasoning_box.isChecked()
+            self._share_reasoning(selected)
             for name, key in _REASONING_KEYS.items():
                 payload[key] = "1" if self._reasoning_flags.get(name) else "0"
         else:
