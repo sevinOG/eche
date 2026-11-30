@@ -2681,6 +2681,47 @@ def tool_schema_tokens(tools: list | None) -> int:
     return est_tokens(text)
 
 
+def turn_room_tokens(
+    *,
+    tools: list | None = None,
+    extra_system: str | None = None,
+    include_tool_note: bool = True,
+    concise: bool = True,
+    job: str | None = None,
+    reply_tokens: int | None = None,
+) -> int:
+    """Tokens left for the user turn, the same way chat_messages counts them."""
+    from core.ctx_budget import current_budget, overhead_tokens
+
+    system_prompt = _format_system_prompt(
+        "",
+        job=_job_name(job, concise),
+        tools=tools if tools and include_tool_note else None,
+        extra=extra_system or "",
+        voice=None,
+    )
+    fixed = overhead_tokens(system_prompt) + tool_schema_tokens(tools)
+    return current_budget(fixed_tokens=fixed, reply_tokens=reply_tokens).available_tokens
+
+
+async def condense_turn_prompt(prompt: str, **room_args) -> str:
+    """The prompt, with memory sections condensed when it does not fit. Never raises."""
+    from core.ctx_budget import est_tokens
+
+    try:
+        room = turn_room_tokens(**room_args)
+        if est_tokens(prompt) <= room:
+            return prompt
+        from core.ctx_condense import condense_to_fit
+
+        return await condense_to_fit(prompt, available_tokens=room)
+    except Exception as exc:
+        from core.debuglog import dprint
+
+        dprint(f"[ctx] condense skipped: {type(exc).__name__}")
+        return prompt
+
+
 def chat_messages(
     prompt: str,
     *,
@@ -2929,6 +2970,11 @@ async def _call_groq_turn(
     from core.ctx_budget import clamp_reply_tokens
 
     max_completion_tokens = clamp_reply_tokens(max_completion_tokens)
+    # Memory larger than the window is condensed by the summarizer, not cut.
+    prompt = await condense_turn_prompt(
+        prompt, tools=tools, extra_system=extra_system, include_tool_note=include_tool_note,
+        concise=concise, job=job, reply_tokens=max_completion_tokens,
+    )
     # user_id stays so callers do not change. The pins are already on the user turn.
     messages = chat_messages(
         prompt,
@@ -3039,6 +3085,19 @@ async def _call_groq_turn(
             payload.pop("tool_choice", None)
             data = await _ollama_post(url, payload, _headers(), 90)
 
+        if isinstance(data, dict) and "error" in data and _is_overflow_reply(data["error"]):
+            # The estimate was short (tokens are guessed from characters). Ask
+            # once more as if the window were a quarter smaller: memory is
+            # condensed again under that cap. The server and Settings stay as
+            # they are.
+            retry = await _overflow_retry(
+                prompt, model, url, max_completion_tokens,
+                tools=tools, extra_system=extra_system, images=images,
+                include_tool_note=include_tool_note, concise=concise, job=job,
+            )
+            if retry is not None:
+                payload, data = retry
+
         if isinstance(data, dict) and "error" in data:
             error_msg = _error_text(data["error"])
             if is_quota_error(error_msg):
@@ -3118,6 +3177,71 @@ async def _call_groq_turn(
     if await _output_blocked(reply, thoughts, tool_calls=calls):
         return ModelTurn(REFUSAL, "", [], False)
     return ModelTurn(reply, thoughts, calls, quota, cut)
+
+
+OVERFLOW_RETRY_SHARE = 0.75
+
+
+def _is_overflow_reply(error) -> bool:
+    from core.ctx_budget import is_overflow_error
+
+    text = _error_text(error) if not isinstance(error, str) else error
+    return is_overflow_error(text) or "chat context too small" in (text or "").lower()
+
+
+async def _overflow_retry(
+    prompt: str,
+    model: str,
+    url: str,
+    visible: int,
+    *,
+    tools=None,
+    extra_system=None,
+    images=None,
+    include_tool_note: bool = True,
+    concise: bool = True,
+    job=None,
+):
+    """One more call after a context overflow, budgeted for 75% of the window.
+
+    Returns (payload, data), or None when it could not be built.
+    """
+    from core import ctx_budget
+    from core.safety import MinorsBlocked
+
+    window = ctx_budget.chat_ctx()
+    token = ctx_budget._ctx_override.set(max(ctx_budget.CTX_MIN // 2, int(window * OVERFLOW_RETRY_SHARE)))
+    try:
+        reply = ctx_budget.clamp_reply_tokens(visible)
+        smaller = await condense_turn_prompt(
+            prompt, tools=tools, extra_system=extra_system, include_tool_note=include_tool_note,
+            concise=concise, job=job, reply_tokens=reply,
+        )
+        messages = chat_messages(
+            smaller, memory_block="", tools=tools, extra_system=extra_system,
+            include_tool_note=include_tool_note, concise=concise, job=job, images=images,
+            reply_tokens=reply,
+        )
+        try:
+            payload = await _build_payload(messages, model, max_tokens=reply, temperature=0.7)
+        except MinorsBlocked:
+            return None
+    finally:
+        ctx_budget._ctx_override.reset(token)
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    try:
+        from core.gui_bridge import log as gui_log
+
+        gui_log(f"Prompt was too big for the {window}-token context; condensed and asked again", channel="chat")
+    except Exception:
+        pass
+    try:
+        data = await _ollama_post(url, payload, _headers(), 90)
+    except Exception:
+        return None
+    return payload, data
 
 
 # Extra tokens for the Discord channel retry after a trace-only reply.
