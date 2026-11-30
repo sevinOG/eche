@@ -525,8 +525,15 @@ class Eche(commands.Bot):
         except Exception as e:
             print(f">>> app command error hook skipped: {e}")
         try:
+            import asyncio
+
             from core.classifier import warn_if_unconfigured
-            warn_if_unconfigured()
+
+            # It asks Ollama whether the backup model is pulled. With Ollama
+            # not running, Windows takes ~2 s to refuse the loopback connect,
+            # which stalled the loop at every start (loop_stall.txt,
+            # 2026-11-30). Same check, same order, on a worker thread.
+            await asyncio.to_thread(warn_if_unconfigured)
         except Exception as e:
             print(f">>> classifier startup check skipped: {e}")
 

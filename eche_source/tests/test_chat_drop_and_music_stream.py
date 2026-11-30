@@ -51,9 +51,10 @@ class TrimAndRepairTests(unittest.TestCase):
         self.assertEqual(C.trim_cut_text("   ...  "), "")
 
     def test_repair_tokens(self):
-        self.assertEqual(C.repair_tokens(64), 160)
-        self.assertEqual(C.repair_tokens(120), 240)
-        self.assertEqual(C.repair_tokens(None), 160)
+        # 2026-11-30: twice an 80 cap was still all reasoning; the repair gets cap + 1024.
+        self.assertEqual(C.repair_tokens(64), 64 + C.REPAIR_ROOM)
+        self.assertEqual(C.repair_tokens(120), 120 + C.REPAIR_ROOM)
+        self.assertEqual(C.repair_tokens(None), C.REPAIR_ROOM)
 
     def _settle(self, turn, repaired=None, *, raises=False, cap=64):
         if raises:
@@ -67,11 +68,11 @@ class TrimAndRepairTests(unittest.TestCase):
     def test_repair_call_gets_the_bigger_cap(self):
         turn = ModelTurn("so the thing about that is", "", [], False, True)
         out, model = self._settle(turn, ModelTurn("Short and done.", "", [], False, False))
-        self.assertEqual(model.await_args.kwargs["max_completion_tokens"], 160)
+        self.assertEqual(model.await_args.kwargs["max_completion_tokens"], 64 + C.REPAIR_ROOM)
         self.assertEqual(out.reply, "Short and done.")
         _out, model = self._settle(ModelTurn("cut here and", "", [], False, True),
                                    ModelTurn("Done.", "", [], False, False), cap=100)
-        self.assertEqual(model.await_args.kwargs["max_completion_tokens"], 200)
+        self.assertEqual(model.await_args.kwargs["max_completion_tokens"], 100 + C.REPAIR_ROOM)
 
     def test_still_cut_repair_falls_back_to_trimmed_original(self):
         turn = ModelTurn("honestly the vibe tonight is kind of immacul", "", [], False, True)

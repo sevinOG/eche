@@ -1624,6 +1624,9 @@ def _after_http_ok(payload: dict, visible: int, stage: int, data: dict) -> int |
         if _provider_backend() != "openrouter":
             return None
         _quiet_reasoning(payload)
+        # Some models reason even when asked not to, and OpenRouter bills
+        # that against max_tokens (live 2026-11-30: 80/80, then 160/160).
+        payload["max_tokens"] = max(int(payload.get("max_tokens") or 0), int(visible) + 1024)
         return 1
     if _provider_backend() == "openrouter":
         _relax_reasoning(payload, visible)
@@ -2012,7 +2015,7 @@ async def _async_post(url: str, payload: dict, headers: dict, timeout: int = 45)
     if _provider_backend() == "llamacpp":
         from core.providers.llamacpp import post as _llamacpp_post
         return await _llamacpp_post(payload, timeout)
-    visible = int(payload.get("max_tokens") or 256)
+    visible = int(payload.get("_visible") or payload.get("max_tokens") or 256)
     stage = 0
     if _provider_backend() == "ollama":
         # Chat, checkers' sibling path, and the episodic summary must not
@@ -3010,6 +3013,10 @@ async def _call_groq_turn(
     from core.ctx_budget import clamp_reply_tokens
 
     max_completion_tokens = clamp_reply_tokens(max_completion_tokens)
+    visible_tokens = max_completion_tokens
+    max_completion_tokens = _first_call_tokens(
+        max_completion_tokens, local_chat=local_chat, backend=_provider_backend(),
+    )
     # Memory larger than the window is condensed by the summarizer, not cut.
     prompt = await condense_turn_prompt(
         prompt, tools=tools, extra_system=extra_system, include_tool_note=include_tool_note,
@@ -3105,6 +3112,13 @@ async def _call_groq_turn(
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        if backend in CLOUD_REPLY_BACKENDS and max_completion_tokens > visible_tokens:
+            payload["_visible"] = visible_tokens
+            if backend == "openrouter" and _reasoning_for(payload) and "reasoning" not in payload:
+                # Discord never shows the trace: keep it short and out of the reply.
+                payload["reasoning"] = {"effort": "low", "exclude": True}
+        if backend == "llamacpp" and not _reasoning_for(payload) and _thinks_anyway(model):
+            _prefill_no_think(payload)
         if _messages_have_images(payload.get("messages")) and _ollama_lacks_vision(
             url, str(payload.get("model") or "")
         ):
@@ -3173,15 +3187,17 @@ async def _call_groq_turn(
             # a bigger budget. Discord never shows a trace, so the channel
             # retries even when thinking is on in Settings, and gets extra room
             # because its own cap is tiny.
+            if not _reasoning_for(payload) or payload.get("_prefilled"):
+                _note_thinks_anyway(model)  # thinking was asked off and it thought anyway
             retry = await _trace_only_retry(
-                prompt, model, url, max_completion_tokens,
+                prompt, model, url, visible_tokens,
                 tools=tools, extra_system=extra_system, images=images,
                 include_tool_note=include_tool_note, concise=concise, job=job,
                 flatten=bool(images) and not _messages_have_images(payload.get("messages")),
                 room=0 if local_chat else CHANNEL_TRACE_RETRY_ROOM,
             )
             if not local_chat:
-                _note_channel_trace_retry(max_completion_tokens, retry)
+                _note_channel_trace_retry(visible_tokens, retry)
             if retry is not None:
                 retry_msg, retry_reason = retry
                 retry_raw = _message_text(retry_msg)
@@ -3214,6 +3230,11 @@ async def _call_groq_turn(
     if quota:
         calls = []
     cut = reply_was_cut(reason) and not calls and not quota
+    if not local_chat and not calls and not quota and max_completion_tokens > visible_tokens:
+        # The API had headroom; the channel target is still the visible cap.
+        fitted = fit_channel_length(reply, visible_tokens)
+        if fitted != reply:
+            reply, cut = fitted, False
     if await _output_blocked(reply, thoughts, tool_calls=calls):
         return ModelTurn(REFUSAL, "", [], False)
     return ModelTurn(reply, thoughts, calls, quota, cut)
@@ -3284,12 +3305,104 @@ async def _overflow_retry(
     return payload, data
 
 
+# llama.cpp models whose chat template ignores enable_thinking=false (live
+# 2026-11-30: Inkling-2-Mini and the Qwen3.8 27B GGUF thought for the whole
+# 80-, 592- and 616-token budgets with thinking off). Learned per alias on
+# the first trace-only reply; after that every thinking-off call to that
+# alias closes the think block up front instead of wasting a call.
+_THINKS_ANYWAY: set[str] = set()
+NO_THINK_PREFILL = "<think>\n\n</think>\n\n"
+
+
+def _thinks_anyway(model: str) -> bool:
+    return str(model or "").strip().lower() in _THINKS_ANYWAY
+
+
+def _note_thinks_anyway(model: str) -> None:
+    key = str(model or "").strip().lower()
+    if key and key not in _THINKS_ANYWAY:
+        _THINKS_ANYWAY.add(key)
+        try:
+            from core.gui_bridge import log as gui_log
+
+            gui_log(f"{model} keeps thinking with thinking off; its replies now start after an empty "
+                    "think block", channel="chat")
+        except Exception:
+            pass
+
+
+def _prefill_no_think(payload: dict) -> None:
+    """llama.cpp: end the prompt with a closed, empty think block.
+
+    The model continues after </think>, so the whole budget goes to the
+    visible reply even when its template ignores enable_thinking. llama.cpp
+    refuses an assistant prefill while thinking is on, so thinking is off.
+    """
+    messages = list(payload.get("messages") or [])
+    if messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "assistant" \
+            and messages[-1].get("content") == NO_THINK_PREFILL:
+        return
+    messages.append({"role": "assistant", "content": NO_THINK_PREFILL})
+    payload["messages"] = messages
+    payload["chat_template_kwargs"] = {"enable_thinking": False}
+    payload["_prefilled"] = True
+
+
+# Cloud backends whose models may reason and bill the reasoning against
+# max_tokens. The visible target stays the channel cap (prompt and trim);
+# the API gets headroom so a short reasoning pass cannot eat the reply.
+CLOUD_REPLY_BACKENDS = frozenset({"cloud", "openrouter", "xai", "meta"})
+CLOUD_REPLY_HEADROOM = 512
+
+
+def _first_call_tokens(visible: int, *, local_chat: bool, backend: str) -> int:
+    """API max_tokens for one reply whose visible target is `visible`.
+
+    Discord on llama.cpp with thinking on in Settings: room for the trace
+    too; an 80-token cap is all trace. Cloud backends: headroom for reasoning
+    (live 2026-11-30: OpenRouter models stopped at 80/80 and 160/160 with no
+    text). Desktop chat already has a big budget. Still never more than a
+    quarter of the window, and never less than the visible target.
+    """
+    visible = int(visible)
+    if local_chat:
+        return visible
+    from core.ctx_budget import clamp_reply_tokens
+
+    if backend in CLOUD_REPLY_BACKENDS:
+        want = max(visible * 4, visible + CLOUD_REPLY_HEADROOM)
+        if backend == "meta":
+            # _meta_reasoning adds META_REASONING_ROOM on top when it builds the payload.
+            want -= META_REASONING_ROOM
+        return max(visible, clamp_reply_tokens(want))
+    if backend != "llamacpp" or not reasoning_enabled():
+        return visible
+    return max(visible, clamp_reply_tokens(visible + _think_room()))
+
+
+def fit_channel_length(text: str, visible: int) -> str:
+    """Long output trimmed to about `visible` tokens, at a finished sentence when
+    there is one, else at a whole word with an ellipsis. Short text is unchanged."""
+    from core.ctx_budget import chars_for_tokens, est_tokens
+
+    body = (text or "").strip()
+    if not body or est_tokens(body) <= int(visible):
+        return text
+    head = body[: max(1, chars_for_tokens(int(visible)))]
+    finished = complete_sentences(head)
+    if finished and len(finished) >= len(head) // 3:
+        return finished
+    return trim_cut_text(head) or finished
+
+
 # Extra tokens for the Discord channel retry after a trace-only reply.
 CHANNEL_TRACE_RETRY_ROOM = 512
 
 
 def _note_channel_trace_retry(visible: int, retry) -> None:
     """One GUI line so a channel trace-only reply and its retry show in the log."""
+    from core.ctx_budget import clamp_reply_tokens
+
     if retry is None:
         outcome = "failed"
     elif _message_text(retry[0]).strip():
@@ -3300,8 +3413,9 @@ def _note_channel_trace_retry(visible: int, retry) -> None:
         from core.gui_bridge import log as gui_log
 
         gui_log(
-            f"Channel reply was only a thinking trace at {int(visible)} tokens; "
-            f"retried with thinking off: {outcome}",
+            f"Channel reply was only a thinking trace at {int(visible)} tokens; retried with "
+            f"thinking off, the think block closed, and up to "
+            f"{clamp_reply_tokens(int(visible) + CHANNEL_TRACE_RETRY_ROOM)} tokens: {outcome}",
             channel="chat",
         )
     except Exception:
@@ -3353,6 +3467,9 @@ async def _trace_only_retry(
     except MinorsBlocked:
         return None
     _quiet_reasoning(payload)
+    if _provider_backend() == "llamacpp":
+        # enable_thinking=false alone was ignored live; close the think block.
+        _prefill_no_think(payload)
     if flatten:
         _flatten_image_messages(payload.get("messages"))
     try:
@@ -3379,7 +3496,7 @@ async def settle_cut_reply(
     """Post only finished sentences when the token cap stopped the model.
 
     One repair call when the cut reply contains no finished sentence. The
-    repair gets a bigger cap (max(160, 2x)); if it still has no finished
+    repair gets a real budget (cap + 1024); if it still has no finished
     sentence, the original cut text is posted, trimmed at its last whole word
     plus an ellipsis, so a capped turn never ends in silence.
     """
@@ -3413,6 +3530,10 @@ async def settle_cut_reply(
         return turn
     if repaired.quota:
         return repaired
+    if (repaired.reply or "").strip() and not repaired.tool_calls:
+        fitted = fit_channel_length(repaired.reply, max_completion_tokens)
+        if fitted != repaired.reply:
+            repaired.reply, repaired.cut = fitted, False
     if repaired.cut:
         cut_text = repaired.reply or ""
         repaired.reply = complete_sentences(cut_text)
@@ -3424,15 +3545,20 @@ async def settle_cut_reply(
 
 
 REPAIR_MIN_TOKENS = 160
+REPAIR_ROOM = 1024
 
 
 def repair_tokens(cap: int | None) -> int:
-    """Cap for the one repair call: at least 160, else double the reply cap."""
+    """Cap for the one repair call: the reply cap plus room for reasoning.
+
+    Twice an 80-token cap was still all reasoning on OpenRouter (live
+    2026-11-30). The repaired text is fitted back to the channel length.
+    """
     try:
         base = int(cap or 0)
     except Exception:
         base = 0
-    return max(REPAIR_MIN_TOKENS, 2 * base)
+    return max(REPAIR_MIN_TOKENS, max(base, 0) + REPAIR_ROOM)
 
 
 _TRIM_TAIL = " ,;:-\u2013\u2014([{\"'"
@@ -3613,6 +3739,9 @@ async def call_groq_raw(
         )
     except MinorsBlocked:
         return REFUSAL
+    llama = backend == "llamacpp"
+    if llama and _thinks_anyway(use_model):
+        _prefill_no_think(payload)
     data = await _async_post(url, payload, _headers(), timeout=90)
 
     if "error" in data:
@@ -3624,7 +3753,17 @@ async def call_groq_raw(
             f"ERROR: {_provider_label()} bad response shape (no content). "
             f"[{_config_snapshot()}]"
         )
-    # Empty when the model spent the reply on a trace. The caller retries
-    # the fold later instead of storing the trace.
     text = drop_safety_preamble(_strip_think(_message_text(msg)))
+    if llama and not text.strip() and _trace_text(msg) and not payload.get("_prefilled"):
+        # Thinking was off and the model thought anyway until the budget ran
+        # out (live: the memory summarizer got 616 tokens of trace and no
+        # JSON). Once more, starting after a closed think block.
+        _note_thinks_anyway(use_model)
+        _prefill_no_think(payload)
+        data = await _async_post(url, payload, _headers(), timeout=90)
+        if "error" in data:
+            return f"ERROR: {data['error']}"
+        msg = _extract_message(data)
+        text = drop_safety_preamble(_strip_think(_message_text(msg))) if msg is not None else ""
+    # Still empty: the caller retries the fold later instead of storing a trace.
     return REFUSAL if await _output_blocked(text) else text

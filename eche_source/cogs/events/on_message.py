@@ -79,6 +79,42 @@ def _memory_lock(user_id: int) -> asyncio.Lock:
     return lock
 
 
+_BACKEND_ERROR_PREFIX = "sorry, i hit a backend error"
+
+
+def _public_reply(message, content: str) -> str:
+    """Never post provider or HTTP error text to Discord.
+
+    Live 2026-11-30 Eche posted "llama.cpp (local) HTTP 500: ... While
+    executing CallExpression ... raise_exception(..." in a channel. The
+    details go to the GUI log (secrets redacted) and the audit; the channel
+    gets the usual short fallback line.
+    """
+    text = str(content or "")
+    if not text.strip().lower().startswith(_BACKEND_ERROR_PREFIX):
+        return content
+    try:
+        import re as _re
+
+        from core.audit import redact
+        from core.client import _redact_secrets
+
+        detail = redact(_redact_secrets(text))
+        detail = _re.sub(r"(?i)(--api-key[ =]+)\S+", r"\1[redacted]", detail)
+        detail = _re.sub(r"\b(?:sk|xai|gsk|key)-[A-Za-z0-9_\-]{8,}", "[redacted]", detail)
+        detail = " ".join(detail.split())[:400]
+    except Exception:
+        detail = "(detail unavailable)"
+    try:
+        from core.gui_bridge import log as gui_log
+
+        gui_log(f"Backend error kept out of Discord: {detail}", channel="chat")
+    except Exception:
+        pass
+    _log_empty_reply(message, EMPTY_BACKEND_ERROR, detail=detail)
+    return EMPTY_REPLY_FALLBACK
+
+
 async def _send_reply(message, content: str):
     """Reply to the Discord message. Longer text continues in following messages."""
     from core.client import discord_chunks
@@ -87,6 +123,7 @@ async def _send_reply(message, content: str):
     clock = _wait_clock()
     if clock is not None:
         clock.responding()  # something is being posted: no clock from here on
+    content = _public_reply(message, content)
     chunks = discord_chunks(content)
     if not chunks:
         return None
@@ -156,6 +193,7 @@ DECLINE_GATED_TOOLS = frozenset({"asset", "thread"})
 EMPTY_REPLY_FALLBACK = "Sorry, lost my train of thought \u2014 say that again?"
 EMPTY_CUT_UNREPAIRED = "cut-unrepaired"
 EMPTY_TRACE = "empty-trace"
+EMPTY_BACKEND_ERROR = "backend-error"
 EMPTY_DECLINED_TOOLCALL = "declined-retry-toolcall"
 EMPTY_DECLINED_EMPTY = "declined-retry-empty"
 
