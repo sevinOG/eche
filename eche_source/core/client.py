@@ -398,6 +398,12 @@ def _provider_backend() -> str:
         return "ollama"
     if raw in ("openrouter", "open-router"):
         return "openrouter"
+    if raw in ("xai", "grok"):
+        return "xai"
+    if raw == "meta":
+        return "meta"
+    if raw in ("llamacpp", "llama.cpp", "llama-cpp"):
+        return "llamacpp"
     return "cloud"
 
 
@@ -407,6 +413,12 @@ def _provider_label() -> str:
         return "Ollama (local)"
     if backend == "openrouter":
         return "OpenRouter"
+    if backend == "xai":
+        return "xAI"
+    if backend == "meta":
+        return "Meta"
+    if backend == "llamacpp":
+        return "llama.cpp (local)"
     return "Groq (cloud)"
 
 
@@ -418,17 +430,77 @@ def _api_url() -> str:
     if backend == "openrouter":
         custom = (os.getenv("OPENROUTER_API_URL") or "").strip()
         return custom or OPENROUTER_API_URL
+    if backend == "xai":
+        from core.providers.registry import base_for
+        return base_for("xai").rstrip("/") + "/chat/completions"
+    if backend == "meta":
+        from core.providers.registry import base_for
+        base = base_for("meta", os.getenv("META_API_URL") or "")
+        return (base or "https://api.meta.ai/v1").rstrip("/") + "/chat/completions"
+    if backend == "llamacpp":
+        from core.providers.llamacpp import host_chat_url
+        return host_chat_url()
     custom = (os.getenv("GROQ_API_URL") or "").strip()
     return custom or GROQ_API_URL
 
 
 def _api_key() -> str:
-    if _provider_backend() == "openrouter":
+    backend = _provider_backend()
+    if backend == "openrouter":
         return (os.getenv("OPENROUTER_API_KEY") or "").strip()
+    if backend in ("xai", "meta", "llamacpp"):
+        from core.providers.registry import key_for
+        return key_for(backend)
     key = (os.getenv("GROQ_API_KEY") or "").strip()
-    if _provider_backend() == "ollama":
+    if backend == "ollama":
         return key or "ollama"
     return key
+
+
+def _needs_key(backend: str | None = None) -> bool:
+    """True when this backend cannot chat without a key. llama.cpp and Ollama do not."""
+    name = backend if backend is not None else _provider_backend()
+    return name not in ("ollama", "llamacpp")
+
+
+def _model_must_be_saved(backend: str | None = None) -> bool:
+    name = backend if backend is not None else _provider_backend()
+    return name in ("xai", "meta", "llamacpp")
+
+
+def _no_model_text() -> str:
+    return (
+        f"No model is chosen for {_provider_label()}. "
+        "Pick one in Settings -> Provider & Model."
+    )
+
+
+def _no_model_result(payload: dict | None) -> dict | None:
+    if not _model_must_be_saved():
+        return None
+    model = str((payload or {}).get("model") or "").strip()
+    if model:
+        return None
+    return {"error": _no_model_text()}
+
+
+def _redact_secrets(text: str) -> str:
+    raw = str(text or "")
+    secrets: list[str] = []
+    try:
+        key = _api_key()
+    except Exception:
+        key = ""
+    if key and key != "ollama":
+        secrets.append(key)
+    for env_name in ("GROQ_API_KEY", "OPENROUTER_API_KEY", "META_API_KEY", "ECHE_RUNTIME_KEY"):
+        val = (os.environ.get(env_name) or "").strip()
+        if val:
+            secrets.append(val)
+    for secret in secrets:
+        if len(secret) >= 8 and secret in raw:
+            raw = raw.replace(secret, "[redacted]")
+    return raw
 
 
 def _model_is_unset(raw: str) -> bool:
@@ -447,6 +519,9 @@ def _model() -> str:
         fallback = DEFAULT_OLLAMA_MODEL
     elif backend == "openrouter":
         fallback = DEFAULT_OPENROUTER_MODEL
+    elif _model_must_be_saved(backend):
+        # Blank means nothing is saved. Do not invent a Groq, OpenRouter, or Ollama id.
+        fallback = ""
     else:
         fallback = DEFAULT_MODEL
     try:
@@ -465,6 +540,8 @@ def _chat_fallback() -> str:
         return DEFAULT_OLLAMA_MODEL
     if backend == "openrouter":
         return DEFAULT_OPENROUTER_MODEL
+    if _model_must_be_saved(backend):
+        return ""
     return DEFAULT_MODEL
 
 
@@ -566,7 +643,7 @@ def _public_error(msg: str, limit: int = 180) -> str:
 # Error helpers
 # ---------------------------------------------------------------------------
 def _format_http_error(status: int, body: str, model: str, url: str) -> str:
-    body = (body or "").strip()
+    body = _redact_secrets((body or "").strip())
     label = _provider_label()
     backend = _provider_backend()
     snippet = body[:400] if body else "(empty body)"
@@ -586,6 +663,23 @@ def _format_http_error(status: int, body: str, model: str, url: str) -> str:
                 f"{label} auth failed (HTTP 401). "
                 f"Check the OpenRouter API Key in Settings → Provider & Model. "
                 f"model=`{model}`. Body: {snippet}"
+            )
+        if backend == "xai":
+            return (
+                f"{label} auth failed (HTTP 401). "
+                f"Check the xAI key in Settings → Imagine. "
+                f"model=`{model}`. Body: {snippet}"
+            )
+        if backend == "meta":
+            return (
+                f"{label} auth failed (HTTP 401). "
+                f"Check the Meta API Key in Settings → Provider & Model. "
+                f"model=`{model}`. Body: {snippet}"
+            )
+        if backend == "llamacpp":
+            return (
+                f"{label} auth failed (HTTP 401). "
+                f"The local server refused the request. model=`{model}`. Body: {snippet}"
             )
         return (
             f"{label} auth failed (HTTP 401). "
@@ -609,6 +703,21 @@ def _format_http_error(status: int, body: str, model: str, url: str) -> str:
                     f"Paste an id from openrouter.ai/models, such as {DEFAULT_OPENROUTER_MODEL}. "
                     f"Body: {snippet}"
                 )
+            if backend == "xai":
+                return (
+                    f"{label} model not found: `{model}`. "
+                    f"Pick a model in Settings → Provider & Model. Body: {snippet}"
+                )
+            if backend == "meta":
+                return (
+                    f"{label} model not found: `{model}`. "
+                    f"Pick a model in Settings → Provider & Model. Body: {snippet}"
+                )
+            if backend == "llamacpp":
+                return (
+                    f"{label} model not found: `{model}`. "
+                    f"Pick another GGUF model in Settings. Body: {snippet}"
+                )
             return (
                 f"{label} model not found: `{model}`. "
                 f"Set Model ID in Settings to a live Groq model "
@@ -628,6 +737,15 @@ def _format_http_error(status: int, body: str, model: str, url: str) -> str:
                 f"{label} overloaded / rate limited (HTTP 429). "
                 f"Your machine may be saturated. model=`{model}`. Body: {snippet}"
             )
+        if backend == "llamacpp":
+            return (
+                f"{label} overloaded / rate limited (HTTP 429). "
+                f"model=`{model}`. Body: {snippet}"
+            )
+        if backend == "xai":
+            return f"{label} rate limit (HTTP 429). model=`{model}`. Body: {snippet}"
+        if backend == "meta":
+            return f"{label} rate limit (HTTP 429). model=`{model}`. Body: {snippet}"
         return f"{label} rate limit (HTTP 429). model=`{model}`. Body: {snippet}"
 
     if status >= 500:
@@ -636,6 +754,15 @@ def _format_http_error(status: int, body: str, model: str, url: str) -> str:
                 f"{label} server error (HTTP {status}). "
                 f"Is the model loaded? Try `ollama run {model}`. URL={url}. Body: {snippet}"
             )
+        if backend == "llamacpp":
+            return (
+                f"{label} server error (HTTP {status}). "
+                f"Is the local server running? model=`{model}`. Body: {snippet}"
+            )
+        if backend == "xai":
+            return f"{label} server error (HTTP {status}). Body: {snippet}"
+        if backend == "meta":
+            return f"{label} server error (HTTP {status}). Body: {snippet}"
         return f"{label} server error (HTTP {status}). Body: {snippet}"
 
     if status == 400:
@@ -654,7 +781,7 @@ def _format_http_error(status: int, body: str, model: str, url: str) -> str:
 def _format_transport_error(exc: BaseException, url: str) -> str:
     label = _provider_label()
     backend = _provider_backend()
-    msg = str(exc) or type(exc).__name__
+    msg = _redact_secrets(str(exc) or type(exc).__name__)
 
     if backend == "ollama":
         hints = (
@@ -672,6 +799,25 @@ def _format_transport_error(exc: BaseException, url: str) -> str:
             f"chat completions URL.\n[{_config_snapshot()}]"
         )
 
+    if backend == "xai":
+        return (
+            f"{label} connection failed → {url}\n{msg}\n"
+            f"Check the network.\n[{_config_snapshot()}]"
+        )
+
+    if backend == "meta":
+        return (
+            f"{label} connection failed → {url}\n{msg}\n"
+            f"Check the network. META_API_URL is used only when it is an allowed base.\n"
+            f"[{_config_snapshot()}]"
+        )
+
+    if backend == "llamacpp":
+        return (
+            f"{label} connection failed → {url}\n{msg}\n"
+            f"The local llama.cpp server did not answer.\n[{_config_snapshot()}]"
+        )
+
     return (
         f"{label} connection failed → {url}\n{msg}\n"
         f"Check network / firewall / GROQ_API_URL.\n[{_config_snapshot()}]"
@@ -679,7 +825,15 @@ def _format_transport_error(exc: BaseException, url: str) -> str:
 
 
 def _missing_key_error() -> str:
-    if _provider_backend() == "openrouter":
+    backend = _provider_backend()
+    if backend == "xai":
+        return (
+            "xAI key needed. Add your xAI key in Settings -> Imagine "
+            "(chat uses the same key)."
+        )
+    if backend == "meta":
+        return "Meta key needed. Add it in Settings -> Provider & Model."
+    if backend == "openrouter":
         return (
             "OPENROUTER_API_KEY is missing (required for OpenRouter). "
             "Paste a key in Settings → Provider & Model → OpenRouter API Key, Save, "
@@ -1147,9 +1301,19 @@ async def _build_payload(
     # Off is the settings default. "none" asks for the answer only so a trace
     # does not spend the reply budget or land in chat. On leaves the provider's
     # own thinking in place, and the trace is still kept out of the reply.
-    if not _reasoning_for(payload):
+    # xAI rejects reasoning_effort on several models. Meta's compatibility API
+    # is unverified, so those fields are left off both. llama.cpp uses its
+    # chat template flag instead.
+    backend = _provider_backend()
+    thinking = _reasoning_for(payload)
+    if backend == "llamacpp":
+        payload["chat_template_kwargs"] = {"enable_thinking": bool(thinking)}
+    elif backend in ("xai", "meta"):
+        payload.pop("reasoning_effort", None)
+        payload.pop("reasoning", None)
+    elif not thinking:
         payload["reasoning_effort"] = "none"
-        if _provider_backend() == "openrouter":
+        if backend == "openrouter":
             payload["reasoning"] = {"effort": "none", "exclude": True}
     return payload
 
@@ -1159,6 +1323,7 @@ def reasoning_enabled() -> bool:
     key = {
         "openrouter": "reasoning_openrouter",
         "ollama": "reasoning_ollama",
+        "llamacpp": "reasoning_ollama",
     }.get(_provider_backend(), "reasoning_cloud")
     stored = ""
     try:
@@ -1251,8 +1416,18 @@ def _swallowed_answer(data: dict) -> bool:
 
 def _quiet_reasoning(payload: dict) -> None:
     """Ask again for the reply only. Do not turn a long trace on."""
+    backend = _provider_backend()
+    if backend in ("xai", "meta"):
+        payload.pop("reasoning_effort", None)
+        payload.pop("reasoning", None)
+        return
+    if backend == "llamacpp":
+        payload.pop("reasoning_effort", None)
+        payload.pop("reasoning", None)
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        return
     payload["reasoning_effort"] = "none"
-    if _provider_backend() == "openrouter":
+    if backend == "openrouter":
         payload["reasoning"] = {"effort": "none", "exclude": True}
         return
     payload.pop("reasoning", None)
@@ -1392,7 +1567,8 @@ def _after_http_ok(payload: dict, visible: int, stage: int, data: dict) -> int |
 def _request_body(payload: dict) -> dict:
     # Never request image/video modalities. Providers that accept a
     # modalities field would otherwise generate pictures.
-    return {
+    # Keys that start with "_" stay off the wire.
+    body = {
         key: value
         for key, value in payload.items()
         if not str(key).startswith("_")
@@ -1402,6 +1578,10 @@ def _request_body(payload: dict) -> dict:
             "response" + "Modalities",
         }
     }
+    if _provider_backend() in ("xai", "meta", "llamacpp"):
+        body.pop("reasoning_effort", None)
+        body.pop("reasoning", None)
+    return body
 
 
 def _ollama_native_url(url: str) -> str | None:
@@ -1652,6 +1832,9 @@ def _audit_http(response=None, payload=None, *, outcome: str = "", request: dict
 
 
 def _sync_post(url: str, payload: dict, headers: dict, timeout: int = 45) -> dict:
+    missing = _no_model_result(payload)
+    if missing:
+        return missing
     visible = int(payload.get("max_tokens") or 256)
     stage = 0
     for _ in range(3):
@@ -1718,6 +1901,12 @@ async def _ollama_post(url: str, payload: dict, headers: dict, timeout: int = 90
     """_sync_post off the event loop. A local Ollama call waits its turn in core.local_queue
     (one local model job at a time, VRAM-aware); a remote URL never queues. A queue that is
     too busy or a job past its limit fails clearly; a broken queue runs the call directly."""
+    missing = _no_model_result(payload)
+    if missing:
+        return missing
+    if _provider_backend() == "llamacpp":
+        from core.providers.llamacpp import post as _llamacpp_post
+        return await _llamacpp_post(payload, timeout)
     loop = asyncio.get_running_loop()
 
     def direct():
@@ -1741,6 +1930,12 @@ async def _ollama_post(url: str, payload: dict, headers: dict, timeout: int = 90
 
 
 async def _async_post(url: str, payload: dict, headers: dict, timeout: int = 45) -> dict:
+    missing = _no_model_result(payload)
+    if missing:
+        return missing
+    if _provider_backend() == "llamacpp":
+        from core.providers.llamacpp import post as _llamacpp_post
+        return await _llamacpp_post(payload, timeout)
     visible = int(payload.get("max_tokens") or 256)
     stage = 0
     if _provider_backend() == "ollama":
@@ -2708,8 +2903,11 @@ async def call_groq_turn(
         if not original.strip():
             original = raw
     else:
-        if not _api_key() and backend != "ollama":
+        if _needs_key(backend) and not _api_key():
             err = _missing_key_error()
+            return ModelTurn(_public_error(err), f"({err})", [], False)
+        if _model_must_be_saved(backend) and not (model or "").strip():
+            err = _no_model_text()
             return ModelTurn(_public_error(err), f"({err})", [], False)
 
         url = _api_url()
@@ -2935,8 +3133,10 @@ async def call_groq_simple(prompt: str, max_chars: int = 2000):
             text = r or text
         return REFUSAL if await _output_blocked(text) else text
 
-    if not _api_key() and backend != "ollama":
+    if _needs_key(backend) and not _api_key():
         return ("error", _missing_key_error())
+    if _model_must_be_saved(backend) and not (model or "").strip():
+        return ("error", _no_model_text())
 
     url = _api_url()
     try:
@@ -3006,8 +3206,10 @@ async def call_groq_raw(
             text = drop_safety_preamble(_strip_think(result or ""))
         return REFUSAL if await _output_blocked(text) else text
 
-    if not _api_key() and backend != "ollama":
+    if _needs_key(backend) and not _api_key():
         return f"ERROR: {_missing_key_error()}"
+    if _model_must_be_saved(backend) and not (use_model or "").strip():
+        return f"ERROR: {_no_model_text()}"
 
     url = _api_url()
     try:
