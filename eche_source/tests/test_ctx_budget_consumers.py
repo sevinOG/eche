@@ -147,3 +147,22 @@ def test_local_chat_reads_history_rows():
         if isinstance(node, ast.ImportFrom) and node.module == "core.ctx_budget":
             names.update(alias.name for alias in node.names)
     assert "history_rows" in names
+
+
+def test_nothing_under_eche_source_imports_the_old_module():
+    offenders = []
+    for path in ROOT.rglob("*.py"):
+        if "__pycache__" in path.parts or ".venv" in path.parts or "venv" in path.parts:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        for node in ast.walk(tree):
+            imported = False
+            if isinstance(node, ast.ImportFrom) and node.module and "context_caps" in node.module:
+                imported = True
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if "context_caps" in alias.name:
+                        imported = True
+            if imported:
+                offenders.append(path.relative_to(ROOT).as_posix())
+    assert offenders == []

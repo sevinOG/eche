@@ -22,7 +22,7 @@ SOURCE = os.path.dirname(HERE)
 if SOURCE not in sys.path:
     sys.path.insert(0, SOURCE)
 
-from core import context_caps as cc  # noqa: E402
+from core import ctx_budget  # noqa: E402
 from core import context_summarizer as cs  # noqa: E402
 from core import episodic as ep  # noqa: E402
 from core import memory_privacy as mp  # noqa: E402
@@ -47,11 +47,11 @@ class TempRoot(unittest.TestCase):
         self._env = mock.patch.dict(os.environ, env, clear=True)
         self._env.start()
         os.makedirs(os.path.join(self.root, "config"), exist_ok=True)
-        cc.clear_cache()
+        ctx_budget.clear_state()
 
     def tearDown(self):
         self._env.stop()
-        cc.clear_cache()
+        ctx_budget.clear_cache()
         shutil.rmtree(self.root, ignore_errors=True)
 
 

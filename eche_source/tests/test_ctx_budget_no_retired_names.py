@@ -32,16 +32,9 @@ RETIRED = (
 OLLAMA = "ollama_num_ctx"
 
 ALLOW = {
-    "core/context_caps.py",
     "core/secrets.py",
-    "core/ollama_thinking.py",
-    "gui/widgets/settingswindow.py",
-    "gui/widgets/settings_help.py",
-    "tests/test_context_caps.py",
-    "tests/test_memory_rework.py",
     "tests/test_provider_regression.py",
     "tests/test_provider_settings_ui.py",
-    "tests/test_reasoning.py",
     "tests/test_ctx_budget_no_retired_names.py",
     "tests/test_f_d0_contract.py",
     # D0's own files, present once D0 is merged.

@@ -2,8 +2,10 @@
 """What F needs from D0, checked without editing that branch's files."""
 from __future__ import annotations
 
+import ast
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -62,25 +64,56 @@ def test_ollama_window_constant_is_4096():
     assert client._OLLAMA_NUM_CTX == 4096
 
 
-@pytest.mark.xfail(strict=False, reason=D0)
 def test_caps_are_retired():
-    from core import context_caps
+    import importlib.util
 
-    assert context_caps.caps_enabled() is False
+    assert importlib.util.find_spec("core.context_caps") is None
 
 
 def test_budget_never_reads_a_retired_key(isolated, monkeypatch):
-    from core import context_caps, ctx_budget
+    from core import ctx_budget
 
-    def boom(key):
-        raise AssertionError(key)
+    del monkeypatch
+    source = Path(ctx_budget.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and "context_caps" in node.module:
+            raise AssertionError(node.module)
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if "context_caps" in alias.name:
+                    raise AssertionError(alias.name)
+    retired = {
+        "memory_prompt_chars": "11",
+        "memory_summary_prompt_chars": "12",
+        "episode_prompt_chars": "13",
+        "memory_recent_messages": "14",
+        "memory_message_chars": "15",
+        "media_prompt_chars": "16",
+        "attachment_text_chars": "17",
+        "media_memory_chars": "18",
+        "memory_fold_every": "19",
+        "memory_summary_chars": "20",
+        "episode_fold_after": "21",
+        "episode_summary_chars": "22",
+        "thread_notes_chars": "23",
+        "thread_posted_chars": "24",
+        "thread_topic_scan": "25",
+        "local_history_turns": "26",
+        "ollama_num_ctx": "8192",
+        "chat_ctx": "4096",
+    }
+    path = Path(isolated) / "config" / "settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(retired), encoding="utf-8")
+    from core.secrets import clear_load_cache
 
-    monkeypatch.setattr(context_caps, "get", boom)
+    clear_load_cache()
     ctx_budget.clear_state()
-    ctx_budget.current_budget(reply_tokens=64)
-    ctx_budget.memory_chars()
-    ctx_budget.summary_chars()
-    ctx_budget.episode_chars()
+    ctx_budget.clear_cache()
+    budget = ctx_budget.current_budget(reply_tokens=64)
+    assert budget.ctx == 4096
+    assert ctx_budget.memory_chars() == budget.memory_chars
 
 
 def test_runtime_chat_ctx_agrees(isolated, monkeypatch):

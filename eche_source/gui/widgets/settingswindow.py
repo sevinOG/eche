@@ -30,7 +30,6 @@ from PyQt6.QtWidgets import (
     QRadioButton,
     QButtonGroup,
     QSpinBox,
-    QSlider,
 )
 
 from gui.theme import APP_NAME, APP_VERSION
@@ -67,7 +66,11 @@ _MODEL_SLOT = {
 _PLACEHOLDER_MODELS = (
     "No local models found.",
     "No GGUF models found. Add a folder in Settings -> Local runtime",
+    "No models found. Check the key, then Refresh.",
 )
+_MODEL_EMPTY = "No models found. Check the key, then Refresh."
+_MODEL_REFUSED = "The provider refused this key."
+_MODEL_FAILED = "The model list could not be fetched. Try again."
 _OLLAMA_PLACEHOLDER_PREFIXES = ("Fetching", "Ollama not", "No local")
 
 try:
@@ -501,6 +504,11 @@ class SettingsWindow(QWidget):
         self.prov_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.prov_btn.clicked.connect(self.open_provider_window)
         prov_row.addWidget(self.prov_btn, stretch=1)
+        self.runtime_btn = QPushButton("Runtime")
+        self.runtime_btn.setObjectName("ghost")
+        self.runtime_btn.setMinimumHeight(40)
+        self.runtime_btn.clicked.connect(self.open_runtime_window)
+        prov_row.addWidget(self.runtime_btn)
         prov_row.addWidget(self._info_button("provider"))
         body.addLayout(prov_row)
 
@@ -610,8 +618,7 @@ class SettingsWindow(QWidget):
         ))
         token_body.addLayout(self._int_setting_block(
             "Context window",
-            f"Tokens of prompt plus reply for local models (llama.cpp and Ollama). "
-            f"Default {DEFAULT_NUM_CTX}, {NUM_CTX_MIN} to {NUM_CTX_MAX}. Bigger uses more VRAM.",
+            "Memory and history scale with this.",
             "chat_ctx",
             NUM_CTX_MIN, NUM_CTX_MAX, DEFAULT_NUM_CTX, 256,
         ))
@@ -801,10 +808,6 @@ class SettingsWindow(QWidget):
             "Episodic memory is separate. Admin tools stay on the Security page.",
             prompt_body,
         ))
-        from core.context_caps import caps_enabled
-
-        if caps_enabled():
-            layout.addWidget(self._context_caps_card())
         layout.addWidget(self._memory_access_card())
         layout.addWidget(self._reset_memory_card())
         layout.addWidget(self._content_card())
@@ -842,68 +845,6 @@ class SettingsWindow(QWidget):
         layout.addWidget(self._card("Personality & context editors", None, body))
         layout.addStretch(1)
         return page
-
-    # ------------------------------------------------------------------
-    # Context & Memory sliders (core/context_caps.py)
-    # ------------------------------------------------------------------
-    _CAP_GROUPS = (
-        ("What a reply sees", (
-            "memory_prompt_chars",
-            "memory_summary_prompt_chars",
-            "episode_prompt_chars",
-            "memory_recent_messages",
-            "memory_message_chars",
-            "media_prompt_chars",
-            "attachment_text_chars",
-            "media_memory_chars",
-        )),
-        ("What the summarizer keeps", (
-            "memory_fold_every",
-            "memory_summary_chars",
-            "episode_fold_after",
-            "episode_summary_chars",
-        )),
-        ("Threads & desktop chat", (
-            "thread_notes_chars",
-            "thread_posted_chars",
-            "thread_topic_scan",
-            "local_history_turns",
-        )),
-    )
-
-    def _context_caps_card(self) -> QFrame:
-        from core.context_caps import BY_KEY, CAPS
-
-        self._cap_controls: dict[str, tuple[QSlider, QSpinBox]] = {}
-        body = QVBoxLayout()
-        body.setSpacing(10)
-        grouped = [key for _title, keys in self._CAP_GROUPS for key in keys]
-        groups = list(self._CAP_GROUPS)
-        # A cap added to the table but not to a group still gets a slider.
-        extra = tuple(cap.key for cap in CAPS if cap.key not in grouped)
-        if extra:
-            groups.append(("Other", extra))
-        for title, keys in groups:
-            head = QLabel(title)
-            head.setObjectName("FieldLabel")
-            body.addWidget(head)
-            for key in keys:
-                body.addLayout(self._cap_slider_block(BY_KEY[key]))
-        row = QHBoxLayout()
-        reset = QPushButton("Reset to defaults")
-        reset.setObjectName("ghost")
-        reset.clicked.connect(self._reset_context_caps)
-        row.addWidget(reset)
-        row.addStretch()
-        row.addWidget(self._info_button("context_memory"))
-        body.addLayout(row)
-        return self._card(
-            "Context & Memory",
-            "How much history and memory goes into each prompt, and how long the "
-            "stored summaries are. Defaults match how Eche worked before. "
-            "Smaller is faster on local models.",
-            body,
-        )
 
     def _content_card(self) -> QFrame:
         from core.blocklist import BLOCKED_WORDS
@@ -1067,62 +1008,6 @@ class SettingsWindow(QWidget):
             show_info(self, "Reset all memory", message)
         else:
             show_error(self, "Reset all memory", message)
-
-    def _cap_slider_block(self, cap) -> QVBoxLayout:
-        block = QVBoxLayout()
-        block.setSpacing(2)
-        top = QHBoxLayout()
-        top.setSpacing(8)
-        lab = QLabel(cap.label)
-        top.addWidget(lab)
-        top.addStretch()
-        if cap.key in FIELD_HELP:
-            top.addWidget(self._info_button(cap.key), alignment=Qt.AlignmentFlag.AlignTop)
-        block.addLayout(top)
-        hint = QLabel(f"{cap.hint} Default {cap.default}.")
-        hint.setObjectName("FieldHint")
-        hint.setWordWrap(True)
-        block.addWidget(hint)
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        slider = QSlider(Qt.Orientation.Horizontal)
-        slider.setObjectName(f"cap_{cap.key}")
-        slider.setRange(cap.low, cap.high)
-        slider.setSingleStep(cap.step)
-        slider.setPageStep(cap.step * 4)
-        span = cap.high - cap.low
-        slider.setTickInterval(max(cap.step, span // 10))
-        slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        spin = QSpinBox()
-        spin.setObjectName(f"cap_{cap.key}_value")
-        spin.setRange(cap.low, cap.high)
-        spin.setSingleStep(cap.step)
-        spin.setSuffix(f" {cap.unit}")
-        if cap.zero_label:
-            spin.setSpecialValueText(cap.zero_label)
-        spin.setMinimumWidth(130)
-        spin.setMinimumHeight(30)
-        slider.valueChanged.connect(spin.setValue)
-        spin.valueChanged.connect(slider.setValue)
-        value = self._saved_cap(cap.key)
-        slider.setValue(value)
-        spin.setValue(value)
-        row.addWidget(slider, stretch=1)
-        row.addWidget(spin)
-        block.addLayout(row)
-        self._cap_controls[cap.key] = (slider, spin)
-        return block
-
-    def _saved_cap(self, key: str) -> int:
-        from core.context_caps import clamp
-
-        return clamp(key, self.data.get(key))
-
-    def _reset_context_caps(self) -> None:
-        from core.context_caps import BY_KEY
-
-        for key, (_slider, spin) in getattr(self, "_cap_controls", {}).items():
-            spin.setValue(BY_KEY[key].default)
 
     def _page_economy(self) -> QWidget:
         page = QWidget()
@@ -1639,9 +1524,42 @@ class SettingsWindow(QWidget):
         if not hasattr(self, "_int_spins"):
             self._int_spins = {}
         self._int_spins[key] = (spin, low, high, default)
+        if key == "chat_ctx":
+            spin.setObjectName("chat_ctx")
+            room = QLabel("room left for memory")
+            room.setObjectName("chat_ctx_room")
+            room.setWordWrap(True)
+            self._chat_ctx_room = room
+            spin.valueChanged.connect(lambda _value: self._refresh_chat_ctx_room())
         spin.setValue(self._saved_int(key))
         block.addWidget(spin)
+        if key == "chat_ctx":
+            block.addWidget(self._chat_ctx_room)
+            self._refresh_chat_ctx_room()
         return block
+
+    def _refresh_chat_ctx_room(self) -> None:
+        label = getattr(self, "_chat_ctx_room", None)
+        if label is None:
+            return
+        try:
+            from core.ctx_budget import current_budget
+
+            budget = current_budget()
+            tokens = int(budget.available_tokens)
+            chars = int(budget.memory_chars)
+            tight = bool(budget.tight)
+        except Exception:
+            label.setText("room left for memory: unknown")
+            label.setStyleSheet("")
+            return
+        text = f"room left for memory: {tokens} tokens ({chars} characters)"
+        if tight:
+            text += " Warning: the context window is tight."
+            label.setStyleSheet("color: #f0c0c8;")
+        else:
+            label.setStyleSheet("")
+        label.setText(text)
 
     def _saved_int(self, key: str) -> int:
         from core.ollama_thinking import clamp_int
@@ -1715,6 +1633,27 @@ class SettingsWindow(QWidget):
                 raw = raw.replace(secret, "")
         return raw.strip()
 
+    def _public_model_note(self, models: list, error: str) -> str:
+        """A sentence the user can read. Never the key and never a raw body."""
+        shown = self._scrub_ui(error)
+        if not shown:
+            return "" if models else _MODEL_EMPTY
+        low = shown.lower()
+        refused = ("refused" in low and "key" in low) or "401" in shown or "403" in shown
+        leaked = (
+            shown[:1] in "{[<"
+            or "\n" in shown
+            or len(shown) > 180
+            or "sk-" in low
+            or "bearer " in low
+            or "authorization" in low
+        )
+        if refused:
+            return _MODEL_REFUSED
+        if leaked:
+            return _MODEL_FAILED
+        return shown
+
     def _apply_model_list(self, slot_id: str, models: list, error: str) -> None:
         combo = self._model_combos.get(slot_id)
         if combo is None:
@@ -1726,16 +1665,25 @@ class SettingsWindow(QWidget):
         combo.clear()
         for model in models:
             combo.addItem(str(model), str(model))
+        line = combo.lineEdit()
         if current:
             idx = combo.findText(current)
             if idx >= 0:
                 combo.setCurrentIndex(idx)
             else:
                 combo.setEditText(current)
+        elif models:
+            combo.setCurrentIndex(-1)
+            if line is not None:
+                line.setText("")
+        else:
+            combo.setEditText(_MODEL_EMPTY)
+        if line is not None and not models:
+            line.setPlaceholderText(_MODEL_EMPTY)
         combo.blockSignals(False)
         label = self._model_errors.get(slot_id)
         if label is not None:
-            shown = self._scrub_ui(error)
+            shown = self._public_model_note(list(models or []), error)
             label.setText(shown)
             label.setVisible(bool(shown))
 
@@ -1764,13 +1712,17 @@ class SettingsWindow(QWidget):
         combo.clear()
         for name in names:
             combo.addItem(name, name)
+        line = combo.lineEdit()
         if current:
             idx = combo.findText(current)
             if idx >= 0:
                 combo.setCurrentIndex(idx)
             else:
                 combo.setEditText(current)
-        line = combo.lineEdit()
+        else:
+            combo.setCurrentIndex(-1)
+            if line is not None:
+                line.setText("")
         if line is not None and not names and not (line.text() or "").strip():
             line.setPlaceholderText("No local models found.")
         combo.blockSignals(False)
@@ -1796,14 +1748,20 @@ class SettingsWindow(QWidget):
         slot_id = ""
         if button is not None:
             slot_id = str(button.property("slot_id") or "")
-            button.setEnabled(False)
         if not slot_id:
             return
-        key = self._typed_slot_key(slot_id)
-        worker = ProviderModelWorker(slot_id, key)
-        worker.done.connect(self._on_provider_models)
-        self._model_worker = worker
-        worker.start()
+        button.setEnabled(False)
+        try:
+            key = self._typed_slot_key(slot_id)
+            worker = ProviderModelWorker(slot_id, key)
+            worker.done.connect(self._on_provider_models)
+            self._model_worker = worker
+            worker.start()
+        except Exception:
+            button.setEnabled(True)
+            for other in self._refresh_buttons:
+                other.setEnabled(True)
+            self._apply_model_list(slot_id, [], _MODEL_FAILED)
 
     def _on_provider_models(self, slot_id: str, models: list, error: str) -> None:
         for button in self._refresh_buttons:
@@ -1978,8 +1936,6 @@ class SettingsWindow(QWidget):
             )
         for key, (spin, *_rest) in getattr(self, "_int_spins", {}).items():
             spin.setValue(self._saved_int(key))
-        for key, (_slider, spin) in getattr(self, "_cap_controls", {}).items():
-            spin.setValue(self._saved_cap(key))
         if hasattr(self, "channel_token_spin"):
             low, high, channel_default, thread_default = self._token_limits()
             del low, high
@@ -2066,6 +2022,15 @@ class SettingsWindow(QWidget):
         self.provider_window.show()
         self.provider_window.raise_()
         self.provider_window.activateWindow()
+
+    def open_runtime_window(self):
+        from gui.widgets.runtimewindow import RuntimeWindow
+        if not getattr(self, "runtime_window", None):
+            self.runtime_window = RuntimeWindow(settings_window=self)
+        self.runtime_window.show()
+        self.runtime_window.raise_()
+        self.runtime_window.activateWindow()
+        self.runtime_window.reload_view()
 
     def open_reasoning_window(self):
         main = self.main_window
@@ -2223,14 +2188,8 @@ class SettingsWindow(QWidget):
                 payload[key] = str(spins[key][0].value())
             else:
                 payload[key] = str(self.data.get(key) or "").strip()
-        from core.context_caps import KEYS as CAP_KEYS, caps_enabled
-
-        controls = getattr(self, "_cap_controls", {})
-        for key in (CAP_KEYS if caps_enabled() else ()):
-            if key in controls:
-                payload[key] = str(controls[key][1].value())
-            else:
-                payload[key] = str(self.data.get(key) or "").strip()
+        # A later Settings save must not blank the backend the Runtime window stored.
+        payload["runtime_backend"] = str(self.data.get("runtime_backend") or "").strip()
         if hasattr(self, "project_path_edit"):
             payload["project_path"] = self.project_path_edit.text().strip()
         if hasattr(self, "update_branch_edit"):

@@ -62,7 +62,7 @@ QT_SLOT_ALLOWLIST: dict[str, str] = {
     "_redetect_path": "path rediscovery UI",
     "_refresh_ollama_models": "model list refresh UI",
     "_refresh_provider_models": "read-only model list fetch; runs off the UI thread",
-    "_reset_context_caps": "resets numeric fields in the form",
+    "open_runtime_window": "opens the runtime window; path saves are probed via save_all",
     "_show_format_help": "help dialog",
     "_show_help": "help dialog",
     "_sync_asset_toggles": "checkbox coupling UI; persist is probed via save_all",
