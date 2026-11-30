@@ -594,15 +594,44 @@ def _parse_json(raw: str) -> dict | None:
             return None
     except Exception:
         pass
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
+    return first_json_object(text)
+
+
+_FENCE = re.compile(r"```(?:json|JSON)?[ \t]*\n?(.*?)```", re.S)
+
+
+def first_json_object(text: str) -> dict | None:
+    """The first JSON object in a model reply, or None.
+
+    Local models wrap JSON in think blocks, code fences, or a sentence before
+    and after it (live 2026-11-30 the memory summarizer on llama.cpp: "memory
+    reply was not usable JSON"). Think blocks are dropped (an unclosed one
+    means the reply is still the trace, and any object inside it is not the
+    answer), fenced blocks are tried first, then every "{" is tried in order
+    with a real JSON decoder, so a stray brace in the prose does not matter.
+    """
+    from core.client import _strip_think
+
+    raw = str(text or "")
+    low = raw.lower()
+    if "<think" in low and "</think>" not in low:
         return None
-    try:
-        data = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
+    body = _strip_think(raw).strip()
+    if not body:
         return None
-    return data if isinstance(data, dict) else None
+    candidates = [m.group(1) for m in _FENCE.finditer(body)] + [body]
+    decoder = json.JSONDecoder()
+    for chunk in candidates:
+        pos = chunk.find("{")
+        while pos >= 0:
+            try:
+                data, _end = decoder.raw_decode(chunk, pos)
+            except json.JSONDecodeError:
+                data = None
+            if isinstance(data, dict):
+                return data
+            pos = chunk.find("{", pos + 1)
+    return None
 
 
 def _known_names(bot) -> list[str]:
