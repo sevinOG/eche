@@ -102,12 +102,36 @@ def _parse_header(blob: bytes) -> dict:
                 out[key] = buf.number(kind)
             except EOFError:
                 break
+        elif kind == _ARRAY:
+            try:
+                value = _small_array(buf)
+            except EOFError:
+                break
+            if value is not None:
+                out[key] = value
         else:
             try:
                 buf.skip(kind)
             except EOFError:
                 break
     return out
+
+
+# Per-layer arrays (head_count_kv on hybrid or looped models) are short. Tokenizer arrays are not kept.
+_SMALL_ARRAY = 4096
+
+
+def _small_array(buf: "_Buf"):
+    """A short numeric array as a tuple. Anything else is skipped and returns None."""
+    inner = buf.u32()
+    count = buf.u64()
+    if count > 1_000_000:
+        raise EOFError
+    if inner in _SIZES and inner != 7 and count <= _SMALL_ARRAY:
+        return tuple(buf.number(inner) for _ in range(count))
+    for _ in range(count):
+        buf.skip(inner)
+    return None
 
 
 class _Buf:
@@ -181,11 +205,33 @@ def _num(header: dict, arch: str, leaf: str):
     for key in keys:
         if key not in header:
             continue
+        value = header[key]
+        if isinstance(value, (tuple, list)):
+            # Per-layer values: the largest one, so the estimate never comes out low.
+            try:
+                numbers = [float(item) for item in value]
+            except (TypeError, ValueError):
+                return None
+            return max(numbers) if numbers else None
         try:
-            return float(header[key])
+            return float(value)
         except (TypeError, ValueError):
             return None
     return None
+
+
+def _loop_extra_layers(header: dict, arch: str) -> float:
+    """Extra layer passes on a looped model (``loop.count`` over ``loop.start``..``loop.end``).
+
+    Unmeasured: counted as if every pass keeps its own KV cache, which can only
+    over-estimate. Missing or odd values add nothing.
+    """
+    count = _num(header, arch, "loop.count")
+    start = _num(header, arch, "loop.start")
+    end = _num(header, arch, "loop.end")
+    if not count or count <= 1 or start is None or end is None or end <= start:
+        return 0.0
+    return (count - 1) * (end - start)
 
 
 def kv_bytes(header: dict | None, ctx: int, kv_type: str) -> int:
@@ -222,6 +268,7 @@ def kv_bytes(header: dict | None, ctx: int, kv_type: str) -> int:
             key_len = fallback
         if value_len is None or value_len <= 0:
             value_len = fallback
+    layers = layers + _loop_extra_layers(header, arch)
     each = _KV_BYTES.get(str(kv_type or "").strip().lower(), _KV_BYTES["f16"])
     # K plus V. When the lengths match this is 2 * layers * kv_heads * length * ctx * bytes.
     total = layers * kv_heads * (key_len + value_len) * ctx_n * each
@@ -261,6 +308,21 @@ def _env_gb(key: str, default: float) -> float:
     return value
 
 
+def _setting_gb(key: str, default: float) -> float:
+    """Saved ``gpu_vram_gb`` / ``gpu_reserve_gb``. Blank, bad, or unreadable uses ``default``."""
+    try:
+        from core.runtime.config import public_value
+
+        raw = public_value(key)
+    except Exception:
+        return default
+    try:
+        value = float(str(raw).strip()) if str(raw).strip() else 0.0
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
 @dataclass(frozen=True)
 class GpuBudget:
     """llama.cpp card budget. Ollama still uses ``ECHE_GPU_RESERVE_GB`` (default 4)."""
@@ -270,8 +332,8 @@ class GpuBudget:
 
     @classmethod
     def from_env(cls) -> "GpuBudget":
-        total_gb = _env_gb("ECHE_GPU_VRAM_GB", 24.0)
-        reserve_gb = _env_gb("ECHE_LLAMA_RESERVE_GB", 1.5)
+        total_gb = _env_gb("ECHE_GPU_VRAM_GB", _setting_gb("gpu_vram_gb", 24.0))
+        reserve_gb = _env_gb("ECHE_LLAMA_RESERVE_GB", _setting_gb("gpu_reserve_gb", 1.5))
         return cls(int(total_gb * GIB), int(reserve_gb * GIB))
 
     def fits(self, needed: int, resident_bytes_list) -> bool:

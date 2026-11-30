@@ -720,7 +720,13 @@ class LocalQueue:
 
         listed = await self._ps(job.base)
         if listed is None:
-            return None, [], None, []
+            if getattr(job, "engine", "") != "llamacpp":
+                return None, [], None, []
+            # llama.cpp does not need Ollama. A slow or failed /api/ps (on Windows a closed
+            # loopback port can take ~2 s to refuse) counts as no Ollama models. Other apps'
+            # resident files still decide, and a present but unreadable one stays unknown.
+            self._log("Ollama did not answer /api/ps; counting no Ollama models for llama.cpp")
+            return [], [], read_other_residents(), self._rows(job)
         self._note_ps(listed)
         uses = []
         for name, size in listed:

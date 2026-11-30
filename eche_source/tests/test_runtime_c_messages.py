@@ -17,12 +17,13 @@ CODES = (
     "residency-unknown",
     "llama-load-failed",
     "llama-does-not-fit",
+    "model-too-big",
 )
 
 MISMATCH = (
     "The image checker's model file doesn't match the expected size/hash, "
-    "so image checks are blocked and images won't be posted. Re-download "
-    "the checker model from the Runtime window."
+    "so image checks are blocked and images won't be posted. Press Refresh "
+    "in Settings to download the checker model again."
 )
 PREEMPT = "Another app asked for the GPU first. Your request is waiting its turn."
 NO_ROOM = "The GPU is busy with another model; try again in a moment."

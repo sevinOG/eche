@@ -453,12 +453,11 @@ def test_hidden_vram_is_counted_and_unknown_swaps_nothing(tmp_path, monkeypatch)
 
         world.queue.ps = none_ps
         before = len(world.popen.calls)
-        with pytest.raises(ResidencyUnknown) as unknown:
-            await world.queue.run(
-                "m", fn, base="b", engine="llamacpp", chat=world.handle("next"), footprint_bytes=1 * GIB,
-            )
-        assert unknown.value.code == "residency-unknown"
-        assert len(world.popen.calls) == before
+        # LDS-26: llama.cpp does not need Ollama. An unreadable /api/ps is no Ollama models.
+        assert await world.queue.run(
+            "m", _ok, base="b", engine="llamacpp", chat=world.handle("next"), footprint_bytes=1 * GIB,
+        ) == "ok"
+        assert len(world.popen.calls) == before + 1
         assert world.unloads == []
         world.loaded = {"mystery": None}
         world.queue.ps = world._ps

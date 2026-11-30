@@ -15,7 +15,9 @@ import os
 from dataclasses import dataclass
 
 from core.runtime.config import chat_ctx, probe_flags
-from core.runtime.residency import footprint, read_header, resident_bytes
+from core.runtime.residency import ResidentView, footprint, read_header, resident_bytes
+
+_EMPTY_VIEW = ResidentView(False, ())
 
 
 @dataclass(frozen=True)
@@ -122,6 +124,9 @@ def _plan(needed, rows, ollama, view, *, keep_alias: str, fits) -> SwapPlan:
             return SwapPlan(False, tuple(victims), None)
     if _checker_is_the_blocker(rows, uses, view, needed, dropped, keep, fits):
         return SwapPlan(False, (), "checker-busy")
+    if not fits(int(needed), [], [], _EMPTY_VIEW, frozenset(), keep):
+        # Nothing else is to blame: the estimate alone is over the card budget.
+        return SwapPlan(False, (), "model-too-big")
     return SwapPlan(False, (), "no-room")
 
 

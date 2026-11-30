@@ -148,7 +148,8 @@ def test_reserve_is_part_of_the_llama_fit():
     over = card.total_bytes - card.reserve_bytes + 1
     assert swap.plan_llama_job(fits, [], [], empty_view(), card).fits_now is True
     blocked = swap.plan_llama_job(over, [], [], empty_view(), card)
-    assert blocked.blocked == "no-room"
+    # LDS-26: nothing else is loaded, so the reason is the model's size, not another model.
+    assert blocked.blocked == "model-too-big"
     assert blocked.victims == ()
 
 

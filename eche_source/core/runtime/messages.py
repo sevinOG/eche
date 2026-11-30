@@ -12,8 +12,8 @@ _GENERIC = "The GPU request could not be completed. Try again in a moment."
 _TEXT = {
     "checker-model-mismatch": (
         "The image checker's model file doesn't match the expected size/hash, "
-        "so image checks are blocked and images won't be posted. Re-download "
-        "the checker model from the Runtime window."
+        "so image checks are blocked and images won't be posted. Press Refresh "
+        "in Settings to download the checker model again."
     ),
     "checker-unfit": "The image checker does not fit on the GPU, so image checks are blocked.",
     "checker-partial-offload": "The image checker could not load fully onto the GPU, so image checks are blocked.",
@@ -24,6 +24,10 @@ _TEXT = {
     "no-room": "The GPU is busy with another model; try again in a moment.",
     "residency-unknown": "Can't tell what is loaded on the GPU, so nothing was swapped. Try again shortly.",
     "llama-load-failed": "The local model did not finish loading. Try again in a moment.",
+    "model-too-big": (
+        "This model needs more GPU memory than Eche's budget allows, even with nothing else "
+        "loaded. Pick a smaller model or a shorter chat context."
+    ),
     "llama-does-not-fit": "The local model does not fit on the GPU, so it was not left loaded.",
 }
 
