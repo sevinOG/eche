@@ -194,12 +194,19 @@ FIELD_HELP: dict[str, tuple[str, str]] = {
         "That id was renamed or removed. Copy a current one, Save, and restart the bot.",
     ),
     "provider_backend": (
-        "Provider backend (Groq, OpenRouter, or Ollama)",
+        "Provider backend (Groq, OpenRouter, xAI, Meta, llama.cpp, or Ollama)",
         "### Cloud (default — Groq)\n"
         "Shows **API key** + **Model ID**. Sends chat to Groq’s free-tier API.\n\n"
         "### OpenRouter\n"
         "Shows **OpenRouter API Key** + **Model ID**. One key reaches the models listed "
         "at openrouter.ai. The default model is the free router, `openrouter/free`.\n\n"
+        "### xAI\n"
+        "Chat uses your Imagine xAI key. There is no separate chat key. "
+        "Pick a model or refresh the list.\n\n"
+        "### Meta\n"
+        "Shows a Meta API key and a model list. Paste the key, then refresh models.\n\n"
+        "### llama.cpp\n"
+        "Runs on this PC through the built-in runtime. Pick a GGUF model. No cloud key.\n\n"
         "### Local Ollama\n"
         "Hides the API key and Cloud model field. Shows the **local model list** + Refresh. "
         "No paid key required. Install [Ollama](https://ollama.com/), pull a model, pick it "

@@ -20,6 +20,49 @@ def _place_line() -> str:
     return "Private desktop chat, not Discord."
 
 
+def apply_local_provider(cfg: dict | None) -> str:
+    """Point this process at the desktop chat backend. Returns the id used.
+
+    xAI, Meta, and llama.cpp keep a blank model blank. They do not copy a
+    Groq id, and xAI does not get its own environment key.
+    """
+    data = cfg or {}
+    backend = (data.get("provider_backend") or "cloud").strip().lower()
+    if backend == "ollama":
+        os.environ["ECHE_PROVIDER"] = "ollama"
+        model = (data.get("ollama_model") or data.get("groq_model") or "llama3").strip()
+        if model:
+            os.environ["GROQ_MODEL"] = model
+        if not (os.environ.get("GROQ_API_KEY") or "").strip():
+            os.environ["GROQ_API_KEY"] = "ollama"
+        return "ollama"
+    if backend == "openrouter":
+        os.environ["ECHE_PROVIDER"] = "openrouter"
+        model = (
+            data.get("openrouter_model") or data.get("groq_model") or "openrouter/free"
+        ).strip()
+        if model:
+            os.environ["GROQ_MODEL"] = model
+        or_key = (data.get("openrouter_api_key") or "").strip()
+        if or_key:
+            os.environ["OPENROUTER_API_KEY"] = or_key
+        return "openrouter"
+    if backend in ("xai", "meta", "llamacpp"):
+        os.environ["ECHE_PROVIDER"] = backend
+        model_key = {
+            "xai": "xai_model",
+            "meta": "meta_model",
+            "llamacpp": "llamacpp_model",
+        }[backend]
+        os.environ["GROQ_MODEL"] = (data.get(model_key) or "").strip()
+        return backend
+    os.environ["ECHE_PROVIDER"] = "cloud"
+    model = (data.get("cloud_model") or data.get("groq_model") or "").strip()
+    if model:
+        os.environ["GROQ_MODEL"] = model
+    return "cloud"
+
+
 async def reply_local(user_text: str) -> str:
     user_text = (user_text or "").strip()
     if not user_text:
@@ -27,40 +70,17 @@ async def reply_local(user_text: str) -> str:
     # Text-only desktop chat: the safety footer is the guard; no keyword filter.
 
     # Push settings (incl. Ollama mode + key) into this process for client.py
+    cfg: dict = {}
     try:
         from core.secrets import apply_to_environ, load_all
         from core.paths import ensure_user_layout
         root = ensure_user_layout()
         apply_to_environ(root, override_existing=True)
-        cfg = load_all(root)
+        cfg = load_all(root) or {}
     except Exception:
-        pass
+        cfg = {}
 
-    # Ensure active model matches backend
-    backend = (cfg.get("provider_backend") or "cloud").strip().lower()
-    if backend == "ollama":
-        os.environ["ECHE_PROVIDER"] = "ollama"
-        model = (cfg.get("ollama_model") or cfg.get("groq_model") or "llama3").strip()
-        if model:
-            os.environ["GROQ_MODEL"] = model
-        # Ollama does not need a real key
-        if not (os.environ.get("GROQ_API_KEY") or "").strip():
-            os.environ["GROQ_API_KEY"] = "ollama"
-    elif backend == "openrouter":
-        os.environ["ECHE_PROVIDER"] = "openrouter"
-        model = (
-            cfg.get("openrouter_model") or cfg.get("groq_model") or "openrouter/free"
-        ).strip()
-        if model:
-            os.environ["GROQ_MODEL"] = model
-        or_key = (cfg.get("openrouter_api_key") or "").strip()
-        if or_key:
-            os.environ["OPENROUTER_API_KEY"] = or_key
-    else:
-        os.environ["ECHE_PROVIDER"] = "cloud"
-        model = (cfg.get("cloud_model") or cfg.get("groq_model") or "").strip()
-        if model:
-            os.environ["GROQ_MODEL"] = model
+    apply_local_provider(cfg)
 
     try:
         from core.context_caps import get as context_cap

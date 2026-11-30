@@ -159,6 +159,50 @@ class LocalChatInput(QPlainTextEdit):
         super().keyPressEvent(event)
 
 
+def apply_provider_env(env: dict, settings: dict) -> dict:
+    """Set ECHE_PROVIDER and GROQ_MODEL for the selected backend.
+
+    A host-supplied ECHE_RUNTIME_URL is left untouched. xAI chat reads the
+    Imagine key itself, so this function does not add a key variable for it.
+    """
+    backend = (settings.get("provider_backend") or "cloud").strip().lower()
+    if backend == "ollama":
+        env["ECHE_PROVIDER"] = "ollama"
+        env["GROQ_MODEL"] = (
+            settings.get("ollama_model")
+            or settings.get("groq_model")
+            or "llama3"
+        ).strip()
+        env.setdefault("GROQ_API_KEY", "ollama")
+    elif backend == "openrouter":
+        env["ECHE_PROVIDER"] = "openrouter"
+        env["GROQ_MODEL"] = (
+            settings.get("openrouter_model")
+            or settings.get("groq_model")
+            or "openrouter/free"
+        ).strip()
+        or_key = (settings.get("openrouter_api_key") or "").strip()
+        if or_key:
+            env["OPENROUTER_API_KEY"] = or_key
+    elif backend == "xai":
+        env["ECHE_PROVIDER"] = "xai"
+        env["GROQ_MODEL"] = (settings.get("xai_model") or "").strip()
+    elif backend == "meta":
+        env["ECHE_PROVIDER"] = "meta"
+        env["GROQ_MODEL"] = (settings.get("meta_model") or "").strip()
+    elif backend == "llamacpp":
+        env["ECHE_PROVIDER"] = "llamacpp"
+        env["GROQ_MODEL"] = (settings.get("llamacpp_model") or "").strip()
+    else:
+        env["ECHE_PROVIDER"] = "cloud"
+        env["GROQ_MODEL"] = (
+            settings.get("cloud_model")
+            or settings.get("groq_model")
+            or ""
+        ).strip()
+    return env
+
+
 class MainWindow(QMainWindow):
     reasoning_ready = pyqtSignal(str, str, str)
 
@@ -464,6 +508,21 @@ class MainWindow(QMainWindow):
                 "1. Open Settings → Provider & Model\n"
                 "2. Create a key at openrouter.ai/keys\n"
                 "3. Paste it under OpenRouter API Key → Save"
+            )
+        elif backend == "xai":
+            setup = (
+                "xAI is selected.\n"
+                "Chat uses your Imagine xAI key.\n"
+                "1. Open Settings and find the Imagine card\n"
+                "2. Add your xAI key there\n"
+                "3. Save"
+            )
+        elif backend == "meta":
+            setup = (
+                "Meta is selected.\n"
+                "1. Open Settings → Provider & Model\n"
+                "2. Paste the Meta API key\n"
+                "3. Save"
             )
         else:
             setup = (
@@ -863,7 +922,15 @@ class MainWindow(QMainWindow):
         home = str(home_id)
 
         backend = (settings.get("provider_backend") or "cloud").strip().lower()
-        if backend == "openrouter":
+        if backend in ("ollama", "llamacpp"):
+            provider_key = "local"
+        elif backend == "xai":
+            from core.providers.registry import key_for
+            provider_key = key_for("xai")
+        elif backend == "meta":
+            from core.providers.registry import key_for
+            provider_key = (settings.get("meta_api_key") or "").strip() or key_for("meta")
+        elif backend == "openrouter":
             provider_key = (settings.get("openrouter_api_key") or "").strip() or (
                 os.environ.get("OPENROUTER_API_KEY") or ""
             ).strip()
@@ -872,8 +939,8 @@ class MainWindow(QMainWindow):
                 os.environ.get("GROQ_API_KEY") or ""
             ).strip()
 
-        # Ollama does not need a cloud API key
-        if backend != "ollama" and not provider_key:
+        # Ollama and llama.cpp do not need a cloud API key.
+        if backend not in ("ollama", "llamacpp") and not provider_key:
             suppress = (settings.get("suppress_no_provider_warn") or "").strip() in (
                 "1", "true", "yes", "on",
             )
@@ -887,32 +954,9 @@ class MainWindow(QMainWindow):
             if val:
                 env[env_name] = val
 
-        # Force backend + model explicitly (after the ENV_MAP loop)
-        if backend == "ollama":
-            env["ECHE_PROVIDER"] = "ollama"
-            env["GROQ_MODEL"] = (
-                settings.get("ollama_model")
-                or settings.get("groq_model")
-                or "llama3"
-            ).strip()
-            env.setdefault("GROQ_API_KEY", "ollama")
-        elif backend == "openrouter":
-            env["ECHE_PROVIDER"] = "openrouter"
-            env["GROQ_MODEL"] = (
-                settings.get("openrouter_model")
-                or settings.get("groq_model")
-                or "openrouter/free"
-            ).strip()
-            or_key = (settings.get("openrouter_api_key") or "").strip()
-            if or_key:
-                env["OPENROUTER_API_KEY"] = or_key
-        else:
-            env["ECHE_PROVIDER"] = "cloud"
-            env["GROQ_MODEL"] = (
-                settings.get("cloud_model")
-                or settings.get("groq_model")
-                or ""
-            ).strip()
+        # Force backend + model explicitly (after the ENV_MAP loop).
+        # ECHE_RUNTIME_URL is copied with the process environment and left as the host set it.
+        apply_provider_env(env, settings)
 
         env["DISCORD_TOKEN"] = token
         env["HOME_SERVER_ID"] = home

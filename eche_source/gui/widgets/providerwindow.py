@@ -56,6 +56,9 @@ OpenRouter and local Ollama are in **Settings → Provider & Model**. Pick OpenR
 paste its key, and set a model id from openrouter.ai/models. Other OpenAI-style
 hosts can still be pointed at by editing this file’s **URL**, **key**, and **model**.
 
+xAI chat uses the Imagine xAI key. Meta uses its own key on the provider card.
+llama.cpp and Ollama run on this PC and do not need a cloud key.
+
 ## Where is the provider block in this file?
 
 In `core/client.py` look near the top for:
