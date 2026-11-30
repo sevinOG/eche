@@ -8,6 +8,12 @@ until the reply is actually posted (the user asked for this 2026-11-30; it used
 to go as soon as the model started), and always goes when the turn ends: error,
 cancel, or the fallback line. Fast replies never get one.
 
+One clock per message: two turns on the same message (a retry, a second
+handler) share a single reaction, and it goes when the last of them ends.
+A remove that fails is tried once more, and an add that was interrupted is
+cleaned up too, so no clock is left behind (live 2026-11-30: duplicate
+clocks stayed on messages after the reply was posted).
+
 Only the reply request itself counts as "started". It is marked with
 ``reply_call()``; summarizer, memory, and other calls in the same turn are not.
 Everything runs on the event loop; nothing here blocks or raises.
@@ -22,6 +28,9 @@ import contextvars
 EMOJI = "\u23f0"  # alarm clock
 DELAY_S = 1.5
 _REMOVE_TIMEOUT_S = 5.0
+_REMOVE_RETRY_S = 1.0
+# message id -> how many live clocks are showing on it.
+_SHOWN: dict = {}
 
 _current: contextvars.ContextVar["WaitClock | None"] = contextvars.ContextVar("eche_wait_clock", default=None)
 _reply: contextvars.ContextVar[bool] = contextvars.ContextVar("eche_wait_clock_reply", default=False)
@@ -66,16 +75,44 @@ class WaitClock:
         self._adding = True
         await self._add()
 
+    def _key(self):
+        mid = getattr(self.message, "id", None)
+        return mid if mid is not None else id(self.message)
+
+    def _who(self):
+        """The bot user whose reaction is removed. remove_reaction(emoji, None) raises."""
+        if self.me is not None:
+            return self.me
+        guild = getattr(self.message, "guild", None)
+        me = getattr(guild, "me", None) if guild is not None else None
+        if me is not None:
+            return me
+        state = getattr(self.message, "_state", None)
+        return getattr(state, "user", None) if state is not None else None
+
     async def _add(self) -> None:
         add = getattr(self.message, "add_reaction", None)
         if add is None:
             return
+        key = self._key()
+        if _SHOWN.get(key, 0) > 0:
+            # Another turn's clock is already on this message: share it.
+            _SHOWN[key] += 1
+            self.added = True
+            if self.started or self.closed:
+                await self._remove()
+            return
+        _SHOWN[key] = _SHOWN.get(key, 0) + 1
         try:
             await add(self.emoji)
         except asyncio.CancelledError:
+            # The add may still have landed on Discord: count it as shown so
+            # close() takes it back.
+            self.added = True
             return
         except Exception as exc:  # no permission, message gone, ...
             _dprint(f"[wait-clock] add failed: {type(exc).__name__}")
+            _release(key)
             return
         self.added = True
         if self.started or self.closed:
@@ -85,12 +122,30 @@ class WaitClock:
         if not self.added:
             return
         self.added = False
+        if _release(self._key()) > 0:
+            return  # another live clock still owns the reaction
+        for attempt in range(2):
+            try:
+                await self._remove_once()
+                return
+            except Exception as exc:
+                _dprint(f"[wait-clock] remove failed: {type(exc).__name__}")
+            if attempt == 0:
+                with contextlib.suppress(Exception):
+                    await asyncio.sleep(_REMOVE_RETRY_S)
+
+    async def _remove_once(self) -> None:
+        who = self._who()
         remove = getattr(self.message, "remove_reaction", None)
-        try:
-            if remove is not None:
-                await remove(self.emoji, self.me)
-        except Exception as exc:
-            _dprint(f"[wait-clock] remove failed: {type(exc).__name__}")
+        if remove is not None and who is not None:
+            await remove(self.emoji, who)
+            return
+        clear = getattr(self.message, "clear_reaction", None)
+        if clear is not None:
+            await clear(self.emoji)
+            return
+        if remove is not None:
+            raise RuntimeError("no bot user to remove the reaction for")
 
     def posting(self) -> None:
         """The reply is about to be sent: no new clock, but one already there stays until posted()."""
@@ -132,6 +187,16 @@ class WaitClock:
         if self.added:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self._remove(), _REMOVE_TIMEOUT_S)
+
+
+def _release(key) -> int:
+    """One clock on ``key`` is gone. Returns how many are still showing."""
+    left = max(0, int(_SHOWN.get(key, 0)) - 1)
+    if left:
+        _SHOWN[key] = left
+    else:
+        _SHOWN.pop(key, None)
+    return left
 
 
 def current() -> WaitClock | None:
