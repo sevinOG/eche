@@ -19,6 +19,14 @@ from dataclasses import dataclass
 CTX_MIN = 2048
 CTX_MAX = 8192
 CTX_DEFAULT = 4096
+# Cloud providers (xAI, Groq, OpenRouter, Meta) are not the local server: the
+# 2048..8192 local window does not apply to them. Live 2026-11-30 Grok got a
+# 4096-token prompt and history was clipped without a word. Their budget is
+# CLOUD_CTX_DEFAULT unless ECHE_CLOUD_CTX moves it (kept inside the edges).
+CLOUD_BACKENDS = frozenset({"cloud", "groq", "xai", "grok", "openrouter", "open-router", "meta"})
+CLOUD_CTX_DEFAULT = 16384
+CLOUD_CTX_MIN = 8192
+CLOUD_CTX_MAX = 131072
 MARGIN = 64
 DEFAULT_RATIO = 3.2
 RATIO_MIN = 2.5
@@ -114,6 +122,9 @@ def chat_ctx() -> int:
     forced = _ctx_override.get()
     if forced is not None:
         return int(forced)
+    cloud = cloud_ctx()
+    if cloud is not None:
+        return cloud
     try:
         from core.runtime.config import chat_ctx as runtime_chat_ctx
     except ImportError:
@@ -125,6 +136,23 @@ def chat_ctx() -> int:
         # more than that is a 400 overflow (live 2026-11-30).
         return live
     return saved
+
+
+def cloud_ctx() -> int | None:
+    """The provider budget when chat runs on a cloud provider, else None.
+
+    Only an explicit ECHE_PROVIDER counts (the app always sets it), so a
+    bare test environment keeps the local window.
+    """
+    backend = (os.environ.get("ECHE_PROVIDER") or "").strip().lower()
+    if backend not in CLOUD_BACKENDS:
+        return None
+    raw = (os.environ.get("ECHE_CLOUD_CTX") or "").strip()
+    try:
+        value = int(float(raw)) if raw else CLOUD_CTX_DEFAULT
+    except (TypeError, ValueError):
+        value = CLOUD_CTX_DEFAULT
+    return max(CLOUD_CTX_MIN, min(CLOUD_CTX_MAX, value))
 
 
 def _live_server_ctx() -> int | None:
@@ -416,8 +444,43 @@ def recent_rows(messages) -> list[str]:
     return picked
 
 
+_CLIP_LOG_EVERY_S = 60.0
+_clip_logged: dict = {}
+
+
+def _note_clip(kind: str, detail: str) -> None:
+    """One GUI line when history or memory was cut to fit (at most once a minute per kind)."""
+    import time
+
+    now = time.monotonic()
+    last = _clip_logged.get(kind)
+    if last is not None and now - last < _CLIP_LOG_EVERY_S:
+        return
+    _clip_logged[kind] = now
+    line = f"{detail} to fit the {chat_ctx()}-token budget"
+    try:
+        from core.gui_bridge import log as gui_log
+
+        gui_log(line, channel="chat")
+    except Exception:
+        try:
+            from core.debuglog import dprint
+
+            dprint(f"ctx_budget: {line}")
+        except Exception:
+            pass
+
+
 def history_rows(turns) -> list:
     """Newest desktop turns that fit the history share. Copies, never the caller's dicts."""
+    picked = _history_rows(turns)
+    total = len(list(turns or []))
+    if total and len(picked) < total:
+        _note_clip("history", f"History clipped: kept {len(picked)} of {total} turns")
+    return picked
+
+
+def _history_rows(turns) -> list:
     rows = list(turns or [])
     if not rows:
         return []
@@ -484,7 +547,23 @@ def fit_user_turn(
     fixed_tokens: int | None = None,
     reply_tokens: int | None = None,
 ) -> str:
-    """Shrink memory and history. The latest message stays, clipped if it must."""
+    """Shrink memory and history. The latest message stays, clipped if it must.
+
+    A cut is logged (no text, only sizes) so clipping is never silent.
+    """
+    before = str(prompt or "")
+    out = _fit_user_turn(prompt, fixed_tokens=fixed_tokens, reply_tokens=reply_tokens)
+    if len(out) < len(before):
+        _note_clip("prompt", f"Prompt clipped from {len(before)} to {len(out)} chars (memory/history)")
+    return out
+
+
+def _fit_user_turn(
+    prompt: str,
+    *,
+    fixed_tokens: int | None = None,
+    reply_tokens: int | None = None,
+) -> str:
     budget = current_budget(fixed_tokens=fixed_tokens, reply_tokens=reply_tokens)
     text = str(prompt or "")
     room = budget.available_chars
@@ -763,7 +842,10 @@ def _default_reply() -> int:
 
 
 def _clamp_window(value: int) -> int:
-    return max(CTX_MIN, min(CTX_MAX, int(value)))
+    top = CTX_MAX
+    if cloud_ctx() is not None:
+        top = CLOUD_CTX_MAX
+    return max(CTX_MIN, min(top, int(value)))
 
 
 def _ratio() -> float:

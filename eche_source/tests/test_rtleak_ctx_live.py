@@ -26,6 +26,8 @@ def _server(alias="chat", ctx=6144, kind="chat", calls=0, loading=False):
 
 @pytest.fixture
 def mgr(monkeypatch):
+    # The local window applies to llama.cpp; cloud providers get their own budget.
+    monkeypatch.setenv("ECHE_PROVIDER", "llamacpp")
     manager_mod.reset_manager_for_tests()
     manager = manager_mod.get_manager()
     budget.clear_state()
