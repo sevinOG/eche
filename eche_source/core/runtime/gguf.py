@@ -29,11 +29,20 @@ class GgufEntry:
 
 
 def roots() -> list[Path]:
-    """``<user_dir>/models/gguf``, ``~/models``, then validated extra directories."""
-    from core.paths import user_dir
+    """Automatic folders, then validated extra directories.
+
+    Automatic: ``<user_dir>/models/gguf`` (where Eche downloads), the install's own
+    ``<package_root>/models/gguf`` when the data folder points elsewhere, and ``~/models``.
+    """
+    from core.paths import package_root, user_dir
     from core.runtime.config import extra_dirs_from_settings
 
-    found = [Path(user_dir()) / "models" / "gguf", Path.home() / "models"]
+    found = [Path(user_dir()) / "models" / "gguf"]
+    try:
+        found.append(Path(package_root()) / "models" / "gguf")
+    except Exception:
+        pass
+    found.append(Path.home() / "models")
     try:
         found.extend(extra_dirs_from_settings())
     except Exception:

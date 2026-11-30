@@ -179,8 +179,43 @@ def find_server_exe(backend=None, search_dirs=None, override=None) -> Path:
     if backend is None or str(backend).strip() == "":
         backend = public_value("runtime_backend")
     choice = _backend(str(backend or "auto"))
-    roots = list(search_dirs) if search_dirs is not None else [Path(_user_dir()) / "llama.cpp"]
-    builds = _collect_builds(roots)
+    if search_dirs is not None:
+        return _pick(choice, _collect_builds(list(search_dirs)))
+    # Eche's own install first, then the shared ~/llama.cpp other local apps use.
+    for group in default_server_roots():
+        try:
+            return _pick(choice, _collect_builds(group))
+        except RuntimeError:
+            continue
+    raise RuntimeError("llama-server not found")
+
+
+def default_server_roots() -> list[list[Path]]:
+    """Folders searched when no saved server path is set, in priority order.
+
+    1. ``<user_dir>/llama.cpp`` and ``<package_root>/llama.cpp`` (where Eche installs b12628).
+    2. ``~/llama.cpp`` (a shared folder other local apps use). Only executables named
+       ``llama-server(.exe)`` inside ``b*`` build folders are ever picked.
+    """
+    own: list[Path] = []
+    for maker in (_user_dir, _package_root):
+        try:
+            folder = Path(maker()) / "llama.cpp"
+        except Exception:
+            continue
+        if all(os.path.normcase(str(folder)) != os.path.normcase(str(item)) for item in own):
+            own.append(folder)
+    groups = [own] if own else []
+    try:
+        shared = Path.home() / "llama.cpp"
+    except Exception:
+        shared = None
+    if shared is not None and all(os.path.normcase(str(shared)) != os.path.normcase(str(item)) for item in own):
+        groups.append([shared])
+    return groups
+
+
+def _pick(choice: str, builds) -> Path:
     if choice == "hip":
         pool = [item for item in builds if item[0] == "hip"]
         if not pool:
@@ -331,3 +366,9 @@ def _user_dir() -> str:
     from core.paths import user_dir
 
     return user_dir()
+
+
+def _package_root() -> str:
+    from core.paths import package_root
+
+    return package_root()

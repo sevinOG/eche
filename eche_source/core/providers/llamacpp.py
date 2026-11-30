@@ -497,8 +497,10 @@ async def _managed(payload: dict, timeout: float) -> dict:
     try:
         exe = config.find_server_exe()
     except Exception as exc:
-        text = _scrub(str(exc).strip())
-        return {"error": text or "llama-server was not found."}
+        text = _scrub(str(exc).strip()) or "llama-server was not found"
+        if text.rstrip(".").lower() == "llama-server not found":
+            text = "llama-server was not found. Press Refresh in Settings to install it"
+        return {"error": text}
     try:
         footprint = swap.chat_footprint(
             getattr(match, "path", ""),
