@@ -1366,7 +1366,7 @@ async def _build_payload(
     backend = _provider_backend()
     thinking = _reasoning_for(payload)
     if backend == "llamacpp":
-        payload["chat_template_kwargs"] = {"enable_thinking": bool(thinking)}
+        payload["chat_template_kwargs"] = llama_template_kwargs(bool(thinking))
     elif backend == "meta":
         _meta_reasoning(payload, thinking)
     elif backend == "xai":
@@ -1377,6 +1377,26 @@ async def _build_payload(
         if backend == "openrouter":
             payload["reasoning"] = {"effort": "none", "exclude": True}
     return payload
+
+
+# llama.cpp passes chat_template_kwargs to the model's Jinja template.
+# Qwen-style templates read enable_thinking. Inkling 2's template ignores
+# enable_thinking and reads reasoning_effort: a name from
+# none/minimal/low/medium/high/xhigh/max or a number in [0, 0.99], default
+# 0.9 when unset (heavy thinking on every reply; live 2026-11-30 the whole
+# channel budget went to the trace). Names are used, not numbers: an unknown
+# name raises in that template, and these are also the names gpt-oss-style
+# templates use. Templates that do not read a key ignore it.
+LLAMA_EFFORT_OFF = "none"
+LLAMA_EFFORT_ON = "low"
+
+
+def llama_template_kwargs(thinking: bool) -> dict:
+    """chat_template_kwargs for one llama.cpp request."""
+    return {
+        "enable_thinking": bool(thinking),
+        "reasoning_effort": LLAMA_EFFORT_ON if thinking else LLAMA_EFFORT_OFF,
+    }
 
 
 # Meta Model API (dev.meta.ai/docs/reasoning, read 2026-11-30): Muse Wonder,
@@ -1509,7 +1529,7 @@ def _quiet_reasoning(payload: dict) -> None:
     if backend == "llamacpp":
         payload.pop("reasoning_effort", None)
         payload.pop("reasoning", None)
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        payload["chat_template_kwargs"] = llama_template_kwargs(False)
         return
     payload["reasoning_effort"] = "none"
     if backend == "openrouter":
@@ -2249,8 +2269,81 @@ def _parts_text(content, *, keep_reasoning: bool) -> str:
     return str(content)
 
 
+# Inkling 2 (thinkingmachines chat_template.jinja, read 2026-11-30) has no
+# <think> tags. Every turn is <|message_model|> followed by sections:
+# <|content_thinking|> for the trace, <|content_text|> for the answer, each
+# ended by <|end_message|>, and <|content_model_end_sampling|> at the end.
+# When llama-server passes those tokens through, only content_text is the
+# reply. Other <|...|> control tokens never belong in a reply.
+_NATIVE_THINK = "<|content_thinking|>"
+_NATIVE_TEXT = "<|content_text|>"
+_NATIVE_TOKEN = re.compile(r"<\|[a-z][a-z0-9_]*\|>")
+
+
+def _split_native(text: str) -> tuple[str, str] | None:
+    """(reply, trace) from Inkling's native sections, or None when there are none.
+
+    Text before the first section counts as trace when a thinking section
+    follows. A thinking section that never closes (the budget ran out) is
+    all trace, so the reply is empty.
+    """
+    raw = str(text or "")
+    if _NATIVE_THINK not in raw and _NATIVE_TEXT not in raw:
+        return None
+    reply_bits: list[str] = []
+    trace_bits: list[str] = []
+    mode = "lead"
+    pos = 0
+    lead = ""
+    for match in _NATIVE_TOKEN.finditer(raw):
+        chunk = raw[pos:match.start()]
+        pos = match.end()
+        if mode == "text":
+            reply_bits.append(chunk)
+        elif mode == "think":
+            trace_bits.append(chunk)
+        elif mode == "lead":
+            lead += chunk
+        token = match.group(0)
+        if token == _NATIVE_THINK:
+            mode = "think"
+        elif token == _NATIVE_TEXT:
+            mode = "text"
+        else:
+            # <|end_message|>, <|message_model|>, <|content_model_end_sampling|>, ...
+            mode = "none"
+    tail = raw[pos:]
+    if mode == "text":
+        reply_bits.append(tail)
+    elif mode in ("think", "lead"):
+        trace_bits.append(tail)
+    if lead.strip():
+        if _NATIVE_THINK in raw:
+            trace_bits.insert(0, lead)
+        else:
+            reply_bits.insert(0, lead)
+    reply = "\n".join(bit.strip() for bit in reply_bits if bit.strip())
+    trace = "\n".join(bit.strip() for bit in trace_bits if bit.strip())
+    return reply, trace
+
+
+def _native_trace(text: str) -> str:
+    split = _split_native(text)
+    return split[1] if split else ""
+
+
 def _strip_think(text: str) -> str:
-    """Drop think tags. Text after the last closer is the reply."""
+    """Drop think tags. Text after the last closer is the reply.
+
+    Inkling's native sections are split first: only <|content_text|> stays.
+    """
+    if not text:
+        return ""
+    native = _split_native(text)
+    if native is not None:
+        text = native[0]
+    if "<|" in text:
+        text = _NATIVE_TOKEN.sub("", text)
     if not text:
         return ""
     lower = text.lower()
@@ -2341,6 +2434,9 @@ def _trace_text(msg: dict | None) -> str:
         for key in ("reasoning", "reasoning_content"):
             raw_bits.append(_parts_text(msg.get(key), keep_reasoning=True))
     for raw in raw_bits:
+        native = _native_trace(raw or "")
+        if native and native not in chunks:
+            chunks.append(native)
         closed = False
         for inner in _THINK_BODY.findall(raw or ""):
             bit = inner.strip()
@@ -2388,6 +2484,24 @@ _PROSE_TALKS_ABOUT_USER = re.compile(
     r"mentioned|is (?:saying|referring|talking|trying)|just|posted|sent|shared|replied)\b",
     re.IGNORECASE,
 )
+# One of these alone marks a planning transcript (live 2026-11-30 Inkling:
+# 'Keep it short... Draft: "..." Hmm, that's decent', 'The message "the" is
+# ambiguous. Maybe they want...').
+_PROSE_STRONG = tuple(re.compile(p, re.IGNORECASE) for p in (
+    # A labelled draft of the reply: Draft: "..." / Draft 2: ... / Final reply:
+    r"(?:^|[\s.!?])(?:draft(?:\s*\d+)?|final (?:reply|answer|response)|possible (?:reply|response)|"
+    r"option \d+|attempt \d+)\s*:\s*[\"\u201c'*]",
+    r"(?:^|[.!?]\s+)draft(?:\s*\d+)?\s*:",
+    # Commentary on its own draft.
+    r"\bhmm,?\s+(?:that'?s|this is|that is) (?:decent|good|fine|okay|ok|better|too long|"
+    r"too short|close)\b",
+    # Reading the incoming message as a task.
+    r"\bthe (?:message|request|question|input) [\"\u201c'][^\"\u201d']{0,80}[\"\u201d'] "
+    r"(?:is|seems|could be|might be) (?:ambiguous|unclear|vague|short|a (?:greeting|question|typo))\b",
+    r"\b(?:maybe|perhaps|probably) the user (?:wants?|means?|is asking)\b",
+    r"\bso I should\b",
+    r"\b(?:I|we) (?:need|have) to (?:respond|reply|answer) (?:as|in character|with|briefly)\b",
+))
 _PROSE_PLANNING = tuple(re.compile(p, re.IGNORECASE) for p in (
     r"\bI should (?:describe|respond|reply|answer|say|keep|mention|acknowledge|point out|probably|"
     r"stay|be|make|ask|note|explain)\b",
@@ -2398,6 +2512,14 @@ _PROSE_PLANNING = tuple(re.compile(p, re.IGNORECASE) for p in (
     r"\b(?:stay|staying|keep|keeping) in character\b",
     r"\bEche(?:'s)? (?:persona|personality|should|would)\b",
     r"\b(?:so|okay|ok|alright),? (?:the|they|so) (?:user|image|message|request)\b",
+    r"(?:^|[.!?]\s+)keep it (?:short|brief|casual|simple|light|punchy|snappy)\b",
+    r"(?:^|[.!?]\s+)hmm,",
+    r"\b(?:the )?(?:reply|response|answer) should be\b",
+    r"\blet'?s (?:go with|write|respond|reply|keep it|craft|try)\b",
+    r"(?:^|[.!?]\s+)alternatively,",
+    r"\bthey (?:might|may|could) (?:want|mean|be asking)\b",
+    r"\b(?:maybe|perhaps|probably) (?:they|he|she) (?:want|wants|mean|means|are asking|is asking)\b",
+    r"\bis (?:ambiguous|unclear)\b",
 ))
 
 
@@ -2406,13 +2528,33 @@ def reasoning_prose(text: str) -> bool:
 
     Live 2026-11-30 14:09 ET Inkling posted "So the image is the result of
     that edit. The user asks what it's supposed to be. I should describe
-    it. ..." after an empty think block. One talk-about-the-user phrase, or
-    two planning phrases, mark it; a normal reply has neither.
+    it. ..." after an empty think block; 15:29/15:35 ET it posted 'Keep it
+    short... Draft: "..." Hmm, that's decent' and 'The message "the" is
+    ambiguous. Maybe they want...'. One talk-about-the-user phrase or one
+    strong planning marker, or two weaker planning phrases, mark it; a
+    normal reply has none of these.
     """
     body = " ".join(str(text or "").split())
     if not body:
         return False
     if _PROSE_TALKS_ABOUT_USER.search(body):
+        return True
+    if any(pattern.search(body) for pattern in _PROSE_STRONG):
+        return True
+    return sum(1 for pattern in _PROSE_PLANNING if pattern.search(body)) >= 2
+
+
+def planning_prose(text: str) -> bool:
+    """Planning or draft text that must not be stored in memory.
+
+    Memory facts are written about "the user", so the talk-about-the-user
+    rule is left out here; the strong markers, or two weaker planning
+    phrases, still mark it.
+    """
+    body = " ".join(str(text or "").split())
+    if not body:
+        return False
+    if any(pattern.search(body) for pattern in _PROSE_STRONG if pattern.pattern != r"\bso I should\b"):
         return True
     return sum(1 for pattern in _PROSE_PLANNING if pattern.search(body)) >= 2
 
@@ -3269,6 +3411,12 @@ async def _call_groq_turn(
             if retry is not None:
                 retry_msg, retry_reason = retry
                 retry_raw = _message_text(retry_msg)
+                if retry_raw.strip() and not local_chat and reasoning_prose(_visible_reply(retry_raw)):
+                    # The retry still reads like planning: never posted. An
+                    # empty reply makes Discord use the fallback line.
+                    _note_retry_prose(retry_raw)
+                    retry_msg = {**retry_msg, "content": "", "reasoning_content": retry_raw}
+                    retry_raw = ""
                 if retry_raw.strip() or _trace_text(retry_msg):
                     msg = retry_msg
                     reason = retry_reason
@@ -3406,9 +3554,24 @@ def _note_thinks_anyway(model: str) -> None:
 
 def _think_in_tags(payload: dict) -> None:
     """llama.cpp: thinking on for this call, so the server parses the trace out."""
-    payload["chat_template_kwargs"] = {"enable_thinking": True}
+    payload["chat_template_kwargs"] = llama_template_kwargs(True)
     payload["_reasoning"] = "on"
     payload["_always_thinks"] = True
+
+
+def _raw_no_trace(payload: dict, json_mode: bool) -> None:
+    """A summarizer call to a model that thinks anyway.
+
+    JSON mode: the server grammar allows only JSON, so the closed empty think
+    block stays (Qwen needs it to skip its trace). Prose: think in the
+    model's own tags with the thinking budget on top, since an empty <think>
+    block made Inkling write its planning as prose.
+    """
+    if json_mode and payload.get("response_format"):
+        _prefill_no_think(payload)
+        return
+    _think_in_tags(payload)
+    payload["max_tokens"] = int(payload.get("max_tokens") or 0) + _think_room()
 
 
 def _prefill_no_think(payload: dict) -> None:
@@ -3424,7 +3587,7 @@ def _prefill_no_think(payload: dict) -> None:
         return
     messages.append({"role": "assistant", "content": NO_THINK_PREFILL})
     payload["messages"] = messages
-    payload["chat_template_kwargs"] = {"enable_thinking": False}
+    payload["chat_template_kwargs"] = llama_template_kwargs(False)
     payload["_prefilled"] = True
 
 
@@ -3455,8 +3618,12 @@ def _first_call_tokens(visible: int, *, local_chat: bool, backend: str, model: s
             # _meta_reasoning adds META_REASONING_ROOM on top when it builds the payload.
             want -= META_REASONING_ROOM
         return max(visible, clamp_reply_tokens(want))
-    if backend != "llamacpp" or not (reasoning_enabled() or _thinks_anyway(model)):
+    if backend != "llamacpp":
         return visible
+    # Every llama.cpp reply gets room for a trace, not only once a model was
+    # caught thinking: the first Inkling reply after a start spent the whole
+    # 64/80-token channel cap on its trace (live 2026-11-30). The visible
+    # length is still trimmed to the channel target afterwards.
     return max(visible, clamp_reply_tokens(visible + _think_room()))
 
 
@@ -3479,6 +3646,17 @@ def fit_channel_length(text: str, visible: int) -> str:
 CHANNEL_TRACE_RETRY_ROOM = 512
 
 
+def _note_retry_prose(text: str) -> None:
+    """One GUI line when a trace-only retry still came back as planning prose."""
+    try:
+        from core.gui_bridge import log as gui_log
+
+        gui_log(f"Retry still read like the model's planning ({len(text or '')} chars); "
+                "posting the fallback line instead", channel="chat")
+    except Exception:
+        pass
+
+
 def _note_channel_trace_retry(visible: int, retry) -> None:
     """One GUI line so a channel trace-only reply and its retry show in the log."""
     from core.ctx_budget import clamp_reply_tokens
@@ -3494,8 +3672,9 @@ def _note_channel_trace_retry(visible: int, retry) -> None:
 
         gui_log(
             f"Channel reply was only a thinking trace at {int(visible)} tokens; retried with "
-            f"thinking off, the think block closed, and up to "
-            f"{clamp_reply_tokens(int(visible) + CHANNEL_TRACE_RETRY_ROOM)} tokens: {outcome}",
+            f"thinking in its tags and up to "
+            f"{clamp_reply_tokens(max(int(visible) + CHANNEL_TRACE_RETRY_ROOM, int(visible) + _think_room()))} "
+            f"tokens: {outcome}",
             channel="chat",
         )
     except Exception:
@@ -3517,17 +3696,26 @@ async def _trace_only_retry(
     flatten: bool = False,
     room: int = 0,
 ):
-    """One more llama.cpp call with thinking off and twice the room.
+    """One more llama.cpp call after a trace-only reply, with real room.
 
-    ``room`` adds tokens on top (the Discord channel cap is ~64-80 tokens,
-    less than a short trace). Still never more than a quarter of the window.
+    Thinking stays on, in the model's own tags, with the thinking budget on
+    top of the reply, so the server (or _strip_think) keeps the trace out.
+    The old retry closed an empty <think> block instead; Inkling has no
+    <think> tags and wrote its planning as plain prose after it, and that
+    prose was posted (live 2026-11-30 15:29 and 15:35 ET). ``room`` adds
+    tokens on top. Still never more than a quarter of the window.
     Returns (message, finish_reason), or None when the call failed.
     """
     from core.ctx_budget import clamp_reply_tokens
     from core.safety import MinorsBlocked
 
     bigger = clamp_reply_tokens(
-        max(int(visible) * 2, int(visible) + 256, int(visible) + max(0, int(room)))
+        max(
+            int(visible) * 2,
+            int(visible) + 256,
+            int(visible) + max(0, int(room)),
+            int(visible) + _think_room(),
+        )
     )
     messages = chat_messages(
         prompt,
@@ -3546,10 +3734,10 @@ async def _trace_only_retry(
         )
     except MinorsBlocked:
         return None
-    _quiet_reasoning(payload)
     if _provider_backend() == "llamacpp":
-        # enable_thinking=false alone was ignored live; close the think block.
-        _prefill_no_think(payload)
+        _think_in_tags(payload)
+    else:
+        _quiet_reasoning(payload)
     if flatten:
         _flatten_image_messages(payload.get("messages"))
     try:
@@ -3871,7 +4059,7 @@ async def call_groq_raw(
         # A grammar from the server: JSON from the first token, no prose or trace.
         payload["response_format"] = {"type": "json_object"}
     if llama and _thinks_anyway(use_model):
-        _prefill_no_think(payload)
+        _raw_no_trace(payload, json_mode)
     data = await _async_post(url, payload, _headers(), timeout=90)
     if isinstance(data, dict) and "error" in data and payload.get("response_format") \
             and _json_mode_rejected(data["error"]):
@@ -3890,12 +4078,13 @@ async def call_groq_raw(
             f"[{_config_snapshot()}]"
         )
     text = drop_safety_preamble(_strip_think(_message_text(msg)))
-    if llama and not text.strip() and _trace_text(msg) and not payload.get("_prefilled"):
+    if llama and not text.strip() and _trace_text(msg) and not payload.get("_prefilled") \
+            and not payload.get("_always_thinks"):
         # Thinking was off and the model thought anyway until the budget ran
         # out (live: the memory summarizer got 616 tokens of trace and no
         # JSON). Once more, starting after a closed think block.
         _note_thinks_anyway(use_model)
-        _prefill_no_think(payload)
+        _raw_no_trace(payload, json_mode)
         data = await _async_post(url, payload, _headers(), timeout=90)
         if "error" in data:
             return f"ERROR: {data['error']}"

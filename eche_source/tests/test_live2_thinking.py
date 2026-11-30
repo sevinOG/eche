@@ -1,4 +1,4 @@
-"""llama.cpp models that think with thinking off: close the think block, give real room. Mocks only."""
+"""llama.cpp models that think with thinking off: real room, think in tags, no prose retry. Mocks only."""
 
 from __future__ import annotations
 
@@ -63,17 +63,58 @@ def _last(payload):
     return payload["messages"][-1]
 
 
-def test_channel_retry_closes_the_think_block_with_real_room(llama):
+def test_channel_first_call_has_trace_room_and_effort_off(llama):
+    # Live 2026-11-30: the first Inkling reply after a start had only 80 tokens, all trace.
+    sent, replies = llama
+    replies.append(_msg("hey!"))
+    assert _turn().reply == "hey!"
+    assert sent[0]["max_tokens"] == 80 + 1024
+    assert sent[0]["chat_template_kwargs"] == {"enable_thinking": False, "reasoning_effort": "none"}
+
+
+def test_channel_retry_thinks_in_tags_with_real_room_and_no_prefill(llama):
+    # Live 2026-11-30 15:29/15:35 ET: the empty-<think> retry made Inkling write its planning
+    # as prose, and it was posted. The retry now keeps thinking in tags.
     sent, replies = llama
     replies.append(_msg("", "Okay, the user says hey. I should", "length"))
     replies.append(_msg("hey! what's up"))
     assert _turn().reply == "hey! what's up"
     assert len(sent) == 2
-    assert sent[0]["max_tokens"] == 80
     assert _last(sent[0])["role"] != "assistant"
-    assert sent[1]["max_tokens"] == 80 + client.CHANNEL_TRACE_RETRY_ROOM
-    assert _last(sent[1]) == {"role": "assistant", "content": client.NO_THINK_PREFILL}
-    assert sent[1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert sent[1]["max_tokens"] == 80 + 1024
+    assert _last(sent[1])["role"] != "assistant"
+    assert sent[1]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
+
+
+@pytest.mark.parametrize("prose", [
+    'Keep it short and casual. Draft: "hey whats up" Hmm, that\'s decent.',
+    'The message "the" is ambiguous. Maybe they want me to finish it.',
+    "So the image is the result of that edit. The user asks what it's supposed to be.",
+])
+def test_channel_retry_that_is_still_planning_is_never_posted(llama, prose):
+    sent, replies = llama
+    replies.append(_msg("", "thinking...", "length"))
+    replies.append(_msg(prose))
+    assert _turn().reply == ""
+    assert len(sent) == 2
+
+
+def test_native_inkling_sections_keep_only_the_text(llama):
+    sent, replies = llama
+    replies.append(_msg(
+        "<|message_model|><|content_thinking|>Keep it short. Draft: \"yo\"<|end_message|>"
+        "<|message_model|><|content_text|>yo, what's good?<|end_message|><|content_model_end_sampling|>"
+    ))
+    assert _turn().reply == "yo, what's good?"
+    assert len(sent) == 1
+
+
+def test_native_unclosed_thinking_is_a_trace_not_a_reply(llama):
+    sent, replies = llama
+    replies.append(_msg("<|content_thinking|>The user asks about cats. I should", finish="length"))
+    replies.append(_msg("<|content_thinking|>ok<|end_message|><|content_text|>cats rule<|end_message|>"))
+    assert _turn().reply == "cats rule"
+    assert len(sent) == 2
 
 
 def test_model_that_ignores_the_toggle_thinks_in_tags_next_time(llama):
@@ -87,7 +128,7 @@ def test_model_that_ignores_the_toggle_thinks_in_tags_next_time(llama):
     assert _turn().reply == "second"
     assert len(sent) == 3  # no wasted call the second time
     assert _last(sent[2])["role"] != "assistant"
-    assert sent[2]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert sent[2]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
     assert sent[2]["max_tokens"] == 80 + 1024
 
 
@@ -104,7 +145,7 @@ def test_thinking_on_gives_the_channel_room_for_the_trace(llama, monkeypatch):
     replies.append(_msg("hi!", "short trace"))
     assert _turn().reply == "hi!"
     assert sent[0]["max_tokens"] == 80 + 1024  # under a quarter of 6144
-    assert sent[0]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert sent[0]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
     assert _last(sent[0])["role"] != "assistant"
 
 
@@ -124,18 +165,31 @@ def test_desktop_chat_keeps_its_budget(llama):
     assert sent[0]["max_tokens"] == client.local_completion_tokens()
 
 
-def test_summarizer_call_retries_after_a_trace_and_then_prefills(llama):
+def test_summarizer_prose_call_retries_in_tags_with_room(llama):
     sent, replies = llama
     replies.append(_msg("", "Let me think about the memory edits", "length"))
     replies.append(_msg('{"add": [], "update": []}'))
     raw = asyncio.run(client.call_groq_raw("Summarize", max_completion_tokens=616))
     assert json.loads(raw) == {"add": [], "update": []}
     assert len(sent) == 2
-    assert _last(sent[1])["content"] == client.NO_THINK_PREFILL
+    assert sent[0]["chat_template_kwargs"]["reasoning_effort"] == "none"
+    assert _last(sent[1])["content"] != client.NO_THINK_PREFILL
+    assert sent[1]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
+    assert sent[1]["max_tokens"] == sent[0]["max_tokens"] + 1024
     replies.append(_msg('{"kept": []}'))
     asyncio.run(client.call_groq_raw("Summarize again", max_completion_tokens=616))
     assert len(sent) == 3
-    assert _last(sent[2])["content"] == client.NO_THINK_PREFILL
+    assert _last(sent[2])["content"] != client.NO_THINK_PREFILL
+    assert sent[2]["chat_template_kwargs"]["enable_thinking"] is True
+
+
+def test_summarizer_json_call_keeps_the_prefill(llama):
+    sent, replies = llama
+    client._THINKS_ANYWAY.add("inkling-2-mini-uncensored-ad-q4_k")
+    replies.append(_msg('{"kept": []}'))
+    asyncio.run(client.call_groq_json("Summarize", max_completion_tokens=616))
+    assert sent[0]["response_format"] == {"type": "json_object"}
+    assert _last(sent[0])["content"] == client.NO_THINK_PREFILL
 
 
 def test_summarizer_on_a_well_behaved_model_is_one_call(llama):

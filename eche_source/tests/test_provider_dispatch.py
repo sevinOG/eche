@@ -183,10 +183,11 @@ def test_payload_omits_reasoning_and_private_keys(clean_env, monkeypatch):
     payload = asyncio.run(client._build_payload(
         [{"role": "user", "content": "hi"}], "local-alias", 32, 0.2,
     ))
-    assert payload["chat_template_kwargs"] == {"enable_thinking": True}
+    # reasoning_effort goes to the template (Inkling 2 reads it), not the top level.
+    assert payload["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
     assert "reasoning_effort" not in payload
     body = client._request_body(payload)
-    assert body["chat_template_kwargs"] == {"enable_thinking": True}
+    assert body["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
     assert not any(str(key).startswith("_") for key in body)
 
 

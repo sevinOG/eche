@@ -25,6 +25,14 @@ LIVE = ("So the image is the result of that edit. The user asks what it's suppos
     "Okay, the user wants a joke about cats.",
     "They said hi. I should respond warmly and keep it short. Let me think of something fun.",
     "I need to answer in character. My reply should be short.",
+    # Live 2026-11-30 15:29/15:35 ET (Inkling, retry after an empty think block).
+    'Keep it short and casual. Draft: "hey whats up" Hmm, that\'s decent.',
+    'The message "the" is ambiguous. Maybe they want me to finish the sentence.',
+    "So I should answer briefly and stay in character.",
+    "Draft: Sure thing, buddy!",
+    "They said hi. Keep it short. Let's go with a casual greeting.",
+    "Hmm, they might want a joke. The reply should be one line.",
+    'Okay, that\'s good. Final reply: "sup"',
 ])
 def test_reasoning_prose_is_caught(text):
     assert reasoning_prose(text)
@@ -37,6 +45,19 @@ def test_reasoning_prose_is_caught(text):
     "you asked what it's supposed to be: a mushroom in a stahlhelm",
     "the user manual says to hold the button for 5 seconds",
     "",
+    "Hmm, not sure about that one honestly.",
+    "Maybe they want pizza, ask them lol",
+    "Keep it short? nah I talk a lot",
+    "I drafted a letter yesterday: it was long.",
+    "That's decent advice tbh",
+    "The message was clear: no more pineapple pizza.",
+    "Let's go with tacos tonight!",
+    "Sure! Draft beer is the best beer.",
+    "ok that's fine, see you tomorrow",
+    "Alternatively, you could just ask him.",
+    "Perhaps they wanted to sleep in.",
+    "You want the short version? Keep it simple: buy low, sell high.",
+    "Arr, I be Captain Eche, and ye be walkin' the plank!",
 ])
 def test_normal_replies_pass(text):
     assert not reasoning_prose(text)

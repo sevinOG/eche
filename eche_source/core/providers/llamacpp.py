@@ -197,14 +197,27 @@ def _auth_headers() -> dict:
     return headers
 
 
+# Effort names Inkling 2's template accepts (an unknown name raises there).
+_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
+
+
 def _wire_body(payload: dict, *, model: str = "") -> dict:
     body = {
         key: value
         for key, value in (payload or {}).items()
         if not str(key).startswith("_")
     }
-    body.pop("reasoning_effort", None)
+    effort = body.pop("reasoning_effort", None)
     body.pop("reasoning", None)
+    # llama-server ignores a top-level reasoning_effort; the template reads it
+    # from chat_template_kwargs (Inkling 2 defaults to 0.9 without it). A
+    # caller's explicit chat_template_kwargs value wins.
+    kwargs = body.get("chat_template_kwargs")
+    kwargs = dict(kwargs) if isinstance(kwargs, dict) else {}
+    if "reasoning_effort" not in kwargs and isinstance(effort, str) and effort.strip().lower() in _EFFORTS:
+        kwargs["reasoning_effort"] = effort.strip().lower()
+    if kwargs:
+        body["chat_template_kwargs"] = kwargs
     if isinstance(body.get("messages"), list):
         # Strict templates (Qwen) raise on a system message that is not first.
         from core.providers.template_roles import normalize

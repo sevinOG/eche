@@ -154,7 +154,8 @@ def test_discord_turn_condenses_instead_of_dropping(llama):
     user = _user(sent[0])
     assert user.endswith(LATEST)
     assert "Miso" in user
-    assert sent[0]["max_tokens"] == 61  # the visible reply budget stays
+    # The visible target stays 61; llama.cpp gets trace room on top (quarter of the window).
+    assert sent[0]["max_tokens"] == budget.clamp_reply_tokens(61 + client._think_room())
 
 
 def test_overflow_400_retries_once_under_a_smaller_window(llama, monkeypatch):

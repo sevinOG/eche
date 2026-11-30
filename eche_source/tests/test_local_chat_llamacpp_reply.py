@@ -71,7 +71,8 @@ def test_local_budget_is_not_the_discord_cap(llama):
     assert sent[-1]["max_tokens"] == 512
     replies.append(_msg("Hi there."))
     assert _turn(1234).reply == "Hi there."
-    assert sent[-1]["max_tokens"] == 61
+    # Discord: the 61-token target plus trace room, under a quarter of 4096.
+    assert sent[-1]["max_tokens"] == 1024
 
 
 def test_local_budget_respects_a_small_window(llama, monkeypatch):
@@ -81,7 +82,7 @@ def test_local_budget_respects_a_small_window(llama, monkeypatch):
     assert client.local_completion_tokens() == 512  # a quarter of 2048
 
 
-def test_local_trace_only_retries_once_with_thinking_off(llama):
+def test_local_trace_only_retries_once_thinking_in_tags(llama):
     sent, replies = llama
     replies.append(_msg("", "Let me think about hello...", "length"))
     replies.append(_msg("Hello back."))
@@ -89,7 +90,7 @@ def test_local_trace_only_retries_once_with_thinking_off(llama):
     assert turn.reply == "Hello back."
     assert len(sent) == 2
     assert sent[1]["max_tokens"] == 1024
-    assert sent[1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert sent[1]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
 
 
 def test_local_trace_only_twice_shows_the_trace(llama):
@@ -103,7 +104,7 @@ def test_local_trace_only_twice_shows_the_trace(llama):
     assert turn.cut is False
 
 
-def test_discord_trace_only_retries_with_thinking_off_and_room(llama):
+def test_discord_trace_only_retries_in_tags_with_room(llama):
     # Live 2026-11-30: every channel reply stopped at n_gen=80 with only a trace.
     sent, replies = llama
     replies.append(_msg("", "Thinking about it", "length"))
@@ -111,9 +112,11 @@ def test_discord_trace_only_retries_with_thinking_off_and_room(llama):
     turn = _turn(4321)
     assert turn.reply == "Hey, doing good."
     assert len(sent) == 2
-    assert sent[0]["max_tokens"] == 61
-    assert sent[1]["max_tokens"] == 61 + client.CHANNEL_TRACE_RETRY_ROOM
-    assert sent[1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert sent[0]["max_tokens"] == 1024
+    assert sent[0]["chat_template_kwargs"] == {"enable_thinking": False, "reasoning_effort": "none"}
+    assert sent[1]["max_tokens"] == 1024
+    assert sent[1]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
+    assert sent[1]["messages"][-1]["role"] != "assistant"  # no empty-think prefill
 
 
 def test_discord_retries_even_when_thinking_is_on(llama, monkeypatch):
@@ -122,7 +125,7 @@ def test_discord_retries_even_when_thinking_is_on(llama, monkeypatch):
     replies.append(_msg("", "Thinking about it", "length"))
     replies.append(_msg("Sure."))
     assert _turn(4321).reply == "Sure."
-    assert sent[1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert sent[1]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
 
 
 def test_discord_retry_budget_stays_under_a_quarter_window(llama, monkeypatch):
