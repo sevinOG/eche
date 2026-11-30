@@ -170,6 +170,30 @@ def part_stub(text: str) -> bool:
     return bool(re.search(r"hold tight|coming right up|one moment|wait", rest, re.I)) or len(rest) <= 24
 
 
+def asks_to_see_memory(text: str) -> bool:
+    """A plain request to see their own memory or context, for the
+    deterministic dump. Narrower than asks_for_memory: "my memory is bad"
+    or "your context window" does not count; "show me my context", "show me
+    my memory", "what do you remember about me" do."""
+    raw = " ".join((text or "").split())
+    if not raw or not asks_for_memory(raw):
+        return False
+    return bool(
+        re.search(
+            r"(?:"
+            r"\b(?:show|give|tell|send|post|list|print|display)\s+(?:me\s+)?(?:all\s+)?(?:of\s+)?"
+            r"(?:my|the)\s+(?:stored\s+|saved\s+|current\s+|full\s+)?(?:memory|memories|context|notes|profile)\b"
+            r"|\b(?:see|view|read|dump)\s+(?:all\s+)?(?:of\s+)?my\s+(?:stored\s+|saved\s+)?(?:memory|memories|context)\b"
+            r"|\bdump\s+(?:the\s+)?(?:memory|context)\b"
+            r"|\bwhat(?:'s|\s+is)\s+in\s+my\s+(?:memory|context)\b"
+            r"|\bwhat\s+(?:do\s+)?you\s+(?:know|remember|have\s+stored|have\s+saved)\s+about\s+me\b"
+            r")",
+            raw,
+            re.IGNORECASE,
+        )
+    )
+
+
 def asks_for_memory(text: str) -> bool:
     """True when they explicitly ask to see their own memory or context."""
     raw = " ".join((text or "").split())

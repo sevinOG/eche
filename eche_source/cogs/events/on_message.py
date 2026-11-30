@@ -330,6 +330,22 @@ def _remember_clip(text: str) -> str:
     return body[: max(1, cap - 1)].rstrip() + "…"
 
 
+def _auto_memory_call(text: str, speaker_is_owner: bool, admin_on: bool) -> dict | None:
+    """A context_raw call when they plainly ask to see their own memory and the tool is on."""
+    try:
+        from core.guardrails import asks_to_see_memory
+        from core.tools_context import TOOL_NAME
+
+        if not asks_to_see_memory(text or ""):
+            return None
+        names = visible_names(speaker_is_owner=speaker_is_owner, admin_enabled=admin_on)
+        if TOOL_NAME not in set(names or ()):
+            return None
+        return {"name": TOOL_NAME, "arguments": {}}
+    except Exception:
+        return None
+
+
 class _AutoTurn:
     """Stands in for the first model turn when the clip is watched first."""
 
@@ -770,8 +786,9 @@ class OnMessage(commands.Cog):
         # are left out of the list the model receives.
         admin_on = admin_tools_enabled()
         admin_visible = bool(speaker_is_owner and admin_on)
-        # Every offered tool, context_raw included. The model decides when
-        # someone is asking about their own memory; there is no phrase trigger.
+        # Every offered tool, context_raw included. A plain "show me my
+        # context/memory" runs the dump directly (_auto_memory_call); any
+        # other memory question is left to the model.
         offered = specs_for(speaker_is_owner=speaker_is_owner, admin_enabled=admin_on)
         # A video or audio clip on this message, or on the message it
         # replies to, is watched first; the model does not get to skip it
@@ -798,7 +815,13 @@ class OnMessage(commands.Cog):
                 auto_call, auto_reason = None, "error"
             if auto_call:
                 dprint(f"[on_message] auto watch: {auto_reason}")
-        if auto_call:
+        memory_call = None if auto_call else _auto_memory_call(cleaned, speaker_is_owner, admin_on)
+        if memory_call:
+            # "Show me my context": the dump runs every time. Cloud models
+            # answered evasively instead of calling the tool (live 2026-11-30).
+            dprint("[on_message] auto context dump")
+            turn = _AutoTurn(tool_calls=[memory_call])
+        elif auto_call:
             turn = _AutoTurn(tool_calls=[auto_call])
         else:
             turn = await call_groq_turn(
@@ -884,6 +907,23 @@ class OnMessage(commands.Cog):
             except Exception as e:
                 dprint(f"[on_message] tool delivery failed: {e}")
                 ran_tools = False
+        if memory_call and not ran_tools and not quota_reply:
+            # The dump did not post (a toggle flipped mid-turn): answer normally.
+            try:
+                turn = await call_groq_turn(
+                    prompt,
+                    user_id=message.author.id,
+                    max_completion_tokens=completion_tokens,
+                    tools=offered,
+                    extra_system=admin_injection(enabled=admin_visible),
+                    images=all_images or None,
+                )
+                reply = turn.reply or ""
+                quota_reply = turn.quota or reply.strip().lower().startswith(
+                    "sorry, i'm being rate limited"
+                )
+            except Exception as e:
+                dprint(f"[on_message] context dump fallback reply failed: {type(e).__name__}")
         if auto_call and not ran_tools and not quota_reply:
             # The auto watch did not run (a toggle flipped mid-turn, or it
             # failed before posting). Answer normally, without the watch
