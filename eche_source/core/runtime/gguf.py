@@ -1,0 +1,204 @@
+# Ported from Waerhouse f8f1490 (waerhouse/runtime/gguf.py). Keep Waerhouse imports out of this file.
+"""Find chat GGUF files on disk. Ollama's folder is only read.
+
+The checker does not use this module. It loads the pinned catalog paths.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+_FILE_CAP = 500
+_SPLIT = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
+_MODEL_TYPE = "application/vnd.ollama.image.model"
+_PROJECTOR_TYPE = "application/vnd.ollama.image.projector"
+
+
+@dataclass(frozen=True)
+class GgufEntry:
+    alias: str
+    path: str
+    mmproj: str
+    size: int
+    source: str
+    read_only: bool
+
+
+def roots() -> list[Path]:
+    """``<user_dir>/models/gguf``, ``~/models``, then validated extra directories."""
+    from core.paths import user_dir
+    from core.runtime.config import extra_dirs_from_settings
+
+    found = [Path(user_dir()) / "models" / "gguf", Path.home() / "models"]
+    try:
+        found.extend(extra_dirs_from_settings())
+    except Exception:
+        pass
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for path in found:
+        key = os.path.normcase(str(path))
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
+
+
+def discover(scan_dirs=None, *, include_ollama: bool = True, ollama_root=None) -> list[GgufEntry]:
+    """Folder entries, then read-only Ollama manifests. At most 500 files. Never raises."""
+    try:
+        return _discover(scan_dirs, include_ollama=include_ollama, ollama_root=ollama_root)
+    except Exception:
+        return []
+
+
+def _discover(scan_dirs, *, include_ollama: bool, ollama_root) -> list[GgufEntry]:
+    folders = list(scan_dirs) if scan_dirs is not None else roots()
+    files: list[Path] = []
+    for folder in folders:
+        if len(files) >= _FILE_CAP:
+            break
+        try:
+            if not Path(folder).is_dir():
+                continue
+            found = sorted(
+                path for path in Path(folder).rglob("*.gguf")
+                if path.is_file() and not path.is_symlink()
+            )
+        except OSError:
+            continue
+        for path in found:
+            if len(files) >= _FILE_CAP:
+                break
+            files.append(path)
+    entries: list[GgufEntry] = []
+    seen: set[str] = set()
+    for path in files:
+        if path.name.lower().startswith("mmproj"):
+            continue
+        alias = _SPLIT.sub("", path.stem)
+        if not alias or alias.lower() in seen:
+            continue
+        seen.add(alias.lower())
+        try:
+            size = int(path.stat().st_size)
+        except OSError:
+            size = 0
+        entries.append(GgufEntry(
+            alias=alias,
+            path=str(path),
+            mmproj=_mmproj_beside(path),
+            size=size,
+            source="folder",
+            read_only=False,
+        ))
+    if include_ollama and len(files) < _FILE_CAP:
+        for entry in _ollama_refs(ollama_root):
+            if entry.alias.lower() in seen:
+                continue
+            seen.add(entry.alias.lower())
+            entries.append(entry)
+    return entries
+
+
+def _mmproj_beside(path: Path) -> str:
+    """A user-managed projector beside a chat model. The checker never calls this."""
+    try:
+        projects = sorted(
+            item for item in path.parent.glob("*.gguf")
+            if item.is_file() and not item.is_symlink() and item.name.lower().startswith("mmproj")
+        )
+    except OSError:
+        return ""
+    return str(projects[0]) if projects else ""
+
+
+def _ollama_refs(root) -> list[GgufEntry]:
+    base = Path(root) if root is not None else Path.home() / ".ollama"
+    manifests = base / "models" / "manifests"
+    blobs = base / "models" / "blobs"
+    try:
+        if not manifests.is_dir():
+            return []
+        files = sorted(path for path in manifests.rglob("*") if path.is_file() and not path.is_symlink())
+    except OSError:
+        return []
+    entries: list[GgufEntry] = []
+    seen: set[str] = set()
+    for manifest in files[:_FILE_CAP]:
+        try:
+            payload = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        model_blob = ""
+        projector = ""
+        model_size = 0
+        for layer in payload.get("layers") or []:
+            if not isinstance(layer, dict):
+                continue
+            media = str(layer.get("mediaType") or "")
+            blob = _blob_path(blobs, str(layer.get("digest") or ""))
+            if not blob:
+                continue
+            if media == _MODEL_TYPE and not model_blob:
+                model_blob = blob
+                try:
+                    model_size = int(layer.get("size") or 0)
+                except (TypeError, ValueError):
+                    model_size = 0
+            elif media == _PROJECTOR_TYPE and not projector:
+                projector = blob
+        if not model_blob:
+            continue
+        try:
+            rel = manifest.relative_to(manifests).parts
+        except ValueError:
+            continue
+        name = rel[-2] if len(rel) >= 2 else rel[-1]
+        tag = rel[-1] if len(rel) >= 2 else "latest"
+        alias = f"ollama-{_clean(name)}-{_clean(tag)}"
+        if alias.lower() in seen:
+            continue
+        seen.add(alias.lower())
+        if model_size <= 0:
+            try:
+                model_size = Path(model_blob).stat().st_size
+            except OSError:
+                model_size = 0
+        entries.append(GgufEntry(
+            alias=alias,
+            path=model_blob,
+            mmproj=projector,
+            size=int(model_size),
+            source="ollama",
+            read_only=True,
+        ))
+    return entries
+
+
+def _blob_path(blobs: Path, digest: str) -> str:
+    text = str(digest or "").strip().lower()
+    prefix = "sha256:"
+    if not text.startswith(prefix):
+        return ""
+    hexpart = text[len(prefix):]
+    if not hexpart or any(ch not in "0123456789abcdef" for ch in hexpart):
+        return ""
+    path = blobs / ("sha256-" + hexpart)
+    try:
+        if path.is_file() and not path.is_symlink():
+            return str(path)
+    except OSError:
+        return ""
+    return ""
+
+
+def _clean(part: str) -> str:
+    text = re.sub(r"[^A-Za-z0-9._-]+", "-", str(part or "").strip()).strip("-._")
+    return text or "model"
