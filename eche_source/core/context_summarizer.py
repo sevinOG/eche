@@ -79,6 +79,10 @@ def _is_bad_llm_output(text: str) -> bool:
             return True
     if t.upper().startswith("ERROR"):
         return True
+    from core.memory_leaks import leaks_into_memory
+
+    if leaks_into_memory(t):
+        return True
     low = t.lower()
     if any(m in low for m in _BAD_SUMMARY_MARKERS):
         return True

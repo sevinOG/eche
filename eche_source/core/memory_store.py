@@ -242,6 +242,11 @@ def clean_text(text) -> str:
         return ""
     if risky(body) or scrub_summary(body) != body or NEUTRAL_LINE in body:
         return ""
+    from core.memory_leaks import leaks_into_memory, note_dropped
+
+    if leaks_into_memory(body):
+        note_dropped("a memory entry", body)
+        return ""
     body = clean_memory_text(body).strip()
     if len(body) < 3:
         return ""

@@ -227,6 +227,11 @@ def episode_summary_text(raw: str) -> str:
     text = tidy_summary(scrub_summary(drop_safety_preamble(raw or "")))
     if not text or text.upper().startswith("ERROR"):
         return ""
+    from core.memory_leaks import leaks_into_memory, note_dropped
+
+    if leaks_into_memory(text):
+        note_dropped("an episode summary", text)
+        return ""
     try:
         from core.blocklist import REFUSAL
         from core.guardrails import is_refusal_text
@@ -772,7 +777,12 @@ def clean_summary(text: str, known_names=()) -> str:
     from core.memory_privacy import redact_names
     from core.summary_safety import scrub_summary
 
+    from core.memory_leaks import leaks_into_memory, note_dropped
+
     body = " ".join(str(text or "").split())
+    if leaks_into_memory(body):
+        note_dropped("an episode", body)
+        return ""
     body = scrub_summary(body)
     body = clean_memory_text(body)
     body = redact_names(body, (), known_names)
