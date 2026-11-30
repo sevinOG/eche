@@ -21,6 +21,10 @@ def isolated(monkeypatch, tmp_path):
 
 
 def test_chat_ctx_default_and_clamp(isolated, monkeypatch):
+    # Force the inline path so this holds with or without B2's runtime config.
+    import sys
+
+    monkeypatch.setitem(sys.modules, "core.runtime.config", None)
     budget.clear_cache()
     assert budget.chat_ctx() == 4096
 

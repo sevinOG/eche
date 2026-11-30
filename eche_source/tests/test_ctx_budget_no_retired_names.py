@@ -44,6 +44,10 @@ ALLOW = {
     "tests/test_reasoning.py",
     "tests/test_ctx_budget_no_retired_names.py",
     "tests/test_f_d0_contract.py",
+    # D0's own files, present once D0 is merged.
+    "tests/test_checker_routing.py",
+    "tests/test_d0_contract.py",
+    "tests/test_d0_settings.py",
 }
 ALLOW_OLLAMA = {"core/client.py"}
 
