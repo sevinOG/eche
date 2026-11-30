@@ -1499,6 +1499,9 @@ def launch_gui():
     """Initializes and runs the PyQt application."""
     app = QApplication(sys.argv)
     apply_theme(app)
+    from gui.widgets.wheel_guard import install as install_wheel_guard
+
+    install_wheel_guard(app)
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
