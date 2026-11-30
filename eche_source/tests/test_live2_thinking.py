@@ -76,16 +76,19 @@ def test_channel_retry_closes_the_think_block_with_real_room(llama):
     assert sent[1]["chat_template_kwargs"] == {"enable_thinking": False}
 
 
-def test_model_that_ignores_the_toggle_is_prefilled_up_front_next_time(llama):
+def test_model_that_ignores_the_toggle_thinks_in_tags_next_time(llama):
+    # 2026-11-30 14:09 ET: after an empty-think prefill Inkling reasoned in plain prose and it
+    # was posted. A model that always thinks now thinks in its tags with room for the trace.
     sent, replies = llama
     replies.append(_msg("", "thinking...", "length"))
     replies.append(_msg("first"))
     _turn()
-    replies.append(_msg("second"))
+    replies.append(_msg("second", "a short trace"))
     assert _turn().reply == "second"
     assert len(sent) == 3  # no wasted call the second time
-    assert _last(sent[2])["content"] == client.NO_THINK_PREFILL
-    assert sent[2]["max_tokens"] == 80
+    assert _last(sent[2])["role"] != "assistant"
+    assert sent[2]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert sent[2]["max_tokens"] == 80 + 1024
 
 
 def test_text_after_a_think_close_is_the_reply(llama):

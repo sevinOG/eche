@@ -69,3 +69,16 @@ def eche_gpu_lock_sandbox(tmp_path_factory, monkeypatch):
     except Exception:
         pass
     _rebind_core_children()
+
+
+@pytest.fixture(autouse=True)
+def _forget_always_thinking_models():
+    """client._THINKS_ANYWAY is learned per process; one test's model must not change another's."""
+    try:
+        from core import client
+    except Exception:
+        yield
+        return
+    client._THINKS_ANYWAY.clear()
+    yield
+    client._THINKS_ANYWAY.clear()

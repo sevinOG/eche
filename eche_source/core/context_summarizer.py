@@ -130,16 +130,25 @@ def _lock(user_id: int) -> asyncio.Lock:
     return lock
 
 
-async def _memory_completion(prompt: str, limit: int) -> str:
-    """One summarizer call: safety rule first, fixed model, low temperature."""
-    from core.ctx_budget import summary_tokens
+async def _memory_completion(prompt: str, limit: int, *, json_mode: bool = False) -> str:
+    """One summarizer call: safety rule first, fixed model, low temperature.
 
-    raw = await call_groq_raw(
-        with_summary_rule(prompt),
-        model=get_summarizer_model(),
-        max_completion_tokens=summary_tokens(limit),
-        temperature=SUMMARIZER_TEMPERATURE,
-    )
+    json_mode (memory edits): a JSON-sized budget and the server's JSON mode.
+    Prose (ctx_condense) keeps the character-target budget.
+    """
+    from core.ctx_budget import json_reply_tokens, summary_tokens
+
+    import contextlib
+
+    from core.client import json_reply
+
+    with json_reply() if json_mode else contextlib.nullcontext():
+        raw = await call_groq_raw(
+            with_summary_rule(prompt),
+            model=get_summarizer_model(),
+            max_completion_tokens=json_reply_tokens(limit) if json_mode else summary_tokens(limit),
+            temperature=SUMMARIZER_TEMPERATURE,
+        )
     return drop_safety_preamble(raw or "")
 
 
@@ -161,13 +170,16 @@ def parse_ops(raw: str) -> dict | None:
 
 async def _ask_ops(prompt: str) -> dict | None:
     try:
-        raw = await _memory_completion(prompt, OPS_CHARS)
+        raw = await _memory_completion(prompt, OPS_CHARS, json_mode=True)
     except Exception as exc:
         print(f"[context_summarizer] memory call failed: {type(exc).__name__}", flush=True)
         return None
     ops = parse_ops(raw)
     if ops is None:
-        print("[context_summarizer] memory reply was not usable JSON; nothing changed.", flush=True)
+        from core.episodic import summary_failure
+
+        print(f"[context_summarizer] memory reply was not usable JSON ({summary_failure(raw)}); nothing changed.",
+              flush=True)
     return ops
 
 
@@ -367,8 +379,8 @@ async def fold_person(bot, guild, user_id, username=None, *, reason: str = "coun
     guild is the home server (where the pins live). True when both memories
     were updated; the waiting messages are then cleared. Anything else keeps
     them for the next try. A side that already saved this batch is not asked
-    again on that retry. Failures back off (personal_recent.BACKOFF_AFTER)
-    and the batch is dropped after personal_recent.DROP_AFTER.
+    again on that retry. A failure is retried on the next trigger with no
+    wait; the batch is dropped after personal_recent.DROP_AFTER failures.
     """
     from core import memory_store
     from core import personal_recent as recent
@@ -381,9 +393,6 @@ async def fold_person(bot, guild, user_id, username=None, *, reason: str = "coun
         return False
     async with _lock(uid):
         state = recent.load_fold_state(uid)
-        now = time.time()
-        if not force and state["retry_at"] > now:
-            return False
         user_rows = recent.pending_rows(uid, "user")
         bot_rows = recent.pending_rows(uid, "bot")
         user_pending = recent.pending_count(uid, "user")
@@ -473,15 +482,11 @@ async def fold_person(bot, guild, user_id, username=None, *, reason: str = "coun
                 flush=True,
             )
             return False
-        if state["fails"] >= recent.BACKOFF_AFTER:
-            state["retry_at"] = now + recent.BACKOFF_SECONDS
-            print(
-                f"[memory] summary did not land for {uid} ({state['fails']} in a row); "
-                f"next try in {recent.BACKOFF_SECONDS // 60} minutes",
-                flush=True,
-            )
-        else:
-            print(f"[memory] summary did not land; keeping the buffer for {uid}", flush=True)
+        print(
+            f"[memory] summary did not land for {uid} ({state['fails']} in a row); keeping the buffer "
+            f"and trying again on the next message or idle fold (dropped after {recent.DROP_AFTER})",
+            flush=True,
+        )
         recent.save_fold_state(uid, state)
         return False
 
@@ -490,12 +495,8 @@ def fold_reason(user_id: int, now: float | None = None) -> str:
     """"count", "idle", or "" (not yet)."""
     from core.personal_recent import fold_every, fold_idle_seconds, has_stash, last_at, pending_count
 
-    from core.personal_recent import backing_off
-
     now = time.time() if now is None else float(now)
     uid = int(user_id)
-    if backing_off(uid, now):
-        return ""
     user_p = pending_count(uid, "user")
     bot_p = pending_count(uid, "bot")
     every = fold_every()
