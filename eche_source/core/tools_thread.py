@@ -27,6 +27,22 @@ from core.tools import (
 
 # Phase 2 searches and posts. A bound so a missed DONE cannot run forever.
 THREAD_STEPS = 8
+# Wall-clock bound for phase 2. The whole job runs inside the speaker's chat
+# turn (their memory lock and summary barrier wait on it), and a slow model
+# took 3m18s for one thread (live 2026-11-30 19:28 ET). Past this, what is
+# already posted stays and no new round starts.
+THREAD_DEADLINE_S = 150.0
+
+
+def _thread_deadline_s() -> float:
+    import os
+
+    raw = (os.environ.get("ECHE_THREAD_DEADLINE_S") or "").strip()
+    try:
+        value = float(raw) if raw else THREAD_DEADLINE_S
+    except ValueError:
+        value = THREAD_DEADLINE_S
+    return value if value > 0 else THREAD_DEADLINE_S
 _PLAN_TOKENS = 200
 # A search round is only the tool call. The post budget stays on the body.
 _SEARCH_ROUND_TOKENS = 64
@@ -774,6 +790,50 @@ def _accept_plan(
     return planned, _planned_searches(parsed_searches, source)
 
 
+# Live 2026-11-30 20:49 ET (gemma-4-26B, 4096 ctx): every body round wrote
+# the next plan line ("1. Introduce Elias ... 2. Describe the ...") instead
+# of the post, so the thread showed the plan one line at a time. A post that
+# is only plan lines is not posted and the round is asked again.
+_PLAN_ECHO_RETRIES = 2
+_LIST_MARK = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+")
+_ECHO_NUDGE = (
+    "The last reply only copied a plan line. Write the post itself for that line: "
+    "the finished text readers see, not the outline."
+)
+
+
+def _echo_words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9']+", (text or "").casefold()))
+
+
+def _plan_points(plan: str) -> list[set[str]]:
+    points: list[set[str]] = []
+    for line in (plan or "").splitlines():
+        words = _echo_words(_LIST_MARK.sub("", re.sub(r"[*`_]", "", line)))
+        if len(words) >= 3:
+            points.append(words)
+    return points
+
+
+def echoes_plan(body: str, plan: str) -> bool:
+    """True when every line of the post is a copy of a plan line (the outline, not the writing)."""
+    points = _plan_points(plan)
+    if not points:
+        return False
+    lines = [line for line in (body or "").splitlines() if line.strip()]
+    if not lines:
+        return False
+    for line in lines:
+        cleaned = _LIST_MARK.sub("", re.sub(r"[*`_]", "", line)).strip().rstrip("\u2026.")
+        words = _echo_words(cleaned)
+        if not words:
+            continue
+        need = max(3, int(len(words) * 0.8 + 0.999))
+        if not any(len(words & point) >= need for point in points):
+            return False
+    return True
+
+
 def search_round_prompt(plan: str, query: str) -> str:
     """One planned lookup. The call rules live in the system message."""
     return f"Plan:\n{(plan or '').strip()}\n\nQuery:\n{(query or '').strip()}"
@@ -785,6 +845,7 @@ def body_round_prompt(
     already: str,
     continue_after: str = "",
     unfinished: bool = False,
+    nudge: str = "",
 ) -> str:
     """One post. The plan, what is already up, and the search notes. Rules stay in the system message."""
     lookup = (notes or "").strip() or "(none)"
@@ -804,6 +865,8 @@ def body_round_prompt(
         parts.extend(["", "Continue after:", sentence])
     elif unfinished:
         parts.extend(["", "Continue after:", "(no finished sentence)"])
+    if (nudge or "").strip():
+        parts.extend(["", nudge.strip()])
     return "\n".join(parts)
 
 
@@ -915,9 +978,21 @@ async def _execute(
     resume_after = ""
     need_sentence = False
     search_tools = _search_tools()
+    import asyncio as _asyncio
+
+    _loop = _asyncio.get_running_loop()
+    deadline = _loop.time() + _thread_deadline_s()
+
+    def _late(stage: str) -> bool:
+        if _loop.time() < deadline:
+            return False
+        dprint(f"[tools] thread deadline reached before {stage}; stopping")
+        return True
 
 
     for query in searches or []:
+        if _late("a search"):
+            break
         if not query_stays_on(query, focus):
             dprint(f"[tools] thread lookup skipped: {query!r}")
             continue
@@ -940,7 +1015,11 @@ async def _execute(
         if found:
             notes = append_notes(notes, found)
 
+    echoes = 0
+    nudge = ""
     for _ in range(THREAD_STEPS):
+        if _late("a post"):
+            break
         already = posted_so_far(posted)
         prompt = body_round_prompt(
             plan,
@@ -948,6 +1027,7 @@ async def _execute(
             already,
             continue_after=resume_after,
             unfinished=need_sentence and not resume_after,
+            nudge=nudge,
         )
         try:
             turn = await call_groq_turn(
@@ -970,6 +1050,14 @@ async def _execute(
         if _only_tool_reply(reply):
             continue
         body, done = finish_thread_part(_drop_tool_lines(reply), turn.cut)
+        if body and echoes_plan(body, plan):
+            echoes += 1
+            dprint(f"[tools] thread post copied the plan ({echoes}); not posted")
+            if echoes > _PLAN_ECHO_RETRIES:
+                break
+            nudge = _ECHO_NUDGE
+            continue
+        nudge = ""
         if not body or _STATUS_LINE.match(body.strip()):
             need_sentence = bool(turn.cut) and not body
             if done:

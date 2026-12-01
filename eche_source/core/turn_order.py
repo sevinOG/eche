@@ -49,14 +49,64 @@ def key_from_message(message) -> str:
     )
 
 
-async def before_reply(key: str) -> None:
-    """Wait until this speaker's scheduled summaries have finished."""
+# A stuck summary (a hung model call, a lock) must not silence this speaker.
+# After this long the reply goes ahead; the summary keeps running.
+SUMMARY_WAIT_S = 90.0
+
+
+def _summary_wait_s() -> float:
+    import os
+
+    raw = (os.environ.get("ECHE_SUMMARY_WAIT_S") or "").strip()
+    try:
+        value = float(raw) if raw else SUMMARY_WAIT_S
+    except ValueError:
+        value = SUMMARY_WAIT_S
+    return value if value > 0 else SUMMARY_WAIT_S
+
+
+async def before_reply(key: str, *, timeout: float | None = None) -> bool:
+    """Wait until this speaker's scheduled summaries have finished.
+
+    Returns False when the wait gave up after ``timeout`` seconds. The reply
+    then goes ahead and the summary is left running, not cancelled.
+    A summary task never waits on itself.
+    """
+    loop = asyncio.get_running_loop()
+    limit = _summary_wait_s() if timeout is None else float(timeout)
+    deadline = loop.time() + limit
+    me = asyncio.current_task()
     while True:
-        tasks = [task for task in list(_pending.get(key) or []) if not task.done()]
+        tasks = [
+            task for task in list(_pending.get(key) or [])
+            if not task.done() and task is not me
+        ]
         _pending[key] = tasks
         if not tasks:
-            return
-        await asyncio.wait(tasks)
+            return True
+        left = deadline - loop.time()
+        if left <= 0:
+            _note_timeout(key, len(tasks), limit)
+            return False
+        await asyncio.wait(tasks, timeout=left)
+
+
+def _note_timeout(key: str, count: int, limit: float) -> None:
+    try:
+        from core.debuglog import dprint
+
+        dprint(f"[turn_order] summary wait gave up after {limit:.0f}s ({count} pending) for {key}")
+    except Exception:
+        pass
+    try:
+        from core.gui_bridge import log as gui_log
+
+        gui_log(
+            f"A memory summary took over {limit:.0f}s; replying without waiting for it",
+            channel="chat",
+        )
+    except Exception:
+        pass
 
 
 def schedule_summary(key: str, fn: JobFn) -> asyncio.Task:

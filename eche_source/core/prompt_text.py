@@ -160,12 +160,14 @@ def _plan_shape(room: int) -> str:
 
 def _execute_shape(room: int) -> str:
     return (
-        "Write the next point that is not in Already posted, and nothing else. "
+        "Write the post for the next plan line that is not in Already posted, and nothing else. "
+        "The post is the finished writing readers see (the story, the explanation), "
+        "not the plan line: do not copy, number, or restate the plan. "
         "Do not put DONE in that post. "
         "If every planned point is already posted, the reply is only DONE. "
         "Do not add a topic. Do not search. "
         "Do not invent scores, dates, or news that are not in Search results. "
-        "If those results are empty, still write the plan. "
+        "If those results are empty, still write the post. "
         "Do not post a lookup status. "
         f"A post may use the thread room, up to {room} characters, and ends on a complete sentence. "
         "When Continue after is a sentence, start after it and do not repeat it. "

@@ -248,6 +248,20 @@ def is_prefix_command(bot, message) -> bool:
         return any(line.lstrip().startswith("?") for line in content.splitlines())
 
 
+# core.client returns "..." for an empty model output. A turn whose only
+# content was a tool call that then declined posted that "..." twice and
+# looked like Eche had stopped answering (live 2026-11-30 20:50 ET, thread).
+_PLACEHOLDER_CHARS = frozenset(".\u2026\u00b7-\u2013\u2014_*~` \t\r\n")
+
+
+def placeholder_reply(text: str) -> bool:
+    """True for a reply with no words at all, such as the "..." empty-output marker."""
+    raw = str(text or "")
+    if not raw.strip():
+        return False
+    return all(ch in _PLACEHOLDER_CHARS for ch in raw)
+
+
 # Tools that decline when the message didn't ask for them. After a decline
 # the chat retry is offered neither, so it answers in plain text.
 DECLINE_GATED_TOOLS = frozenset({"asset", "thread"})
@@ -954,6 +968,10 @@ class OnMessage(commands.Cog):
                 reply = AUTO_WATCH_FAILED_REPLY
             if not reply.strip() and not quota_reply:
                 reply = AUTO_WATCH_FAILED_REPLY
+        if not ran_tools and not quota_reply and placeholder_reply(reply):
+            # No words to post. Empty, so a declined tool gets its chat retry
+            # and anything else gets the logged fallback instead of "...".
+            reply = ""
         if tool_declined and not ran_tools and not reply.strip() and not quota_reply:
             # The asset tool was called on a message that asks for nothing.
             # Answer in chat instead, without offering the asset tool.
@@ -972,6 +990,8 @@ class OnMessage(commands.Cog):
                 )
                 if not list(retry_turn.tool_calls or []):
                     reply = retry_turn.reply or ""
+                    if placeholder_reply(reply):
+                        reply = ""
                     if not reply.strip():
                         empty_reason = EMPTY_DECLINED_EMPTY
                 else:
