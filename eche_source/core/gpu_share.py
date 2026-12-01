@@ -95,6 +95,24 @@ def handoff_s() -> float:
     return _env_float("ECHE_GPU_SHARE_HANDOFF_S", 120.0, 0.0, 3600.0)
 
 
+def idle_unload_s() -> float:
+    """Unload our idle model after this long with no call. ``ECHE_IDLE_UNLOAD_S``, default 600; 0 = never.
+
+    Without it an idle Eche held its chat model (VRAM, plus the mapped file in
+    RAM) until another app asked for the card.
+    """
+    return _env_float("ECHE_IDLE_UNLOAD_S", 600.0, 0.0, 86400.0)
+
+
+def idle_for() -> float:
+    """Seconds since the last call here, or since the load when there was none. 0 when nothing loaded."""
+    with _state.mu:
+        last = max(float(_state.last_active or 0.0), float(_state.loaded_at or 0.0))
+    if last <= 0.0:
+        return 0.0
+    return max(0.0, _now() - last)
+
+
 def app_name(app: str) -> str:
     return _NAMES.get(str(app or ""), str(app or "another app"))
 
@@ -466,7 +484,7 @@ def ensure_watcher(*, release, inflight, resident, publish=None, me: str = APP) 
     ``resident() -> bool`` describe this process. ``publish()`` rewrites our
     resident file so the asker sees ``busy`` while it waits.
     """
-    if not enabled():
+    if not enabled() and idle_unload_s() <= 0:
         return False
     with _state.mu:
         if _state.watcher is not None and _state.watcher.is_alive():
@@ -482,21 +500,30 @@ def ensure_watcher(*, release, inflight, resident, publish=None, me: str = APP) 
 
 
 def watch_once(*, release, inflight, resident, publish=None, me: str = APP, last_busy=None):
-    """One watcher pass (the thread loops this). Returns the busy count it published, for the next pass."""
+    """One watcher pass (the thread loops this). Returns the busy count it published, for the next pass.
+
+    Yields to an open request (when sharing is on), unloads after
+    ``idle_unload_s`` with no call, and republishes ``busy`` whenever it
+    changes so the other app's status never shows a stale "busy".
+    """
     if not resident():
         return last_busy
     busy = int(inflight() or 0)
-    pending = pending_requests(me)
-    if pending and publish is not None and last_busy != busy:
+    pending = pending_requests(me) if enabled() else []
+    if publish is not None and last_busy != busy:
         try:
             publish()
             last_busy = busy
         except Exception:
             pass
-    chosen = should_yield(inflight=busy, resident=True, me=me, requests=pending)
+    chosen = should_yield(inflight=busy, resident=True, me=me, requests=pending) if pending else None
     if chosen is not None and release(f"yield-to-{chosen.sender}"):
         mark_handoff(chosen)
-        last_busy = None
+        return None
+    idle = idle_unload_s()
+    if busy == 0 and idle > 0 and idle_for() >= idle and release("idle-unload"):
+        dprint(f"[gpu-share] idle {int(idle)}s: model unloaded")
+        return None
     return last_busy
 
 

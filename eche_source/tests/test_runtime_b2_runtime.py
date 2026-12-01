@@ -602,7 +602,7 @@ def test_chat_ctx_flag_retry_and_loopback_post(box, capsys, monkeypatch):
     assert retried[retried.index("-fa") + 1] == "auto"
     assert retried[retried.index("-ctk") + 1] == "f16"
     assert retried[retried.index("-ctv") + 1] == "f16"
-    assert "--no-mmap" not in retried
+    assert "--no-mmap" in retried  # full offload: weights read, not mapped (no 19 GB working set)
     captured = capsys.readouterr()
     log_path = box.user / "logs" / "llama-server.log"
     log = log_path.read_text(encoding="utf-8") if log_path.is_file() else ""
