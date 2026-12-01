@@ -119,6 +119,7 @@ class LlamaCheckerRuntime(CheckerRuntime):
         self._calls = 0
         self._tickets: list = []
         self._mu = threading.Lock()
+        self._share_asked: set = set()
 
     def ensure(self, *, timeout_s: float) -> CheckerEndpoint:
         """Start or reuse the checker. On success the lock stays held until ``release_call``."""
@@ -148,6 +149,7 @@ class LlamaCheckerRuntime(CheckerRuntime):
         except Exception:
             raise CheckerUnsafe("checker-unfit") from None
         finally:
+            self._share_withdraw()
             if ticket is not None:
                 release_ticket(ticket)
 
@@ -368,8 +370,50 @@ class LlamaCheckerRuntime(CheckerRuntime):
                 raise CheckerUnsafe("checker-unfit")
             self.manager.stop_locked(victim.alias, "checker-evict")
         self._publish()
-        if not self._fits(budget, needed):
+        if not self._fits(budget, needed) and not self._wait_for_share(budget, needed, limit):
             raise CheckerUnsafe("checker-unfit")
+
+    def _wait_for_share(self, budget, needed: int, limit: float) -> bool:
+        """Ask another app to unload its idle model, then wait until the checker fits.
+
+        Bounded by ``limit`` (the checker deadline minus its margin). Unknown
+        residency, no other app holding memory, or a fit that would fail even
+        with the other app gone returns False, and the caller fails closed.
+        """
+        from core import gpu_share
+
+        if not gpu_share.enabled():
+            return False
+        holders = gpu_share.read_holders()
+        if holders.unknown or not holders.rows:
+            return False
+        if not budget.fits(needed, self._own_bytes()):
+            return False
+        while True:
+            fresh = gpu_share.read_holders()
+            if fresh.unknown:
+                return False
+            if not fresh.rows or self._fits(budget, needed):
+                # Requests stay open until ``ensure`` has started and published the checker.
+                return self._fits(budget, needed)
+            asked = gpu_share.ask(fresh, need_bytes=int(needed), model=_ALIAS)
+            self._share_asked.update(asked)
+            if not asked:
+                return False
+            if float(self.clock()) >= float(limit):
+                return False
+            self.sleep(min(gpu_share.POLL_S, max(0.0, float(limit) - float(self.clock()))))
+
+    def _share_withdraw(self) -> None:
+        if not self._share_asked:
+            return
+        try:
+            from core import gpu_share
+
+            gpu_share.withdraw_all(self._share_asked)
+        except Exception:
+            pass
+        self._share_asked.clear()
 
     def _fits(self, budget, needed: int) -> bool:
         from core.runtime.lockguard import read_other_residents

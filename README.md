@@ -133,6 +133,8 @@ There is one **Context window** setting, `chat_ctx`, from 2048 to 8192, default 
 
 llama.cpp and the checker share one GPU queue. Set `ECHE_LOCAL_QUEUE=off` to run local calls with no queue and no GPU lock. The local llama-server listens on 127.0.0.1 only.
 
+**Sharing the GPU with Waerhouse.** When Waerhouse's own model holds the room Eche's model needs, Eche asks Waerhouse to unload it and waits (up to `ECHE_GPU_SHARE_WAIT_S`, default 180 s). Waerhouse unloads only once it is idle. In the same way, Eche unloads its own idle model when Waerhouse asks. A model is never stopped mid-reply, and each app stops only the servers it started. A model stays loaded for at least 45 s after it loads, so the two apps don't swap back and forth. The handshake uses small files beside the GPU lock (`gpu.yield.*.json`, next to `gpu.resident.*.json`). `ECHE_GPU_SHARE=off` turns it off.
+
 Outbound hosts, each only after you opt in: `api.groq.com` (Groq chat and the model list), `api.x.ai` (xAI chat and the model list), `api.meta.ai` and `api.llama.com` (Meta chat and the model list), `openrouter.ai` (OpenRouter chat and the model list), `huggingface.co` and `hf.co` (a confirmed GGUF download), `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, and `github-releases.githubusercontent.com` (a confirmed llama.cpp release download), and `127.0.0.1` (the local llama-server). A model-list call sends the provider key and receives model ids. A GGUF or release download sends the file request only after you accept the confirmation. The loopback runtime receives the local prompt.
 
 Cloud Groq mode uses the official **`groq`** Python SDK. Default model:

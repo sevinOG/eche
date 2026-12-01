@@ -29,6 +29,14 @@ _TEXT = {
         "loaded. Pick a smaller model or a shorter chat context."
     ),
     "llama-does-not-fit": "The local model does not fit on the GPU, so it was not left loaded.",
+    "gpu-share-wait": (
+        "Another app has its model on the GPU. Eche asked it to unload and is "
+        "waiting for it to finish."
+    ),
+    "gpu-share-timeout": (
+        "Another app kept the GPU busy, so Eche could not load its model. "
+        "Try again in a moment."
+    ),
     "chat-server-elsewhere": (
         "The local chat model is already running in Eche's other process (the bot or the "
         "desktop window), and Eche runs only one copy. Stop that one first."

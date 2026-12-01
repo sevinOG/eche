@@ -287,6 +287,8 @@ class _Job:
     priority: str = "chat"
     chat: object = None
     server_marked: bool = False
+    share_asked: set = field(default_factory=set)
+    share_waited: float = 0.0   # seconds spent waiting on another app; added to the prepare limit
 
 
 def is_local(url: str) -> bool:
@@ -390,6 +392,8 @@ class LocalQueue:
             raise
         # Started: the worker enforces the run limit; this is only a backstop so nobody hangs.
         backstop = job.run_timeout + self.unload_timeout * 4 + self.lock_wait_s + self.fit_wait_s + 10
+        if job.engine == "llamacpp":
+            backstop += _share_extra()
         try:
             outcome = await asyncio.wait_for(asyncio.shield(job.future), backstop)
         except asyncio.TimeoutError:
@@ -671,7 +675,7 @@ class LocalQueue:
     async def _prepare_bound(self, job: _Job) -> None:
         timeout = float(self.prepare_timeout)
         try:
-            await asyncio.wait_for(self._prepare_dispatch(job), timeout)
+            await self._wait_prepare(job, timeout)
         except asyncio.TimeoutError:
             managed = self._has_managed(job)
             if job.engine == "llamacpp" or managed:
@@ -679,6 +683,33 @@ class LocalQueue:
                 raise RuntimeLoadFailed("llama-load-failed")
             self._log(f"getting the GPU ready for {job.label} took over {timeout:.0f}s; running it directly")
             raise _QueueBroken("prepare timeout")
+
+    async def _wait_prepare(self, job: _Job, timeout: float) -> None:
+        """``wait_for`` on the prepare, except time spent waiting on another app (core.gpu_share) is not counted.
+
+        That wait has its own bound (``gpu_share.handoff_s`` / ``wait_s``), so the load itself still gets
+        ``prepare_timeout``. Real (loop) time, as ``wait_for`` uses.
+        """
+        loop = asyncio.get_running_loop()
+        task = asyncio.ensure_future(self._prepare_dispatch(job))
+        start = loop.time()
+        try:
+            while True:
+                left = start + float(timeout) + float(job.share_waited) - loop.time()
+                if left > 0:
+                    done, _pending = await asyncio.wait({task}, timeout=left)
+                    if task in done:
+                        return task.result()
+                    continue
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                raise asyncio.TimeoutError()
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
 
     async def _prepare_dispatch(self, job: _Job) -> None:
         if job.engine != "llamacpp" and not self._has_managed(job):
@@ -707,21 +738,107 @@ class LocalQueue:
             await self._unload(job.base, name)
 
     async def _prepare_llama(self, job: _Job) -> None:
+        from core import gpu_share
         from core.runtime.residency import GpuBudget, amutate
 
         deadline = self.clock() + float(self.fit_wait_s)
-        while True:
-            async with amutate():
-                action = await self._llama_once(job, GpuBudget.from_env())
-            if action != "wait":
-                self._clear_notice()
-                return
-            if self.clock() >= deadline:
-                raise GpuBusy("no-room")
-            step = min(float(self.preempt_attempt_s), max(0.0, deadline - self.clock()))
-            await self._pause(step)
+        share_deadline = None
+        share_phase = ""
+        try:
+            while True:
+                handoff = gpu_share.handoff_pending() if gpu_share.enabled() else ""
+                if handoff:
+                    # We just gave the GPU to another app: let it load before loading again.
+                    action = "handoff"
+                else:
+                    async with amutate():
+                        action = await self._llama_once(job, GpuBudget.from_env())
+                if action in ("handoff", "share"):
+                    if share_phase != action:
+                        # Each phase gets its own bounded wait: the hand-off, then asking the other app.
+                        share_phase = action
+                        limit = gpu_share.handoff_s() if action == "handoff" else gpu_share.wait_s()
+                        share_deadline = self.clock() + float(limit)
+                    self._set_notice("gpu-share-wait")
+                    self._emit()
+                    if self.clock() >= share_deadline:
+                        self._log(f"{job.label} for {_short(job.model)}: the other app did not free the GPU in time")
+                        raise GpuBusy("gpu-share-timeout")
+                    began = time.monotonic()
+                    await self._pause(min(gpu_share.POLL_S, max(0.0, share_deadline - self.clock())))
+                    job.share_waited += max(0.0, time.monotonic() - began)
+                    continue
+                if action != "wait":
+                    self._clear_notice()
+                    return
+                if self.clock() >= deadline:
+                    raise GpuBusy("no-room")
+                step = min(float(self.preempt_attempt_s), max(0.0, deadline - self.clock()))
+                await self._pause(step)
+        finally:
+            if job.share_asked:
+                gpu_share.withdraw_all(job.share_asked)
+                job.share_asked.clear()
+
+    async def _share_boundary(self, job: _Job) -> bool:
+        """Between jobs: honour another app's request to unload. Caller holds ``amutate``.
+
+        Only idle servers this process started are stopped (nothing loading,
+        no call running). True when we yielded; the caller then waits for the
+        hand-off before loading again.
+        """
+        from core import gpu_share
+
+        if not gpu_share.enabled():
+            return False
+        managers = self._managers()
+        busy = 0
+        resident = False
+        for manager in managers:
+            for row in manager.resident_rows():
+                resident = True
+                if row.in_flight or row.loading:
+                    busy += 1
+        chosen = gpu_share.should_yield(inflight=busy, resident=resident)
+        if chosen is None:
+            return False
+        stopped = False
+        for manager in managers:
+            for row in manager.resident_rows():
+                stopped = manager.stop_locked(row.alias, f"yield-to-{chosen.sender}") or stopped
+            await manager.apublish_locked()
+        if not stopped:
+            return False
+        gpu_share.mark_handoff(chosen)
+        self._log(f"gave the GPU to {gpu_share.app_name(chosen.sender)} before {job.label}")
+        return True
+
+    def _share_helps(self, job: _Job, rows, uses, budget) -> bool:
+        """True when the job would fit if the other apps unloaded their idle models."""
+        from core.runtime.residency import ResidentView
+
+        plan = self._plan_llama(job.footprint_bytes, job, rows, uses, ResidentView(False, ()), budget)
+        return plan.blocked is None
+
+    def _share_ask(self, job: _Job) -> bool:
+        from core import gpu_share
+
+        if not gpu_share.enabled():
+            return False
+        holders = gpu_share.read_holders()
+        if holders.unknown or not holders.rows:
+            return False
+        asked = gpu_share.ask(holders, need_bytes=int(job.footprint_bytes or 0), model=_short(job.model))
+        if not asked:
+            return False
+        if not job.share_asked:
+            self._log(f"{job.label} for {_short(job.model)}: " + gpu_share.wait_text(asked[0], holders).lower())
+        job.share_asked.update(asked)
+        return True
 
     async def _llama_once(self, job: _Job, budget) -> str:
+        if await self._share_boundary(job):
+            return "handoff"
         listed, uses, view, rows = await self._snapshot(job)
         if listed is None:
             self._unknown("residency-unknown")
@@ -735,10 +852,15 @@ class LocalQueue:
             return "wait"
         if plan.blocked == "llama-does-not-fit":
             raise RuntimeLoadFailed("llama-does-not-fit")
+        if plan.blocked == "no-room" and self._share_helps(job, rows, uses, budget) and self._share_ask(job):
+            return "share"
         if plan.blocked:
             raise GpuBusy(plan.blocked)
         self.residency_unknown = False
         await self._apply(job, plan)
+        # Our requests stay open until the new server is in our resident file (``_launch_chat`` publishes):
+        # the other app stays in its hand-off meanwhile and cannot load into this room. ``_prepare_llama``
+        # withdraws them on every exit.
         await self._launch_chat(job, plan)
         return "go"
 
@@ -1133,6 +1255,18 @@ class LocalQueue:
             log(line, channel="gpu")
         except Exception:
             pass
+
+
+def _share_extra() -> float:
+    """Extra prepare time for waiting on another app (core.gpu_share): the hand-off plus the ask."""
+    try:
+        from core import gpu_share
+
+        if not gpu_share.enabled():
+            return 0.0
+        return float(gpu_share.handoff_s()) + float(gpu_share.wait_s())
+    except Exception:
+        return 0.0
 
 
 def _positive(value) -> bool:
