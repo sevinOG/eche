@@ -109,13 +109,17 @@ def _think_room() -> int:
 API_URL = GROQ_API_URL
 
 # Discord rejects a message at 2000 characters. Sends stay under this.
+# Longer replies are split across messages by discord_chunks; nothing is dropped.
 REPLY_MAX_CHARS = 1900
-# One completion token can be several characters. Budgets use this so a
-# finished message cannot reach REPLY_MAX_CHARS.
+# One completion token can be several characters. Budgets use this so one
+# Discord message stays under REPLY_MAX_CHARS; extra text continues in the next.
 CHARS_PER_TOKEN = 6
-# Channel reply: two or three sentences, one paragraph. A longer answer asks
-# for a thread instead of posting the rest here.
-CHAT_COMPLETION_TOKENS = 64
+# Channel reply: enough for a complete answer. A longer reply is split across
+# Discord messages. 1024 tokens is about three or four messages.
+CHAT_COMPLETION_TOKENS = 1024
+# The old factory default. A saved 64 is treated as unset so existing
+# installs pick up the new budget instead of cutting mid-sentence.
+LEGACY_CHAT_COMPLETION_TOKENS = 64
 # One thread post. Further posts are separate completions, each under the same cap.
 THREAD_COMPLETION_TOKENS = max(16, REPLY_MAX_CHARS // CHARS_PER_TOKEN)
 # Settings can move either budget. These are the edges of that control.
@@ -172,12 +176,19 @@ def _completion_setting(key: str, env_name: str, default: int) -> int:
 
 
 def channel_completion_tokens() -> int:
-    """Tokens for one channel reply. Settings → Provider & Model, else 64."""
-    return _completion_setting(
+    """Tokens for one channel reply. Settings → Provider & Model, else 1024.
+
+    A stored 64 (the old factory default) is treated as unset so existing
+    installs no longer stop mid-sentence.
+    """
+    value = _completion_setting(
         "channel_completion_tokens",
         "ECHE_CHANNEL_TOKENS",
         CHAT_COMPLETION_TOKENS,
     )
+    if value == LEGACY_CHAT_COMPLETION_TOKENS:
+        return CHAT_COMPLETION_TOKENS
+    return value
 
 
 def thread_completion_tokens() -> int:
@@ -3446,11 +3457,9 @@ async def _call_groq_turn(
     if quota:
         calls = []
     cut = reply_was_cut(reason) and not calls and not quota
-    if not local_chat and not calls and not quota and max_completion_tokens > visible_tokens:
-        # The API had headroom; the channel target is still the visible cap.
-        fitted = fit_channel_length(reply, visible_tokens)
-        if fitted != reply:
-            reply, cut = fitted, False
+    # A longer generation (thinking headroom, or a reply over the channel
+    # target) is posted in full and split across Discord messages. It is
+    # not trimmed to the visible cap or ended with an ellipsis.
     if reply.strip() and _quotes_rules(reply):
         # The model read the old safety footer back. Never posted: an empty
         # reply makes the caller use its fallback line.
@@ -3636,13 +3645,17 @@ def _first_call_tokens(visible: int, *, local_chat: bool, backend: str, model: s
     # Every llama.cpp reply gets room for a trace, not only once a model was
     # caught thinking: the first Inkling reply after a start spent the whole
     # 64/80-token channel cap on its trace (live 2026-11-30). The visible
-    # length is still trimmed to the channel target afterwards.
+    # reply is posted in full, split across Discord messages if needed.
     return max(visible, clamp_reply_tokens(visible + _think_room()))
 
 
 def fit_channel_length(text: str, visible: int) -> str:
     """Long output trimmed to about `visible` tokens, at a finished sentence when
-    there is one, else at a whole word with an ellipsis. Short text is unchanged."""
+    there is one, else at a whole word with an ellipsis. Short text is unchanged.
+
+    Not used on posted Discord replies: those are sent in full and split
+    across messages instead.
+    """
     from core.ctx_budget import chars_for_tokens, est_tokens
 
     body = (text or "").strip()
@@ -3774,27 +3787,22 @@ async def settle_cut_reply(
     images: list | None = None,
     job: str | None = None,
 ) -> ModelTurn:
-    """Post only finished sentences when the token cap stopped the model.
+    """Keep a cut reply intact. Nothing is dropped or ended with an ellipsis.
 
-    One repair call when the cut reply contains no finished sentence. The
-    repair gets a real budget (cap + 1024); if it still has no finished
-    sentence, the original cut text is posted, trimmed at its last whole word
-    plus an ellipsis, so a capped turn never ends in silence.
+    One retry with a larger budget when the token cap stopped the model. The
+    retry is used only when it has at least as much text as the original.
+    Otherwise the original cut text is posted as written, and a reply longer
+    than Discord allows is split across messages.
     """
     if max_completion_tokens is None:
         max_completion_tokens = channel_completion_tokens()
     if turn.quota or turn.tool_calls or not turn.cut:
         return turn
-    finished = complete_sentences(turn.reply or "")
-    if finished:
-        turn.reply = finished
-        return turn
     original = turn.reply or ""
     repair_prompt = (
         f"{prompt}\n\n"
-        "The reply was cut off before a sentence finished. "
-        "Write it again in one or two complete sentences. "
-        "End on a period, question mark, or exclamation point."
+        "The reply was cut off. Write the complete answer. "
+        "Do not truncate it or end it with an ellipsis."
     )
     try:
         repaired = await call_groq_turn(
@@ -3807,22 +3815,15 @@ async def settle_cut_reply(
             job=job,
         )
     except Exception:
-        turn.reply = trim_cut_text(original)
         return turn
     if repaired.quota:
         return repaired
-    if (repaired.reply or "").strip() and not repaired.tool_calls:
-        fitted = fit_channel_length(repaired.reply, max_completion_tokens)
-        if fitted != repaired.reply:
-            repaired.reply, repaired.cut = fitted, False
-    if repaired.cut:
-        cut_text = repaired.reply or ""
-        repaired.reply = complete_sentences(cut_text)
-        if not repaired.reply.strip():
-            repaired.reply = trim_cut_text(original) or trim_cut_text(cut_text)
-    elif not (repaired.reply or "").strip():
-        repaired.reply = trim_cut_text(original)
-    return repaired
+    new = (repaired.reply or "").strip()
+    if not new:
+        return turn
+    if len(new) >= len(original.strip()):
+        return repaired
+    return turn
 
 
 REPAIR_MIN_TOKENS = 160
@@ -3833,7 +3834,7 @@ def repair_tokens(cap: int | None) -> int:
     """Cap for the one repair call: the reply cap plus room for reasoning.
 
     Twice an 80-token cap was still all reasoning on OpenRouter (live
-    2026-11-30). The repaired text is fitted back to the channel length.
+    2026-11-30). The repaired text is posted in full, not fitted back down.
     """
     try:
         base = int(cap or 0)
@@ -3846,7 +3847,10 @@ _TRIM_TAIL = " ,;:-\u2013\u2014([{\"'"
 
 
 def trim_cut_text(text: str) -> str:
-    """A cut reply up to its last whole word, plus an ellipsis. Blank stays blank."""
+    """A cut reply up to its last whole word, plus an ellipsis. Blank stays blank.
+
+    Not used on posted Discord replies: those keep the cut text as written.
+    """
     body = " ".join(str(text or "").split())
     if not body or not re.search(r"\w", body):
         return ""

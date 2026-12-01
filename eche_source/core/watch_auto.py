@@ -155,7 +155,7 @@ def watch_prompt(prompt: str, notes: str) -> str:
     )
 
 
-# A watch answer covers what was seen and heard; the channel cap (often ~64 tokens) cut it to
+# A watch answer covers what was seen and heard; the old 64-token channel cap cut it to
 # the frames alone (live 2026-11-25 16:29 ET). Only watch answers get this floor.
 WATCH_REPLY_TOKENS = 160
 

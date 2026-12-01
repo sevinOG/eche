@@ -104,15 +104,16 @@ def test_thinking_on_keeps_channel_reasoning_low_and_private(cloud, monkeypatch)
     assert bodies[0]["max_tokens"] > 80
 
 
-def test_long_output_is_trimmed_to_the_channel_not_dropped(cloud):
+def test_long_output_is_kept_in_full_not_trimmed_to_the_channel(cloud):
     bodies, replies = cloud
     long = " ".join(f"Sentence number {i} goes on about things." for i in range(80))
-    replies.append(_reply(long + " and then it was cut mid", "length", completion=592))
+    text = long + " and then it was cut mid"
+    replies.append(_reply(text, "length", completion=592))
     turn = _turn()
-    assert turn.reply.strip()
-    assert not turn.cut
-    assert budget.est_tokens(turn.reply) <= 80
-    assert turn.reply.endswith(".")
+    assert turn.reply == text
+    assert turn.cut
+    assert budget.est_tokens(turn.reply) > 80
+    assert not turn.reply.endswith("\u2026")
 
 
 def test_desktop_chat_has_no_cloud_headroom(cloud):
@@ -137,7 +138,7 @@ def test_headroom_never_beats_a_quarter_window(monkeypatch):
     assert client._first_call_tokens(80, local_chat=False, backend="openrouter") == 512
 
 
-def test_repair_has_a_real_budget_and_fits_the_channel():
+def test_repair_has_a_real_budget_and_keeps_the_full_reply():
     long = " ".join(f"Line {i} of a long repaired answer." for i in range(60))
     model = []
 
@@ -153,11 +154,12 @@ def test_repair_has_a_real_budget_and_fits_the_channel():
     finally:
         client.call_groq_turn = orig
     assert model[0]["max_completion_tokens"] == 80 + client.REPAIR_ROOM
-    assert out.reply.strip() and budget.est_tokens(out.reply) <= 80
+    assert out.reply == long
+    assert budget.est_tokens(out.reply) > 80
     assert not out.cut
 
 
-def test_fallback_only_when_nothing_visible():
+def test_empty_repair_keeps_the_original_cut_text():
     async def fake(prompt, **kw):
         return ModelTurn("", "", [], False, True)
 
@@ -168,7 +170,8 @@ def test_fallback_only_when_nothing_visible():
                                                   "prompt", 1, max_completion_tokens=80))
     finally:
         client.call_groq_turn = orig
-    assert out.reply == "so the thing\u2026"
+    assert out.reply == "so the thing is"
+    assert "\u2026" not in out.reply
 
 
 def test_fit_channel_length():

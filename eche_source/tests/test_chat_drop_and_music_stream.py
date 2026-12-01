@@ -3,11 +3,11 @@
 # - 22:53 and 23:30: Danetta's mention/reply got no answer. Two model calls
 #   ran (the reply hit the 64-token cap with no finished sentence, then the
 #   repair call came back cut/empty) and the turn ended with nothing posted
-#   and nothing logged. Now: the repair gets max(160, 2x cap), a still-cut
-#   repair falls back to the original text trimmed at its last word plus an
-#   ellipsis, an empty turn is logged (gui line + audit outcome=empty with a
-#   reason) and answered with a short fallback, and every api row carries the
-#   model, finish reason and token counts.
+#   and nothing logged. Now: the repair gets cap + 1024, a shorter or empty
+#   repair keeps the original cut text in full (no ellipsis), an empty turn is
+#   logged (gui line + audit outcome=empty with a reason) and answered with a
+#   short fallback, and every api row carries the model, finish reason and
+#   token counts.
 # - 22:27 and 22:28: ?play got HTTP 403 from googlevideo because ffmpeg opened
 #   the IP-locked URL itself. Now yt-dlp fetches the audio (same session,
 #   headers, cookies, IPv4) and pipes it into ffmpeg; a refused or instantly
@@ -67,42 +67,49 @@ class TrimAndRepairTests(unittest.TestCase):
 
     def test_repair_call_gets_the_bigger_cap(self):
         turn = ModelTurn("so the thing about that is", "", [], False, True)
-        out, model = self._settle(turn, ModelTurn("Short and done.", "", [], False, False))
+        longer = "So the thing about that is it works out fine in the end."
+        out, model = self._settle(turn, ModelTurn(longer, "", [], False, False))
         self.assertEqual(model.await_args.kwargs["max_completion_tokens"], 64 + C.REPAIR_ROOM)
-        self.assertEqual(out.reply, "Short and done.")
+        self.assertEqual(out.reply, longer)
         _out, model = self._settle(ModelTurn("cut here and", "", [], False, True),
-                                   ModelTurn("Done.", "", [], False, False), cap=100)
+                                   ModelTurn("Cut here and the rest of the answer finishes.", "", [], False, False),
+                                   cap=100)
         self.assertEqual(model.await_args.kwargs["max_completion_tokens"], 100 + C.REPAIR_ROOM)
 
-    def test_still_cut_repair_falls_back_to_trimmed_original(self):
+    def test_shorter_repair_keeps_original_in_full(self):
         turn = ModelTurn("honestly the vibe tonight is kind of immacul", "", [], False, True)
         out, _ = self._settle(turn, ModelTurn("again it was cut befo", "", [], False, True))
-        self.assertEqual(out.reply, "honestly the vibe tonight is kind of\u2026")
+        self.assertEqual(out.reply, "honestly the vibe tonight is kind of immacul")
+        self.assertNotIn("\u2026", out.reply)
+        self.assertFalse(out.reply.endswith("..."))
 
-    def test_empty_repair_falls_back_to_trimmed_original(self):
+    def test_empty_repair_keeps_original_in_full(self):
         turn = ModelTurn("ok so basically what happened was", "", [], False, True)
         out, _ = self._settle(turn, ModelTurn("", "", [], False, False))
-        self.assertEqual(out.reply, "ok so basically what happened\u2026")
+        self.assertEqual(out.reply, "ok so basically what happened was")
+        self.assertNotIn("\u2026", out.reply)
 
-    def test_repair_error_falls_back_to_trimmed_original(self):
+    def test_repair_error_keeps_original_in_full(self):
         turn = ModelTurn("ok so basically what happened was", "", [], False, True)
         out, _ = self._settle(turn, raises=True)
-        self.assertEqual(out.reply, "ok so basically what happened\u2026")
+        self.assertEqual(out.reply, "ok so basically what happened was")
+        self.assertNotIn("\u2026", out.reply)
 
-    def test_empty_original_uses_trimmed_repair(self):
+    def test_empty_original_uses_full_repair(self):
         turn = ModelTurn("", "", [], False, True)
-        out, _ = self._settle(turn, ModelTurn("I would say that it depends on", "", [], False, True))
-        self.assertEqual(out.reply, "I would say that it depends\u2026")
+        out, _ = self._settle(turn, ModelTurn("I would say that it depends on the setup.", "", [], False, False))
+        self.assertEqual(out.reply, "I would say that it depends on the setup.")
 
     def test_all_empty_stays_empty(self):
         out, _ = self._settle(ModelTurn("", "", [], False, True), ModelTurn("", "", [], False, True))
         self.assertEqual(out.reply, "")
 
-    def test_finished_sentence_needs_no_repair(self):
+    def test_cut_reply_keeps_unfinished_tail(self):
+        # A finished first sentence must not drop the cut second sentence.
         turn = ModelTurn("That works. And then", "", [], False, True)
-        out, model = self._settle(turn, ModelTurn("x", "", [], False, False))
-        model.assert_not_awaited()
-        self.assertEqual(out.reply, "That works.")
+        out, model = self._settle(turn, ModelTurn("That works.", "", [], False, False))
+        model.assert_awaited()
+        self.assertEqual(out.reply, "That works. And then")
 
 
 # ---------------------------------------------------------------- chat: api row

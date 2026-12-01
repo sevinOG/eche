@@ -1616,11 +1616,14 @@ class SettingsWindow(QWidget):
         return clamp_int(raw, default, low, high)
 
     def _saved_token(self, key: str, default: int) -> int:
-        from core.client import clamp_completion_tokens
+        from core.client import LEGACY_CHAT_COMPLETION_TOKENS, clamp_completion_tokens
         raw = (self.data.get(key) or "").strip()
         if not raw:
             return default
-        return clamp_completion_tokens(raw, default)
+        value = clamp_completion_tokens(raw, default)
+        if key == "channel_completion_tokens" and value == LEGACY_CHAT_COMPLETION_TOKENS:
+            return default
+        return value
 
     def _install_model_combo(self, label: str, hint: str, key: str, slot_id: str, help_key: str) -> QWidget:
         """Editable model combo. The line edit stays in _public_edits."""

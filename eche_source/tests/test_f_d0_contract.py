@@ -113,7 +113,10 @@ def test_budget_never_reads_a_retired_key(isolated, monkeypatch):
     ctx_budget.clear_cache()
     budget = ctx_budget.current_budget(reply_tokens=64)
     assert budget.ctx == 4096
-    assert ctx_budget.memory_chars() == budget.memory_chars
+    # Retired keys must not change the budget. Compare like-for-like: the
+    # helper uses the live channel default, which may differ from 64.
+    assert ctx_budget.current_budget(reply_tokens=64).memory_chars == budget.memory_chars
+    assert ctx_budget.memory_chars() == ctx_budget.current_budget().memory_chars
 
 
 def test_runtime_chat_ctx_agrees(isolated, monkeypatch):

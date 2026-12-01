@@ -52,7 +52,7 @@ _ANSWER = "Answer the message under MOST RECENT MESSAGE."
 _PING = "A question mark or a ping on its own is about the last reply."
 _CHANNEL_SHAPE = (
     "Match the length of the message. Banter or a one-liner gets one or two sentences. "
-    "A real question gets at most one short paragraph. Stop there. "
+    "A real question gets a complete answer. Do not cut off mid-sentence. "
     "Do not end with a question unless you need their answer to go on."
 )
 # How every spoken reply behaves, whatever the voice says.
@@ -106,13 +106,13 @@ _THREAD_OFFER = (
 )
 _PLAIN_SHAPE = (
     "Match the length of the message: one or two sentences for banter, "
-    "at most one short paragraph otherwise. Stop there. "
+    "a complete answer otherwise. Do not cut off mid-sentence. "
     "Do not end with a question unless you need their answer to go on."
 )
 _LOOKUP_SHAPE = (
-    "Two or three sentences. Follow the one instruction under Lookup notes. "
+    "Answer completely from the notes. Follow the one instruction under Lookup notes. "
     "Use only what the notes say, and quote the part that answers it. "
-    "Do not call a tool. Do not ask for a thread."
+    "Do not cut off mid-sentence. Do not call a tool. Do not ask for a thread."
 )
 _WATCH_SHAPE = (
     "Follow the instruction in the message exactly: one line per frame, then the Overall line. "
