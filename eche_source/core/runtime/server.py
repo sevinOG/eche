@@ -333,6 +333,7 @@ class ServerManager:
             if server is None:
                 return None, "exit"
             self._servers[launch.alias] = server
+            self._publish_loading()
             self._absorb(server)
             status = self._wait_health(server, float(launch.deadline))
             server.offload = parse_offload(server.output())
@@ -360,6 +361,8 @@ class ServerManager:
                 last = (server, "exit")
                 continue
             self._note(event="llama-server-start", alias=launch.alias, port=port, status=status, kind=launch.kind)
+            if status == "ok":
+                self._share_loaded()
             return server, status
 
     def _one_chat_server(self, alias: str) -> bool:
@@ -432,11 +435,87 @@ class ServerManager:
         server = self._servers.get(alias)
         if server is not None and not server.stopped:
             server.calls += 1
+        _share_activity()
 
     def end_call_locked(self, alias: str) -> None:
         server = self._servers.get(alias)
         if server is not None and server.calls > 0:
             server.calls -= 1
+        _share_activity()
+
+    # -- GPU sharing with another app (core.gpu_share) ---------------------------------------------
+
+    def share_inflight(self) -> int:
+        """Calls running or loading here, plus GPU-lock jobs in this process. Never blocks on the gate."""
+        busy = 0
+        for alias in list(self._servers):
+            server = self.live(alias)
+            if server is not None and (server.loading or server.calls > 0):
+                busy += 1
+        try:
+            from core.gpu_lock import inflight_count
+
+            busy += int(inflight_count())
+        except Exception:
+            pass
+        return busy
+
+    def share_resident(self) -> bool:
+        return any(self.live(alias) is not None for alias in list(self._servers))
+
+    def yield_idle(self, reason: str) -> bool:
+        """Stop every idle server this process started, so another app can load. True when one stopped.
+
+        Takes the gate. Re-checks inside it: a loading server, a call in
+        flight, or any GPU-lock job here means nothing is stopped.
+        """
+        from core.runtime.residency import mutate
+
+        if self.share_inflight() > 0:
+            return False
+        stopped = False
+        with mutate():
+            if self.share_inflight() > 0:
+                return False
+            for alias in list(self._servers):
+                if self.live(alias) is not None:
+                    stopped = self.stop_locked(alias, reason) or stopped
+            if stopped:
+                try:
+                    self.publish_locked()
+                except Exception:
+                    dprint("[runtime] resident publish failed")
+        return stopped
+
+    def _publish_loading(self) -> None:
+        """A loading server already takes VRAM: list it now so another app sees it before /health."""
+        if _on_loop_thread():
+            return
+        try:
+            self.publish_locked()
+        except Exception:
+            dprint("[runtime] resident publish failed")
+
+    def _share_loaded(self) -> None:
+        try:
+            from core import gpu_share
+
+            gpu_share.note_loaded()
+            if self.popen is subprocess.Popen:  # a real server: tests with fakes start no thread
+                gpu_share.ensure_watcher(
+                    release=self.yield_idle,
+                    inflight=self.share_inflight,
+                    resident=self.share_resident,
+                    publish=self._share_publish,
+                )
+        except Exception:
+            dprint("[runtime] gpu-share watcher failed to start")
+
+    def _share_publish(self) -> None:
+        from core.runtime.residency import mutate
+
+        with mutate():
+            self.publish_locked()
 
     def stop_all(self, reason: str) -> None:
         """Public stop of every server we started. Takes the gate exactly once."""
@@ -773,6 +852,15 @@ class ServerManager:
             self.guard.on_exit(proc)
         except Exception:
             pass
+
+
+def _share_activity() -> None:
+    try:
+        from core import gpu_share
+
+        gpu_share.note_activity()
+    except Exception:
+        pass
 
 
 def ephemeral_port() -> int:

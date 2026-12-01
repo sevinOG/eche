@@ -224,15 +224,28 @@ def write_own_resident(models) -> None:
     from core.runtime.residency import write_resident_file
 
     path = own_resident_path()
+    rows = list(models or [])
     write_resident_file(
         path,
         app=APP_NAME,
         pid=os.getpid(),
-        models=list(models or []),
+        models=rows,
         updated=time.time(),
         started=_own_start_time(),
+        extra=_share_fields(rows),
     )
     _register_cleanup()
+
+
+def _share_fields(rows) -> dict | None:
+    """``busy`` and ``last_active`` for the other app's status text (core.gpu_share). Never raises."""
+    try:
+        from core import gpu_lock, gpu_share
+
+        busy = sum(1 for row in rows if getattr(row, "in_flight", False) or getattr(row, "loading", False))
+        return gpu_share.state_fields(busy + int(gpu_lock.inflight_count()))
+    except Exception:
+        return None
 
 
 def remove_own_resident() -> bool:

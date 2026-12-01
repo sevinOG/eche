@@ -46,10 +46,19 @@ def eche_gpu_lock_sandbox(tmp_path_factory, monkeypatch):
 
     gpu_lock.reset_for_tests()
     lockguard.reset_for_tests()
+    from core import gpu_share
+
+    gpu_share.reset_for_tests()
     _rebind_core_children()
     yield
     gpu_lock.reset_for_tests()
     lockguard.reset_for_tests()
+    try:
+        from core import gpu_share as _share
+
+        _share.reset_for_tests()
+    except Exception:
+        pass
     try:
         from core.runtime import server
 

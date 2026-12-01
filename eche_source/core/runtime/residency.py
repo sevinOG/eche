@@ -512,7 +512,7 @@ def read_resident_file(path, *, pid_alive) -> ResidentView:
 
 
 def write_resident_file(path, *, app: str, pid: int, models, updated: float,
-                        started: float | None = None) -> None:
+                        started: float | None = None, extra: dict | None = None) -> None:
     """Atomically write this process's advisory resident list. No secrets.
 
     ``started`` is the writer's process start time, so a reader can tell a
@@ -533,6 +533,10 @@ def write_resident_file(path, *, app: str, pid: int, models, updated: float,
     }
     if started is not None:
         payload["started"] = float(started)
+    for key, value in dict(extra or {}).items():
+        # Advisory status only (core.gpu_share). Never overrides the claim itself.
+        if key not in payload and isinstance(value, (int, float)) and not isinstance(value, bool):
+            payload[str(key)] = value
     text = json.dumps(payload, sort_keys=True)
     _atomic_write_text(path, text)
 
