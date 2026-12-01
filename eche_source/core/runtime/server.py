@@ -361,9 +361,23 @@ class ServerManager:
                 last = (server, "exit")
                 continue
             self._note(event="llama-server-start", alias=launch.alias, port=port, status=status, kind=launch.kind)
+            if status != "ok":
+                self._load_failed(launch, status, text)
             if status == "ok":
                 self._share_loaded()
             return server, status
+
+    def _load_failed(self, launch, status: str, text: str) -> None:
+        """A start that did not load says why, in the debug log and the Eche feed, not only as a retry."""
+        reason = exit_reason(text) or ("exited while loading" if status == "exit" else status)
+        self._note(event="llama-server-load-failed", alias=launch.alias, status=status, reason=reason)
+        dprint(f"[runtime] llama-server {launch.kind} {launch.alias} did not load ({status}): {reason}")
+        try:
+            from core.gui_bridge import log as gui_log
+
+            gui_log(f"llama-server {launch.kind} did not load ({status}): {reason}", channel="gpu")
+        except Exception:
+            pass
 
     def _one_chat_server(self, alias: str) -> bool:
         """False when a chat server must not be started now. Logs why."""
@@ -561,7 +575,7 @@ class ServerManager:
         return self.__repr__()
 
     def _argv(self, launch: Launch, fa_mode: str) -> tuple[list[str], str, int]:
-        from core.runtime.config import RuntimeConfig, chat_ctx, probe_flags, validate_server_path
+        from core.runtime.config import RuntimeConfig, chat_ctx, mmap_off_args, probe_flags, validate_server_path
 
         exe = str(validate_server_path(launch.exe))
         port = self._port()
@@ -583,7 +597,7 @@ class ServerManager:
         if launch.mmproj:
             argv[3:3] = ["--mmproj", str(launch.mmproj)]
         if launch.kind == "checker" or _no_mmap(cfg):
-            argv.append("--no-mmap")
+            argv.extend(mmap_off_args(flags))
         if launch.kind != "checker":
             self._chat_flags(argv, flags, fa_mode)
         if flags.jinja:
@@ -855,19 +869,26 @@ class ServerManager:
 
 
 def _no_mmap(cfg) -> bool:
-    """Full GPU offload: read the weights instead of mapping them.
+    """Read a fully offloaded chat model instead of mapping it. Opt-in: ``ECHE_LLAMA_MMAP=off``.
 
-    A mapped GGUF stays in llama-server's working set after the upload, so a
-    19 GB model also showed ~19 GB of RAM under Eche in Task Manager. With every
-    layer on the GPU nothing reads the mapping again. ``ECHE_LLAMA_MMAP=on``
-    keeps the old mapping.
+    Mapping stays the default: it is what every build supports, and the
+    mapped pages are file cache Windows can drop. The checker always reads.
     """
-    if (os.environ.get("ECHE_LLAMA_MMAP") or "").strip().lower() in ("1", "on", "true", "yes"):
+    if (os.environ.get("ECHE_LLAMA_MMAP") or "").strip().lower() not in ("0", "off", "false", "no"):
         return False
     try:
         return int(cfg.ngl) >= 99
     except (TypeError, ValueError):
         return False
+
+
+_EXIT_REASON = re.compile(r"^(?:error|terminate|fatal|failed)\b[^\n]*|invalid argument[^\n]*", re.I | re.M)
+
+
+def exit_reason(text: str) -> str:
+    """The last error-looking line a server printed before it exited, or ''."""
+    found = _EXIT_REASON.findall(str(text or ""))
+    return found[-1].strip()[:200] if found else ""
 
 
 def _share_activity() -> None:

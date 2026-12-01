@@ -84,7 +84,7 @@ class ManualScheduler:
 
 
 def _flags(**overrides):
-    fields = dict(fa=False, fa_value=False, ctk=False, ctv=False, jinja=True, no_webui=True, reasoning=True)
+    fields = dict(fa=False, fa_value=False, ctk=False, ctv=False, jinja=True, no_webui=True, reasoning=True, no_mmap=True)
     fields.update(overrides)
     return ServerFlags(**fields)
 
@@ -602,7 +602,7 @@ def test_chat_ctx_flag_retry_and_loopback_post(box, capsys, monkeypatch):
     assert retried[retried.index("-fa") + 1] == "auto"
     assert retried[retried.index("-ctk") + 1] == "f16"
     assert retried[retried.index("-ctv") + 1] == "f16"
-    assert "--no-mmap" in retried  # full offload: weights read, not mapped (no 19 GB working set)
+    assert "--no-mmap" not in retried and "--load-mode" not in retried  # chat maps by default
     captured = capsys.readouterr()
     log_path = box.user / "logs" / "llama-server.log"
     log = log_path.read_text(encoding="utf-8") if log_path.is_file() else ""
@@ -1136,3 +1136,12 @@ def test_ahold_safety_and_chat_release_a_ticket_acquired_after_cancel(box):
         _cancel_during_blocked_acquire(box, factory)
         _cancel_before_worker(box, factory)
         _cancel_after_ticket(box, factory)
+
+
+def test_checker_on_a_load_mode_build_reads_with_load_mode_none(box, monkeypatch):
+    # b12628+ refuses --no-mmap as an invalid argument and exits before loading.
+    monkeypatch.setattr(config, "probe_flags", lambda path: _flags(no_mmap=False, load_mode=True))
+    box.runtime.ensure(timeout_s=30)
+    argv = box.popen.calls[0]
+    assert "--no-mmap" not in argv
+    assert argv[argv.index("--load-mode") + 1] == "none"

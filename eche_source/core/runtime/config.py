@@ -34,6 +34,21 @@ class ServerFlags:
     no_webui: bool = False
     reasoning: bool = False
     no_reasoning_preserve: bool = False
+    no_mmap: bool = False      # older builds: ``--no-mmap``
+    load_mode: bool = False    # newer builds (b12628+): ``--load-mode none`` replaced ``--no-mmap``
+
+
+def mmap_off_args(flags) -> list[str]:
+    """The flag this build takes to read weights instead of mapping them; [] when it has none.
+
+    ``--no-mmap`` is refused as an invalid argument by builds that moved to
+    ``--load-mode``, and the server then exits before it loads anything.
+    """
+    if getattr(flags, "no_mmap", False):
+        return ["--no-mmap"]
+    if getattr(flags, "load_mode", False):
+        return ["--load-mode", "none"]
+    return []
 
 
 @dataclass(frozen=True)
@@ -361,6 +376,8 @@ def _parse_help(text: str) -> ServerFlags:
         no_webui="--no-webui" in low,
         reasoning=bool(re.search(r"(?:^|\s)(?:-rea,\s*)?--reasoning(?=[\s\[=,])", low)),
         no_reasoning_preserve="--no-reasoning-preserve" in low,
+        no_mmap=bool(re.search(r"--no-mmap\b", low)),
+        load_mode=bool(re.search(r"--load-mode\b", low)),
     )
 
 

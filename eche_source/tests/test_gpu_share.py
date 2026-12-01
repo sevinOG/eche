@@ -458,12 +458,41 @@ def test_busy_is_republished_when_it_changes_even_without_a_request(tmp_path, al
     assert not path.exists()  # unchanged: no rewrite every second
 
 
-def test_full_offload_chat_reads_weights_instead_of_mapping_them(monkeypatch):
+def test_chat_maps_by_default_and_reads_only_when_asked(monkeypatch):
     from types import SimpleNamespace
 
     from core.runtime import server as server_mod
 
+    monkeypatch.delenv("ECHE_LLAMA_MMAP", raising=False)
+    assert server_mod._no_mmap(SimpleNamespace(ngl=99)) is False  # default: mapped, works on every build
+    monkeypatch.setenv("ECHE_LLAMA_MMAP", "off")
     assert server_mod._no_mmap(SimpleNamespace(ngl=99)) is True
     assert server_mod._no_mmap(SimpleNamespace(ngl=20)) is False  # partial offload still maps
-    monkeypatch.setenv("ECHE_LLAMA_MMAP", "on")
-    assert server_mod._no_mmap(SimpleNamespace(ngl=99)) is False
+
+
+def test_the_read_flag_follows_what_the_build_advertises():
+    from core.runtime.config import ServerFlags, _parse_help, mmap_off_args
+
+    new_help = "-lm,   --load-mode MODE   model loading mode (default: auto)\n - mmap: memory-map model\n"
+    old_help = "--mmap, --no-mmap   whether to memory-map model\n"
+    assert mmap_off_args(_parse_help(new_help)) == ["--load-mode", "none"]
+    assert mmap_off_args(_parse_help(old_help)) == ["--no-mmap"]
+    assert mmap_off_args(ServerFlags()) == []  # neither advertised: send nothing rather than an invalid argument
+
+
+def test_a_server_that_exits_on_a_bad_flag_says_why(capsys):
+    from core.runtime.server import exit_reason
+
+    text = "0.00.1 I srv init\nerror: invalid argument: --no-mmap\n"
+    assert exit_reason(text) == "error: invalid argument: --no-mmap"
+    assert exit_reason("all good\n") == ""
+
+
+def test_a_failed_load_is_noted_with_its_reason(tmp_path, capsys):
+    from types import SimpleNamespace
+
+    world = World(tmp_path)
+    launch = SimpleNamespace(alias="gemma", kind="chat")
+    world.manager._load_failed(launch, "exit", "error: invalid argument: --no-mmap\n")
+    row = [r for r in world.manager.audit if r.get("event") == "llama-server-load-failed"][-1]
+    assert row["reason"] == "error: invalid argument: --no-mmap" and row["status"] == "exit"
