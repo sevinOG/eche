@@ -106,6 +106,7 @@ class _Hooks:
     def __init__(self):
         self.clock = time.time
         self.pid_alive = None  # None: core.gpu_lock's check
+        self.same_process = None  # None: core.runtime.residency's start-time check
         self.sleep = time.sleep
 
 
@@ -128,6 +129,16 @@ def _alive(pid: int) -> bool:
         return True  # cannot tell: keep it (a stale file only delays, it never frees memory)
 
 
+def _same_process(pid: int, started) -> bool:
+    check = _hooks.same_process
+    if check is None:
+        from core.runtime.residency import _same_process as check
+    try:
+        return bool(check(int(pid), started))
+    except Exception:
+        return True
+
+
 class _State:
     def __init__(self):
         self.mu = threading.Lock()
@@ -142,7 +153,9 @@ class _State:
 _state = _State()
 
 
-def install_test_hooks(*, clock=None, pid_alive=None, sleep=None) -> None:
+def install_test_hooks(*, clock=None, pid_alive=None, sleep=None, same_process=None) -> None:
+    if same_process is not None:
+        _hooks.same_process = same_process
     if clock is not None:
         _hooks.clock = clock
     if pid_alive is not None:
@@ -165,6 +178,7 @@ def reset_for_tests() -> None:
     _state.stop = threading.Event()
     _hooks.clock = time.time
     _hooks.pid_alive = None
+    _hooks.same_process = None
     _hooks.sleep = time.sleep
 
 
@@ -277,6 +291,8 @@ def read_holders(*, me: str = APP, own_pid: int | None = None) -> Holders:
             continue
         if pid == own_pid or not _alive(pid):
             continue
+        if not _same_process(pid, data.get("started")):
+            continue  # a crashed writer's pid now belongs to another process: no claim
         app = str(data.get("app") or "")
         if not app:
             app = _RESIDENT_RE.fullmatch(name).group(1).split("-", 1)[0]

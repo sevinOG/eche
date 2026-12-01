@@ -143,6 +143,11 @@ def test_holders_group_other_apps_and_skip_ourselves_the_dead_and_eche(alive):
     holders = gpu_share.read_holders()
     assert not holders.unknown
     assert [(row.app, row.nbytes, row.busy) for row in holders.rows] == [("waerhouse", 18 * GIB, 1)]
+    gpu_share.install_test_hooks(same_process=lambda pid, started: started is None)
+    body = json.loads((_dir() / "gpu.resident.waerhouse.json").read_text("utf-8"))
+    body["started"] = 1.0  # a crashed Waerhouse whose pid was reused
+    (_dir() / "gpu.resident.waerhouse.json").write_text(json.dumps(body), encoding="utf-8")
+    assert gpu_share.read_holders().rows == []
     alive.discard(OTHER_PID)
     assert gpu_share.read_holders().rows == []
 
