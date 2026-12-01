@@ -582,9 +582,9 @@ class ServerManager:
         ]
         if launch.mmproj:
             argv[3:3] = ["--mmproj", str(launch.mmproj)]
-        if launch.kind == "checker":
+        if launch.kind == "checker" or _no_mmap(cfg):
             argv.append("--no-mmap")
-        else:
+        if launch.kind != "checker":
             self._chat_flags(argv, flags, fa_mode)
         if flags.jinja:
             argv.append("--jinja")
@@ -852,6 +852,22 @@ class ServerManager:
             self.guard.on_exit(proc)
         except Exception:
             pass
+
+
+def _no_mmap(cfg) -> bool:
+    """Full GPU offload: read the weights instead of mapping them.
+
+    A mapped GGUF stays in llama-server's working set after the upload, so a
+    19 GB model also showed ~19 GB of RAM under Eche in Task Manager. With every
+    layer on the GPU nothing reads the mapping again. ``ECHE_LLAMA_MMAP=on``
+    keeps the old mapping.
+    """
+    if (os.environ.get("ECHE_LLAMA_MMAP") or "").strip().lower() in ("1", "on", "true", "yes"):
+        return False
+    try:
+        return int(cfg.ngl) >= 99
+    except (TypeError, ValueError):
+        return False
 
 
 def _share_activity() -> None:

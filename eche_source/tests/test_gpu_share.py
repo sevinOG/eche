@@ -384,3 +384,86 @@ def test_checker_waits_for_room_then_fails_closed_on_time(tmp_path, alive):
     runtime._share_withdraw()
     (_dir() / "gpu.resident.waerhouse.json").write_text("{bad", encoding="utf-8")
     assert runtime._wait_for_share(budget, 4 * GIB, clock() + 5.0) is False  # unknown never waits
+
+
+# ---- idle unload, live busy, no mapped weights ----------------------------------------------------
+
+
+def test_idle_model_unloads_after_the_idle_time_with_no_request(tmp_path, alive, monkeypatch):
+    monkeypatch.setenv("ECHE_IDLE_UNLOAD_S", "600")
+    now = [time.time()]
+    gpu_share.install_test_hooks(clock=lambda: now[0])
+    world = World(tmp_path)
+    world.plant("chat")
+    gpu_share.note_loaded()
+    kwargs = dict(release=world.manager.yield_idle, inflight=world.manager.share_inflight,
+                  resident=world.manager.share_resident)
+    now[0] += 599
+    gpu_share.watch_once(**kwargs)
+    assert world.stops == []
+    gpu_share.note_activity()  # a call ended: the clock restarts
+    now[0] += 599
+    gpu_share.watch_once(**kwargs)
+    assert world.stops == []
+    now[0] += 2
+    gpu_share.watch_once(**kwargs)
+    assert world.stops == [("chat", "idle-unload")]
+    assert world.manager.live("chat") is None
+    rows = json.loads((gpu_share.share_dir() / f"gpu.resident.eche-{os.getpid()}.json").read_text("utf-8"))
+    assert rows["models"] == []
+
+
+def test_idle_unload_never_stops_a_running_call_and_zero_turns_it_off(tmp_path, alive, monkeypatch):
+    monkeypatch.setenv("ECHE_IDLE_UNLOAD_S", "60")
+    world = World(tmp_path)
+    server = world.plant("chat", calls=1)
+    _long_loaded_and_idle()
+    kwargs = dict(release=world.manager.yield_idle, inflight=world.manager.share_inflight,
+                  resident=world.manager.share_resident)
+    gpu_share.watch_once(**kwargs)
+    assert world.stops == []
+    server.calls = 0
+    monkeypatch.setenv("ECHE_IDLE_UNLOAD_S", "0")
+    gpu_share.watch_once(**kwargs)
+    assert world.stops == [] and world.manager.live("chat") is server
+
+
+def test_idle_unload_works_with_sharing_off(tmp_path, alive, monkeypatch):
+    monkeypatch.setenv("ECHE_GPU_SHARE", "off")
+    monkeypatch.setenv("ECHE_IDLE_UNLOAD_S", "60")
+    world = World(tmp_path)
+    world.plant("chat")
+    _long_loaded_and_idle()
+    _request_from_waerhouse(age=0)  # ignored: sharing is off
+    gpu_share.watch_once(release=world.manager.yield_idle, inflight=world.manager.share_inflight,
+                         resident=world.manager.share_resident)
+    assert world.stops == [("chat", "idle-unload")]
+    assert gpu_share.handoff_pending() == ""
+
+
+def test_busy_is_republished_when_it_changes_even_without_a_request(tmp_path, alive, monkeypatch):
+    monkeypatch.setenv("ECHE_IDLE_UNLOAD_S", "0")
+    world = World(tmp_path)
+    server = world.plant("chat", calls=1)
+    path = gpu_share.share_dir() / f"gpu.resident.eche-{os.getpid()}.json"
+    kwargs = dict(release=world.manager.yield_idle, inflight=world.manager.share_inflight,
+                  resident=world.manager.share_resident, publish=world.manager._share_publish)
+    last = gpu_share.watch_once(**kwargs)
+    assert json.loads(path.read_text("utf-8"))["busy"] == 1
+    server.calls = 0
+    last = gpu_share.watch_once(last_busy=last, **kwargs)
+    assert json.loads(path.read_text("utf-8"))["busy"] == 0
+    path.unlink()
+    gpu_share.watch_once(last_busy=last, **kwargs)
+    assert not path.exists()  # unchanged: no rewrite every second
+
+
+def test_full_offload_chat_reads_weights_instead_of_mapping_them(monkeypatch):
+    from types import SimpleNamespace
+
+    from core.runtime import server as server_mod
+
+    assert server_mod._no_mmap(SimpleNamespace(ngl=99)) is True
+    assert server_mod._no_mmap(SimpleNamespace(ngl=20)) is False  # partial offload still maps
+    monkeypatch.setenv("ECHE_LLAMA_MMAP", "on")
+    assert server_mod._no_mmap(SimpleNamespace(ngl=99)) is False
