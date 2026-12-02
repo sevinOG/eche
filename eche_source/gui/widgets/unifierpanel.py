@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 
-from PyQt6.QtWidgets import (
+from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QTextEdit,
@@ -15,8 +15,8 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QHBoxLayout,
 )
-from PyQt6.QtGui import QFont
-from PyQt6.QtCore import pyqtSignal
+from PySide6.QtGui import QFont
+from PySide6.QtCore import Signal
 
 from gui.theme import APP_NAME
 
@@ -40,7 +40,7 @@ def _write_path() -> str:
 
 
 class UnifierPanel(QWidget):
-    content_saved = pyqtSignal(str, str)
+    content_saved = Signal(str, str)
 
     def __init__(self):
         super().__init__()

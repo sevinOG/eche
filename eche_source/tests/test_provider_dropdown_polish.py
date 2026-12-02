@@ -12,9 +12,9 @@ _KEY = "sk-test-secret-value-12345678"
 
 
 def _window(monkeypatch):
-    pytest.importorskip("PyQt6")
+    pytest.importorskip("PySide6")
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    from PyQt6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
     import gui.widgets.settingswindow as sw
 
     app = QApplication.instance() or QApplication([])
@@ -62,12 +62,12 @@ def test_empty_state_and_refused_key_hide_the_secret(monkeypatch):
 
 def test_refresh_reenables_and_keeps_the_selected_model(monkeypatch):
     window, sw, app = _window(monkeypatch)
-    from PyQt6.QtCore import QThread, pyqtSignal
+    from PySide6.QtCore import QThread, Signal
 
     notes = []
 
     class FakeWorker(QThread):
-        done = pyqtSignal(str, list, str)
+        done = Signal(str, list, str)
 
         def __init__(self, slot_id, key):
             super().__init__()
@@ -93,7 +93,7 @@ def test_refresh_reenables_and_keeps_the_selected_model(monkeypatch):
     assert combo.currentText() == "kept-model"
 
     class RefusedWorker(QThread):
-        done = pyqtSignal(str, list, str)
+        done = Signal(str, list, str)
 
         def __init__(self, slot_id, key):
             super().__init__()

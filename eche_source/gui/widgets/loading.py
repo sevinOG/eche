@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QTimer, Qt
-from PyQt6.QtWidgets import QLabel, QHBoxLayout, QWidget
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtWidgets import QLabel, QHBoxLayout, QWidget
 
 
 class LoadingIndicator(QWidget):

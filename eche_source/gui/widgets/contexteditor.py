@@ -8,8 +8,8 @@ from __future__ import annotations
 import asyncio
 import os
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtWidgets import (
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -58,7 +58,7 @@ def _valid_id(raw: str) -> bool:
 class ContextEditorWorker(QThread):
     """Discord read or write for one pin. The window stays on the GUI thread."""
 
-    finished_ok = pyqtSignal(bool, str, object)
+    finished_ok = Signal(bool, str, object)
 
     def __init__(self, action: str, kind: str, target_id: str, content: str = ""):
         super().__init__()

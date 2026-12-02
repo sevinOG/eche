@@ -319,9 +319,9 @@ def test_roots_include_waerhouse_models_and_env_extra_dirs(tmp_path, monkeypatch
 
 
 def _app():
-    pytest.importorskip("PyQt6")
+    pytest.importorskip("PySide6")
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    from PyQt6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
 
     global _APP
     app = QApplication.instance() or QApplication([])
@@ -335,9 +335,9 @@ _APP = None
 
 
 def _wheel(widget, up=True):
-    from PyQt6.QtCore import QPoint, QPointF, Qt
-    from PyQt6.QtGui import QWheelEvent
-    from PyQt6.QtWidgets import QApplication
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication
 
     centre = QPointF(widget.width() / 2, widget.height() / 2)
     event = QWheelEvent(
@@ -349,8 +349,8 @@ def _wheel(widget, up=True):
 
 def test_wheel_does_not_change_an_unfocused_field():
     app = _app()
-    from PyQt6.QtCore import Qt
-    from PyQt6.QtWidgets import QComboBox, QDoubleSpinBox, QLineEdit, QScrollArea, QSpinBox, QVBoxLayout, QWidget
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QLineEdit, QScrollArea, QSpinBox, QVBoxLayout, QWidget
 
     from gui.widgets.wheel_guard import install
 
@@ -391,7 +391,7 @@ def test_wheel_does_not_change_an_unfocused_field():
 
 def test_settings_has_refresh_extra_folders_and_one_mirrored_grok_key(monkeypatch):
     _app()
-    from PyQt6.QtWidgets import QLineEdit, QPushButton
+    from PySide6.QtWidgets import QLineEdit, QPushButton
     import gui.widgets.settingswindow as sw
 
     monkeypatch.setattr(sw, "load_settings", lambda: {"provider_backend": "xai"})

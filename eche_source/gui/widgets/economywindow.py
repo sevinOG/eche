@@ -11,8 +11,8 @@ from __future__ import annotations
 import asyncio
 import os
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtWidgets import (
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import (
     QMainWindow,
     QWidget,
     QVBoxLayout,
@@ -104,7 +104,7 @@ async def _read_bank_pin(economy_channel):
 
 
 class EconomyWorker(QThread):
-    finished_ok = pyqtSignal(bool, str, object)
+    finished_ok = Signal(bool, str, object)
 
     def __init__(
         self,

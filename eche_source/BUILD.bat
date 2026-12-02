@@ -87,9 +87,9 @@ if errorlevel 1 (
   if not defined NOPAUSE pause
   exit /b 1
 )
-"%PY%" -c "import PyQt6" 2>nul
+"%PY%" -c "import PySide6" 2>nul
 if errorlevel 1 (
-  echo [FATAL] PyQt6 missing - pip install -r requirements.txt failed or incomplete.
+  echo [FATAL] PySide6 missing - pip install -r requirements.txt failed or incomplete.
   if not defined NOPAUSE pause
   exit /b 1
 )

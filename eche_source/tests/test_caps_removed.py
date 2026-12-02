@@ -42,9 +42,9 @@ def test_slot_allowlist_has_no_cap_reset():
 
 
 def test_save_payload_still_carries_chat_ctx():
-    pytest.importorskip("PyQt6")
+    pytest.importorskip("PySide6")
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    from PyQt6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
     import gui.widgets.settingswindow as sw
 
     app = QApplication.instance() or QApplication([])

@@ -1,5 +1,5 @@
 # core/gui_bridge.py
-# Bridge between the Discord bot process and the PyQt GUI.
+# Bridge between the Discord bot process and the PySide6 GUI.
 # Protocol: one JSON object per stdout line.
 #   {"event": "...", "data": {...}}
 # Commands from GUI on stdin (one line each):

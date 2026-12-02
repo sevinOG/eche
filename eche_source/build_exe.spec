@@ -94,6 +94,10 @@ _extra_hidden = [
     "psutil",
     "dotenv",
     "groq",
+    # Qt GUI (PySide6-Essentials; LGPL-3.0). Only these three modules are used.
+    "PySide6.QtCore",
+    "PySide6.QtGui",
+    "PySide6.QtWidgets",
 ]
 
 if collect_all is not None:
@@ -174,6 +178,10 @@ for _src_name, _dest in (
 _version = _ROOT / "VERSION"
 if _version.is_file():
     _data_entries.append((str(_version), "."))
+# LGPL notice for the bundled Qt / PySide6 libraries.
+_notices = _ROOT.parent / "THIRD_PARTY_NOTICES.md"
+if _notices.is_file():
+    _data_entries.append((str(_notices), "."))
 
 # Ship a standalone ffmpeg.exe inside the frozen app.
 # GitHub installs build on a PC that usually has no system ffmpeg.
@@ -244,7 +252,8 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=['rthook_eche.py'],
-    excludes=[],
+    # GPL PyQt must never ride along if an older venv still has it installed.
+    excludes=['PyQt6', 'PyQt5', 'PySide2'],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,

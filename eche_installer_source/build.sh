@@ -15,7 +15,7 @@ fi
 
 echo "[INFO] Using $PY"
 "$PY" -c "import PyInstaller" 2>/dev/null || "$PY" -m pip install -q pyinstaller
-"$PY" -c "import PyQt6" 2>/dev/null || "$PY" -m pip install -q PyQt6
+"$PY" -c "import PySide6" 2>/dev/null || "$PY" -m pip install -q PySide6-Essentials
 
 rm -rf "$SCRIPT_DIR/build" "$SCRIPT_DIR/dist"
 cd "$SCRIPT_DIR"

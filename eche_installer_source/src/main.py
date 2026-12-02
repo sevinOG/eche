@@ -7,7 +7,7 @@ from pathlib import Path
 # Ensure package import works when running as script
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from PyQt6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication
 from src.ui.installer_window import EcheInstallerWindow
 from src.ui.theme import VERSION
 
@@ -89,7 +89,7 @@ def main():
         window.show()
         # Auto trigger uninstall after short delay? We'll let user click, but we can also show dialog
         # For uninstaller exe, auto prompt
-        from PyQt6.QtCore import QTimer
+        from PySide6.QtCore import QTimer
         QTimer.singleShot(300, window._on_uninstall_clicked)
     else:
         window.show()

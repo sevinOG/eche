@@ -447,7 +447,7 @@ def icon_paths() -> list[str]:
 
 def brand_icon():
     """QIcon built from assets/icon.png (+ ico fallback)."""
-    from PyQt6.QtGui import QIcon
+    from PySide6.QtGui import QIcon
 
     icon = QIcon()
     for p in icon_paths():

@@ -21,7 +21,7 @@ os.environ["ECHE_RUNNING"] = "GUI"
 
 BOT_STARTED = False
 
-from PyQt6.QtWidgets import (
+from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
     QWidget,
@@ -35,8 +35,8 @@ from PyQt6.QtWidgets import (
     QFrame,
     QSizePolicy,
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
-from PyQt6.QtGui import QFont
+from PySide6.QtCore import Qt, QThread, Signal, QTimer
+from PySide6.QtGui import QFont
 
 from gui.theme import APP_TITLE, APP_VERSION, BG, BG_ELEVATED, apply_theme
 from gui.widgets.settingswindow import SettingsWindow
@@ -102,7 +102,7 @@ def load_settings():
 
 
 class BotReaderThread(QThread):
-    line_received = pyqtSignal(str)
+    line_received = Signal(str)
 
     def __init__(self, process):
         super().__init__()
@@ -147,8 +147,8 @@ def release_llama_servers(reason: str, log) -> None:
 
 
 class LocalChatWorker(QThread):
-    finished_ok = pyqtSignal(str)
-    finished_err = pyqtSignal(str)
+    finished_ok = Signal(str)
+    finished_err = Signal(str)
 
     def __init__(self, user_text: str, parent=None):
         super().__init__(parent)
@@ -170,7 +170,7 @@ class LocalChatWorker(QThread):
 class LocalChatInput(QPlainTextEdit):
     """Enter sends. Shift+Enter keeps a new line. The window does not label this."""
 
-    submit = pyqtSignal()
+    submit = Signal()
 
     def keyPressEvent(self, event):
         key = event.key()
@@ -227,7 +227,7 @@ def apply_provider_env(env: dict, settings: dict) -> dict:
 
 
 class MainWindow(QMainWindow):
-    reasoning_ready = pyqtSignal(str, str, str)
+    reasoning_ready = Signal(str, str, str)
 
     def __init__(self):
         super().__init__()
@@ -499,7 +499,7 @@ class MainWindow(QMainWindow):
             pass
 
     def _warn_no_provider(self, settings: dict) -> bool:
-        from PyQt6.QtWidgets import (
+        from PySide6.QtWidgets import (
             QDialog,
             QVBoxLayout,
             QHBoxLayout,
@@ -601,9 +601,9 @@ class MainWindow(QMainWindow):
         return True
 
     def on_donate_clicked(self):
-        from PyQt6.QtGui import QDesktopServices, QGuiApplication
-        from PyQt6.QtCore import QUrl
-        from PyQt6.QtWidgets import (
+        from PySide6.QtGui import QDesktopServices, QGuiApplication
+        from PySide6.QtCore import QUrl
+        from PySide6.QtWidgets import (
             QDialog,
             QVBoxLayout,
             QHBoxLayout,
@@ -1547,7 +1547,7 @@ class MainWindow(QMainWindow):
 
 
 def launch_gui():
-    """Initializes and runs the PyQt application."""
+    """Initializes and runs the PySide6 application."""
     app = QApplication(sys.argv)
     apply_theme(app)
     from gui.widgets.wheel_guard import install as install_wheel_guard

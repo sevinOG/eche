@@ -15,6 +15,10 @@ block_cipher = None
 
 from pathlib import Path
 
+# LGPL notice for the bundled Qt / PySide6 libraries (one level up in the repo).
+_notices = Path('../THIRD_PARTY_NOTICES.md')
+_notice_datas = [(str(_notices.resolve()), '.')] if _notices.is_file() else []
+
 _icon_ico = str(Path('assets/icon.ico').resolve()) if Path('assets/icon.ico').is_file() else None
 _version = 'version_info.txt' if Path('version_info.txt').is_file() else None
 
@@ -25,18 +29,19 @@ a = Analysis(
     datas=[
         # Brand art for title bar / taskbar (icon.png + icon.ico)
         ('assets', 'assets'),
-    ],
+    ] + _notice_datas,
     hiddenimports=[
-        'PyQt6.sip',
-        'PyQt6.QtCore',
-        'PyQt6.QtGui',
-        'PyQt6.QtWidgets',
+        'PySide6.QtCore',
+        'PySide6.QtGui',
+        'PySide6.QtWidgets',
         # optional shortcut helpers — omit hard fail if missing
     ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # PySide6 (LGPL) is the only Qt binding that may ship; keep GPL PyQt out even
+    # if an older venv still has it installed.
+    excludes=['PyQt6', 'PyQt5', 'PySide2'],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,

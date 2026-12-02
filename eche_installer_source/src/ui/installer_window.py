@@ -3,13 +3,13 @@ import os
 import sys
 import platform
 from pathlib import Path
-from PyQt6.QtWidgets import (
+from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QFileDialog, QCheckBox, QProgressBar, QTextEdit, QFrame,
     QStackedWidget, QRadioButton, QScrollArea, QSizePolicy, QButtonGroup,
     QMessageBox,
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
+from PySide6.QtCore import Qt, QThread, Signal, QTimer
 
 from .theme import STYLESHEET, ECHE_PALETTE, VERSION
 from .widgets import StepIndicator, Card
@@ -72,8 +72,8 @@ def _asset_icon_paths() -> list[str]:
 
 def brand_icon():
     """QIcon for window/taskbar — load PNG + ICO at several sizes."""
-    from PyQt6.QtCore import QSize
-    from PyQt6.QtGui import QIcon
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QIcon
 
     icon = QIcon()
     paths = _asset_icon_paths()
@@ -97,9 +97,9 @@ def _apply_window_icon(widget) -> None:
 
 
 class InstallWorker(QThread):
-    log_signal = pyqtSignal(str)
-    progress_signal = pyqtSignal(int, str)
-    finished_signal = pyqtSignal(bool)
+    log_signal = Signal(str)
+    progress_signal = Signal(int, str)
+    finished_signal = Signal(bool)
 
     def __init__(self, options: InstallOptions):
         super().__init__()
@@ -115,9 +115,9 @@ class InstallWorker(QThread):
 
 
 class UninstallWorker(QThread):
-    log_signal = pyqtSignal(str)
-    progress_signal = pyqtSignal(int, str)
-    finished_signal = pyqtSignal(bool)
+    log_signal = Signal(str)
+    progress_signal = Signal(int, str)
+    finished_signal = Signal(bool)
 
     def __init__(self, install_dir: str, remove_dir: bool = True):
         super().__init__()
@@ -1245,7 +1245,7 @@ class EcheInstallerWindow(QMainWindow):
             self._on_launch()
 
     def _on_uninstall_clicked(self):
-        from PyQt6.QtWidgets import QMessageBox
+        from PySide6.QtWidgets import QMessageBox
 
         reply = QMessageBox.question(
             self,
@@ -1338,7 +1338,7 @@ class EcheInstallerWindow(QMainWindow):
                     exe = str(run_bat)
                 else:
                     self._log("No launch target — open install folder.")
-                    from PyQt6.QtWidgets import QMessageBox
+                    from PySide6.QtWidgets import QMessageBox
                     QMessageBox.information(
                         self,
                         "Open Eche",

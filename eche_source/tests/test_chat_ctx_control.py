@@ -11,9 +11,9 @@ from core.ollama_thinking import DEFAULT_NUM_CTX, NUM_CTX_MAX, NUM_CTX_MIN
 
 
 def _window(monkeypatch):
-    pytest.importorskip("PyQt6")
+    pytest.importorskip("PySide6")
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    from PyQt6.QtWidgets import QApplication, QSpinBox
+    from PySide6.QtWidgets import QApplication, QSpinBox
     import gui.widgets.settingswindow as sw
 
     app = QApplication.instance() or QApplication([])

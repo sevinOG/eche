@@ -7,9 +7,9 @@ from __future__ import annotations
 import os
 import sys
 
-from PyQt6.QtCore import Qt, QUrl, QTimer, QProcess, QThread, pyqtSignal
-from PyQt6.QtGui import QDesktopServices
-from PyQt6.QtWidgets import (
+from PySide6.QtCore import Qt, QUrl, QTimer, QProcess, QThread, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
@@ -92,7 +92,7 @@ except Exception:
 class ProviderModelWorker(QThread):
     """Fetch /models off the UI thread. The signal carries ids and a plain error."""
 
-    done = pyqtSignal(str, list, str)
+    done = Signal(str, list, str)
 
     def __init__(self, slot_id: str, key: str):
         super().__init__()
@@ -2514,7 +2514,7 @@ class SettingsWindow(QWidget):
         if self.main_window and hasattr(self.main_window, "shutdown_for_update"):
             self.main_window.shutdown_for_update()
             return
-        from PyQt6.QtWidgets import QApplication
+        from PySide6.QtWidgets import QApplication
         app = QApplication.instance()
         if app is not None:
             QTimer.singleShot(400, app.quit)

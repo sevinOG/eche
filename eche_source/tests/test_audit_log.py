@@ -1772,7 +1772,7 @@ class AuditCompletenessTests(AuditLogTests):
 
             # GUI Run / Stop / close / memory confirmations / update shutdown
             import gui.main as gui_main
-            from PyQt6.QtWidgets import QMessageBox
+            from PySide6.QtWidgets import QMessageBox
             from gui.widgets.settingswindow import SettingsWindow
 
             before = len(_records(self.audit))

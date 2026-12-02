@@ -8,8 +8,8 @@ import threading
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import QObject, pyqtSignal
-from PyQt6.QtWidgets import (
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -90,9 +90,9 @@ def reject_extra_dirs(items: list[str]) -> str:
 class RuntimeActions(QObject):
     """Rescan llama-server and GGUF folders; offer the pinned installs when something is missing."""
 
-    status = pyqtSignal(str)
-    rescanned = pyqtSignal()
-    _finished = pyqtSignal(str)
+    status = Signal(str)
+    rescanned = Signal()
+    _finished = Signal(str)
 
     def __init__(self, parent_widget):
         super().__init__(parent_widget)

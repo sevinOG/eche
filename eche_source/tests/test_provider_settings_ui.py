@@ -1,5 +1,5 @@
 # Written for Eche; design follows Waerhouse f8f1490. No Waerhouse imports.
-"""Provider card: static checks always, offscreen Qt when PyQt6 is installed."""
+"""Provider card: static checks always, offscreen Qt when PySide6 is installed."""
 from __future__ import annotations
 
 import ast
@@ -88,11 +88,11 @@ def test_context_blocks_match_main():
 
 
 def test_settings_window_round_trip():
-    pytest.importorskip("PyQt6")
+    pytest.importorskip("PySide6")
     # A windows platform value is already in the environment here, and a real
     # window is killed in this session. Force offscreen before Qt starts.
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    from PyQt6.QtWidgets import QApplication, QWidget
+    from PySide6.QtWidgets import QApplication, QWidget
     import gui.widgets.settingswindow as sw
 
     app = QApplication.instance() or QApplication([])

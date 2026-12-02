@@ -8,8 +8,8 @@ import threading
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import QObject, pyqtSignal
-from PyQt6.QtWidgets import (
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QHBoxLayout,
@@ -41,8 +41,8 @@ def _public_sentence(text: str) -> str:
 class _JobBridge(QObject):
     """Hop progress and the outcome back to the window thread."""
 
-    finished = pyqtSignal(str)
-    progressed = pyqtSignal(str)
+    finished = Signal(str)
+    progressed = Signal(str)
 
 
 class RuntimeWindow(QWidget):

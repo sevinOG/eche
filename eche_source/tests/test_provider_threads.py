@@ -103,9 +103,9 @@ def test_gui_refresh_slot_does_not_fetch():
 
 
 def test_worker_fetches_off_the_main_thread(user_root, monkeypatch):
-    pytest.importorskip("PyQt6")
+    pytest.importorskip("PySide6")
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    from PyQt6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
     from gui.widgets.settingswindow import ProviderModelWorker
 
     QApplication.instance() or QApplication([])
@@ -118,7 +118,7 @@ def test_worker_fetches_off_the_main_thread(user_root, monkeypatch):
         return {"models": ["m1"], "fetched_at": "", "error": "", "key_set": True}
 
     _patch(monkeypatch, "core.providers.registry.models_for", fake_models_for)
-    from PyQt6.QtCore import Qt
+    from PySide6.QtCore import Qt
 
     worker = ProviderModelWorker("xai", SENTINEL)
     box = {}

@@ -46,9 +46,9 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-".venv\Scripts\python.exe" -c "import PyInstaller, PyQt6; print('  PyInstaller + PyQt6 OK')"
+".venv\Scripts\python.exe" -c "import PyInstaller, PySide6; print('  PyInstaller + PySide6 OK')"
 if errorlevel 1 (
-  echo [FATAL] PyInstaller or PyQt6 still missing after pip install
+  echo [FATAL] PyInstaller or PySide6 still missing after pip install
   pause
   exit /b 1
 )

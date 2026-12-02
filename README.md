@@ -237,3 +237,9 @@ See root [VERSION](VERSION). The source tree is **2.2.0**. A previously built `E
 
 **Official download (copy-paste):**  
 https://github.com/sevinOG/eche/raw/main/eche_installer/final/Eche-Installer.exe
+
+---
+
+## License
+
+Eche is MIT licensed ([LICENSE](LICENSE)). The GUI uses PySide6 / Qt 6 (LGPL-3.0); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

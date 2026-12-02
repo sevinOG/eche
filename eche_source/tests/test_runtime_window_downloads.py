@@ -33,9 +33,9 @@ def isolated(monkeypatch, tmp_path):
 
 
 def _qt():
-    pytest.importorskip("PyQt6")
+    pytest.importorskip("PySide6")
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    from PyQt6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
     from gui.widgets.runtimewindow import RuntimeWindow
 
     app = QApplication.instance() or QApplication([])
@@ -71,7 +71,7 @@ def test_decline_does_not_call(isolated, monkeypatch):
         lambda *args, **kwargs: calls.append(("release", args, kwargs)),
     )
     app, runtime_window = _qt()
-    from PyQt6.QtWidgets import QMessageBox
+    from PySide6.QtWidgets import QMessageBox
 
     monkeypatch.setattr(
         "gui.widgets.runtimewindow.QMessageBox.question",
@@ -89,7 +89,7 @@ def test_decline_does_not_call(isolated, monkeypatch):
 
 def test_accept_uses_the_pinned_values_off_the_ui_thread(isolated, monkeypatch):
     del isolated
-    from PyQt6.QtCore import QThread
+    from PySide6.QtCore import QThread
     from core.runtime import checker_catalog, llama_release
     from core.runtime.catalog import chat_model
 
@@ -126,7 +126,7 @@ def test_accept_uses_the_pinned_values_off_the_ui_thread(isolated, monkeypatch):
         return DownloadResult("saved", message="saved")
 
     def question(_parent, _title, text, *_args, **_kwargs):
-        from PyQt6.QtWidgets import QMessageBox
+        from PySide6.QtWidgets import QMessageBox
 
         dialogs.append(text)
         return QMessageBox.StandardButton.Yes
@@ -189,7 +189,7 @@ def test_cancel_sets_the_event(isolated, monkeypatch):
         return DownloadResult("cancelled", message="cancelled")
 
     def yes(*_args, **_kwargs):
-        from PyQt6.QtWidgets import QMessageBox
+        from PySide6.QtWidgets import QMessageBox
 
         return QMessageBox.StandardButton.Yes
 
@@ -215,7 +215,7 @@ def test_refused_and_failed_are_sentences_and_save_nothing(isolated, monkeypatch
     app, runtime_window = _qt()
 
     def yes(*_args, **_kwargs):
-        from PyQt6.QtWidgets import QMessageBox
+        from PySide6.QtWidgets import QMessageBox
 
         return QMessageBox.StandardButton.Yes
 

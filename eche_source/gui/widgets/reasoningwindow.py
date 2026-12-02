@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from PyQt6.QtWidgets import (
+from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QPlainTextEdit,
 )
-from PyQt6.QtGui import QFont
+from PySide6.QtGui import QFont
 
 from gui.theme import APP_NAME
 

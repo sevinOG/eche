@@ -1,6 +1,6 @@
 """Custom widgets for eche installer"""
-from PyQt6.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QLabel, QFrame
-from PyQt6.QtCore import Qt
+from PySide6.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QLabel, QFrame
+from PySide6.QtCore import Qt
 from .theme import ECHE_PALETTE
 
 

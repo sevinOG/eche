@@ -37,7 +37,7 @@ if not defined PY (
   echo   1. Open eche_source
   echo   2. python -m venv .venv
   echo   3. .venv\Scripts\pip install -r requirements.txt
-  echo   4. .venv\Scripts\pip install pyinstaller PyQt6
+  echo   4. .venv\Scripts\pip install pyinstaller PySide6-Essentials
   pause
   exit /b 1
 )
@@ -56,10 +56,10 @@ if errorlevel 1 (
   )
 )
 
-REM --- Ensure PyQt6 for the installer GUI freeze ---
-"%PY%" -c "import PyQt6" 2>nul
+REM --- Ensure PySide6 for the installer GUI freeze ---
+"%PY%" -c "import PySide6" 2>nul
 if errorlevel 1 (
-  echo [INFO] Installing pinned PyQt6...
+  echo [INFO] Installing pinned PySide6...
   "%PY%" -m pip install -q --require-hashes -r "%WORKSPACE%\eche_source\requirements.txt"
 )
 

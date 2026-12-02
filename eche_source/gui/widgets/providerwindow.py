@@ -6,9 +6,9 @@ from __future__ import annotations
 import os
 import subprocess
 
-from PyQt6.QtCore import Qt, QTimer, QUrl, QProcess
-from PyQt6.QtGui import QFont, QDesktopServices
-from PyQt6.QtWidgets import (
+from PySide6.QtCore import Qt, QTimer, QUrl, QProcess
+from PySide6.QtGui import QFont, QDesktopServices
+from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,

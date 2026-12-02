@@ -73,9 +73,9 @@ def _write(root: Path, values: dict) -> None:
 
 
 def _qt():
-    pytest.importorskip("PyQt6")
+    pytest.importorskip("PySide6")
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    from PyQt6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
     from gui.widgets.runtimewindow import RuntimeWindow
 
     app = QApplication.instance() or QApplication([])
@@ -265,7 +265,7 @@ def test_no_download_until_the_dialog_accepts(isolated, monkeypatch):
     monkeypatch.setattr("core.runtime.download.download_model", fake_model)
     monkeypatch.setattr("core.runtime.llama_release.download_release", fake_release)
     _app, runtime_window = _qt()
-    from PyQt6.QtWidgets import QMessageBox
+    from PySide6.QtWidgets import QMessageBox
 
     def decline(*_args, **_kwargs):
         return QMessageBox.StandardButton.Cancel

@@ -1,13 +1,13 @@
 # gui/widgets/settings_workers.py
 from __future__ import annotations
 
-from PyQt6.QtCore import QThread, pyqtSignal
+from PySide6.QtCore import QThread, Signal
 
 
 class SettingsSaveWorker(QThread):
     """Write settings off the GUI thread. DPAPI and icacls block if they run on it."""
 
-    finished_ok = pyqtSignal(bool, str)
+    finished_ok = Signal(bool, str)
 
     def __init__(self, payload: dict | None = None, *, clear: bool = False):
         super().__init__()
@@ -38,8 +38,8 @@ class SettingsSaveWorker(QThread):
 class UpdatePrepareWorker(QThread):
     """Download GitHub source off the GUI thread. Local mode does no I/O here."""
 
-    log_line = pyqtSignal(str)
-    finished_ok = pyqtSignal(bool, str)
+    log_line = Signal(str)
+    finished_ok = Signal(bool, str)
 
     def __init__(self, mode: str, branch: str | None = None):
         super().__init__()
@@ -69,7 +69,7 @@ class UpdatePrepareWorker(QThread):
 class MemoryAccessWorker(QThread):
     """Give each person read-only access to their own memory channel."""
 
-    finished_ok = pyqtSignal(bool, str)
+    finished_ok = Signal(bool, str)
 
     def run(self):
         try:
@@ -87,7 +87,7 @@ class MemoryAccessWorker(QThread):
 class MemoryWipeWorker(QThread):
     """Reset every memory pin on its own Discord connection, off the GUI thread."""
 
-    finished_ok = pyqtSignal(bool, str)
+    finished_ok = Signal(bool, str)
 
     def run(self):
         try:
