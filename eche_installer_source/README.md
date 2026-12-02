@@ -2,7 +2,7 @@
 
 This folder is the installer only. The Discord bot and the desktop app live in `eche_source`. App instructions are in the repo [README](../README.md).
 
-The ready-to-run download is `eche_installer/final/Eche-Installer.exe`. Source version **2.1.0**. That exe keeps its old version number until `build.bat` is run again.
+The ready-to-run download is `eche_installer/final/Eche-Installer.exe`. Source version **2.2.0**. That exe keeps its old version number until `build.bat` is run again.
 
 ## What the wizard installs
 
