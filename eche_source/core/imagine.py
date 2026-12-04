@@ -175,10 +175,11 @@ def error_status(exc) -> str:
 
 
 def api_key() -> str:
-    """xAI key from config only. No fallback to any other generator or key."""
+    """The xAI key, cleaned. Under Waerhouse it is the key Waerhouse hands over;
+    standalone it is Eche's own xai_api_key. No fallback to any other key."""
     try:
-        from core.secrets import load_all
-        return str(load_all().get("xai_api_key") or "").strip()
+        from core.secrets import xai_key
+        return xai_key()
     except Exception:
         return ""
 
@@ -741,8 +742,14 @@ def http_json(method: str, url: str, key: str, body: dict | None = None, timeout
     # The choke point already checked the user prompt. The body prompt
     # includes the safety footer and must not be re-run through the matcher.
     data = None
+    from core.secrets import bearer_header
+
+    token = bearer_header(key)
+    if not token:
+        # Nothing safe to send. Fail closed instead of sending a broken header.
+        raise ImagineError("Imagine needs a valid xAI key.")
     headers = {
-        "Authorization": f"Bearer {key}",
+        "Authorization": token,
         "Accept": "application/json",
         "User-Agent": "Eche/2.1.0",
     }

@@ -1596,7 +1596,7 @@ def _child_post_xai(messages: list) -> str:
         {"model": model, "messages": messages, "temperature": 0, "max_tokens": 8}
     ).encode("utf-8")
     headers = {
-        "Authorization": f"Bearer {key}",
+        "Authorization": _xai_bearer(key),
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
@@ -2309,6 +2309,13 @@ def _xai_key() -> str:
         return ""
 
 
+def _xai_bearer(key: str) -> str:
+    """Exactly ``Bearer <key>``, cleaned the same way for every xAI call."""
+    from core.secrets import bearer_header
+
+    return bearer_header(key)
+
+
 def _xai_vision_endpoint() -> tuple[str, str] | tuple[None, None]:
     key = _xai_key()
     if not key:
@@ -2384,7 +2391,7 @@ def _xai_vision_models_fetch() -> str:
         return ""
     req = urllib.request.Request(
         _xai_api_base() + "/language-models",
-        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+        headers={"Authorization": _xai_bearer(key), "Accept": "application/json"},
         method="GET",
     )
     try:
@@ -2457,7 +2464,7 @@ def _xai_vision_post(images: list, prompt: str, *, service: str) -> str:
         }
     ).encode("utf-8")
     headers = {
-        "Authorization": f"Bearer {key}",
+        "Authorization": _xai_bearer(key),
         "Content-Type": "application/json",
         "Accept": "application/json",
     }

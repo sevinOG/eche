@@ -11,9 +11,11 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import stat
 import sys
 import threading
+import unicodedata
 from typing import Any
 
 # Keys that must never sit in plaintext settings.json
@@ -672,6 +674,135 @@ def _settings_fingerprint(root: str) -> tuple:
         except OSError:
             parts.append((path, None, None))
     return tuple(parts)
+
+
+# ---------------------------------------------------------------- xAI key
+# One clean key, one source. A pasted key often carries a newline, quotes, a
+# BOM, a zero-width character or a leading "Bearer "; any of those makes xAI
+# answer HTTP 400 "Incorrect API key provided". The same cleaning runs for
+# every xAI caller, and a masked or placeholder value is never sent.
+#
+# Hosted by Waerhouse: the child gets the provider key in the environment
+# variable below (never on the command line, never logged). It is read once,
+# removed from os.environ so no subprocess inherits it, and then wins over
+# Eche's own xai_api_key, which can be stale. The value "none" means Waerhouse
+# has no xAI key: Eche then has no xAI key either, rather than trusting its own
+# older setting. Standalone Eche (the variable is absent) uses its own setting.
+HOSTED_XAI_ENV = "ECHE_HOSTED_XAI_KEY"
+HOSTED_NO_KEY = "none"
+
+_BEARER_PREFIX = re.compile(r"^(?:bearer\s+)+", re.IGNORECASE)
+_WRAPS = {'"': '"', "'": "'", "`": "`", "\u201c": "\u201d", "\u2018": "\u2019"}
+# Compared after whitespace is removed, so "not set" is "notset".
+_KEY_PLACEHOLDERS = frozenset({
+    "set", "notset", "none", "null", "undefined", "unset", "dummy", "placeholder",
+    "ollama", "changeme", "change-me", "your_key_here", "your-key-here",
+    "leaveblanktokeepthesavedkey", "write-onlykeyforthisagent",
+    "saved\u2014typetoreplace", "saved-typetoreplace",
+    "write-only.leaveblanktokeepthesavedkey",
+})
+_MASK_CHARS = frozenset("\u2022*\u00b7.\u2026xX-\u2013\u2014_\u25cf\u25cb\u25e6\u2219")
+
+
+def _unwrap_quotes(text: str) -> str:
+    while len(text) >= 2 and _WRAPS.get(text[0]) == text[-1]:
+        text = text[1:-1].strip()
+    return text
+
+
+def _without_format_chars(text: str) -> str:
+    """Drop a BOM, zero-width characters and other Unicode format marks."""
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+
+
+def normalize_api_key(value) -> str:
+    """The key to send: no surrounding space or quotes, no pasted "Bearer ",
+    no whitespace or invisible characters anywhere (a key has none)."""
+    text = _without_format_chars(str(value or "")).strip()
+    text = _unwrap_quotes(text)
+    text = _BEARER_PREFIX.sub("", text).strip()
+    text = _unwrap_quotes(text)
+    return "".join(ch for ch in _without_format_chars(text) if not ch.isspace())
+
+
+def is_masked_placeholder(key) -> bool:
+    """True for a status word, a masked hint or a bullet placeholder. Never a key."""
+    compact = normalize_api_key(key).casefold()
+    if not compact:
+        return False
+    if compact.strip(".") in _KEY_PLACEHOLDERS:
+        return True
+    lead = ".\u2026\u2022*"
+    tail = compact.lstrip(lead)
+    if compact[0] in lead and tail.isalnum() and len(tail) <= 6:
+        return True  # a hint such as "...ab12" or "\u2022\u2022\u2022\u2022cdef"
+    return all(ch in _MASK_CHARS for ch in compact)
+
+
+def usable_api_key(value) -> str:
+    """The cleaned key, or "" when there is nothing safe to send."""
+    cleaned = normalize_api_key(value)
+    if not cleaned or is_masked_placeholder(cleaned):
+        return ""
+    return cleaned
+
+
+def bearer_header(key) -> str:
+    """Exactly ``Bearer <key>`` for a real key, or "" when there is nothing safe to send."""
+    cleaned = usable_api_key(key)
+    return "Bearer " + cleaned if cleaned else ""
+
+
+_hosted_lock = threading.Lock()
+_hosted: tuple[bool, str] | None = None
+
+
+def _adopt_hosted_xai_key() -> tuple[bool, str]:
+    """(hosted, key). Reads the handoff once and removes it from the environment."""
+    global _hosted
+    with _hosted_lock:
+        if _hosted is None:
+            raw = os.environ.pop(HOSTED_XAI_ENV, None)
+            _hosted = (raw is not None, usable_api_key(raw) if raw is not None else "")
+        return _hosted
+
+
+def reset_hosted_xai_key_for_tests() -> None:
+    global _hosted
+    with _hosted_lock:
+        _hosted = None
+
+
+# Take the handoff before anything can start a subprocess.
+_adopt_hosted_xai_key()
+
+
+def hosted_xai_mode() -> bool:
+    """True when Waerhouse launched Eche and owns the xAI key."""
+    return _adopt_hosted_xai_key()[0]
+
+
+def xai_key(root: str | None = None) -> str:
+    """The xAI key every caller uses. Never logged.
+
+    Hosted: the key Waerhouse handed over, or "" when it has none. Standalone:
+    Eche's own xai_api_key. Always cleaned; a masked or placeholder value is "".
+    """
+    hosted, key = _adopt_hosted_xai_key()
+    if hosted:
+        return key
+    try:
+        return usable_api_key(load_all(root).get("xai_api_key"))
+    except Exception:
+        return ""
+
+
+def xai_key_source(root: str | None = None) -> str:
+    """"hosted", "settings" or "" (no key). For logs and tests; no key text."""
+    hosted, key = _adopt_hosted_xai_key()
+    if hosted:
+        return "hosted" if key else ""
+    return "settings" if xai_key(root) else ""
 
 
 def clear_load_cache() -> None:

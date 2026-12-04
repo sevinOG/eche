@@ -179,9 +179,9 @@ def key_for(slot_id: str) -> str:
         return (os.environ.get("META_API_KEY") or "").strip()
     if name == "xai":
         try:
-            from core.secrets import load_all
+            from core.secrets import xai_key
 
-            return str(load_all().get("xai_api_key") or "").strip()
+            return xai_key()
         except Exception:
             return ""
     return ""
@@ -241,10 +241,13 @@ def fetch_models(slot, key: str, session, *, base_url: str = "") -> list[str]:
     if not base:
         raise ValueError(_UNKNOWN)
     url = base + "/models"
-    headers = {
-        "Authorization": f"Bearer {(key or '').strip()}",
-        "Accept": "application/json",
-    }
+    # A GET has no body and no Content-Type. Exactly "Bearer <key>", cleaned.
+    from core.secrets import bearer_header
+
+    headers = {"Accept": "application/json"}
+    token = bearer_header(key)
+    if token:
+        headers["Authorization"] = token
     status: int | None = None
     try:
         response = session.get(url, headers=headers, timeout=15, allow_redirects=False)

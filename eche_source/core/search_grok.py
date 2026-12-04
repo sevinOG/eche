@@ -56,9 +56,9 @@ def _messages():
 def xai_key() -> str:
     """The saved xAI key (the Imagine key). Never logged."""
     try:
-        from core.secrets import load_all
+        from core.secrets import xai_key as _xai_key
 
-        return str(load_all().get("xai_api_key") or "").strip()
+        return _xai_key()
     except Exception:
         return ""
 
@@ -81,7 +81,11 @@ def build_request(query: str) -> tuple[str, dict, dict]:
 
 async def post_search(url: str, headers: dict, body: dict, key: str) -> tuple[int, object]:
     sent = dict(headers)
-    sent["Authorization"] = f"Bearer {key}"
+    from core.secrets import bearer_header
+
+    token = bearer_header(key)
+    if token:
+        sent["Authorization"] = token
     timeout = aiohttp.ClientTimeout(total=_TIMEOUT)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.post(url, json=body, headers=sent) as resp:
