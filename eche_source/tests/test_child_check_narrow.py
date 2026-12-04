@@ -77,6 +77,7 @@ class Base(unittest.TestCase):
             mock.patch.object(C, "_xai_vision_model", return_value="grok-test"),
             mock.patch("core.audit.api", side_effect=lambda service, **f: self.audits.append((service, f))),
             mock.patch.object(C, "settings_file_problem", return_value=""),
+            mock.patch.object(C, "_backoff_sleep"),  # xAI retry backoff
         ]
         for p in self._patches:
             p.start()
@@ -161,10 +162,11 @@ class ExplicitMinorsBlock(Base):
 
 class FailClosed(Base):
     def test_grok_error_falls_back_to_local(self):
+        # A dropped connection is retried (backoff) before the local backup runs.
         self.assertEqual(self._check(C17_0708, grok=OSError("down"), local="NO"), "")
         urls = [u for u, _ in self.requests]
-        self.assertEqual(urls, [XAI_URL, C.OLLAMA_CHAT_URL])
-        local_body = self.requests[1][1]
+        self.assertEqual(urls, [XAI_URL] * C.CHILD_CHECK_XAI_ATTEMPTS + [C.OLLAMA_CHAT_URL])
+        local_body = self.requests[-1][1]
         self.assertEqual(local_body["model"], C.LOCAL_VISION_MODEL)
         self.assertIs(local_body["think"], False)
 

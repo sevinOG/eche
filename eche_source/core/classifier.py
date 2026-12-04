@@ -1589,6 +1589,8 @@ def _child_post_xai(messages: list) -> str:
         raise RuntimeError("child-check xAI key missing")
     model = _xai_vision_model()
     if not model:
+        if _key_recently_rejected():
+            raise CheckerKeyInvalid("child-check xAI key rejected")
         raise RuntimeError("child-check no xAI model")
     body = json.dumps(
         {"model": model, "messages": messages, "temperature": 0, "max_tokens": 8}
@@ -1598,24 +1600,48 @@ def _child_post_xai(messages: list) -> str:
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=CHILD_CHECK_TEXT_TIMEOUT) as resp:
-            raw = resp.read()
-            http_resp = resp
-    except Exception as exc:
-        status, err_body = _http_error_payload(exc)
-        if is_missing_model_error(exc, err_body, status):
-            reset_xai_vision_model_cache()
+    started = time.monotonic()
+    attempt = 0
+    while True:
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            from core.audit import api as audit_api
-            audit_api("child-check", outcome="error", backend="xai", model=model, error_type=type(exc).__name__)
-        except Exception:
-            pass
-        raise RuntimeError(f"child-check xAI request failed: {type(exc).__name__}") from exc
+            with urllib.request.urlopen(req, timeout=CHILD_CHECK_TEXT_TIMEOUT) as resp:
+                raw = resp.read()
+                http_resp = resp
+            break
+        except Exception as exc:
+            status, err_body = _http_error_payload(exc)
+            if is_missing_model_error(exc, err_body, status):
+                reset_xai_vision_model_cache()
+            invalid = _xai_key_invalid(status, err_body)
+            try:
+                from core.audit import api as audit_api
+                extra = {}
+                if status:
+                    extra["status"] = int(status)
+                if invalid:
+                    extra["reason"] = "checker key invalid"
+                elif attempt:
+                    extra["reason"] = f"attempt {attempt + 1}"
+                audit_api("child-check", outcome="error", backend="xai", model=model,
+                          error_type=type(exc).__name__, **extra)
+            except Exception:
+                pass
+            if invalid:
+                _note_key_rejected("child-check", status)
+                raise CheckerKeyInvalid("child-check xAI key rejected") from exc
+            attempt += 1
+            if (
+                attempt >= CHILD_CHECK_XAI_ATTEMPTS
+                or not _xai_transient(status, exc)
+                or time.monotonic() - started >= CHILD_CHECK_RETRY_BUDGET
+            ):
+                raise RuntimeError(f"child-check xAI request failed: {type(exc).__name__}") from exc
+            _backoff_sleep(CHILD_CHECK_XAI_BACKOFF[min(attempt - 1, len(CHILD_CHECK_XAI_BACKOFF) - 1)])
     try:
         payload = json.loads(raw.decode("utf-8"))
         text = str(payload["choices"][0]["message"]["content"] or "")
+        _clear_key_rejected(model)
         try:
             from core.audit import api_from_http
             api_from_http("child-check", http_resp, payload, outcome="success", backend="xai", model=model)
@@ -1736,7 +1762,7 @@ def _child_check_one(body: str, chunk: str) -> str:
         try:
             flag = parse_child_reply(_child_post_xai(messages))
         except Exception as exc:
-            grok_error = type(exc).__name__
+            grok_error = "checker key invalid" if isinstance(exc, CheckerKeyInvalid) else type(exc).__name__
             _log_vision_fallback("child-check", grok_error)
         else:
             if flag is not None:
@@ -1815,7 +1841,7 @@ def _child_check_sync(text: str) -> str:
 def _child_check_deadline(text: str = "") -> int:
     per = OLLAMA_CHECKER_DEADLINE + _llamacpp_budget()
     if child_check_backend() == "xai":
-        per += CHILD_CHECK_TEXT_TIMEOUT + XAI_MODELS_TIMEOUT
+        per += CHILD_CHECK_TEXT_TIMEOUT + XAI_MODELS_TIMEOUT + CHILD_CHECK_RETRY_BUDGET
     chunks = max(1, min(CHILD_CHECK_MAX_CHUNKS, len(_child_chunks(text or ""))))
     return per * chunks
 
@@ -2159,6 +2185,111 @@ _xai_model_cache: tuple[float, str] = (0.0, "")
 _xai_model_lock = threading.Lock()
 
 
+class CheckerKeyInvalid(RuntimeError):
+    """xAI rejected the key the safety checker sends (HTTP 401/403, or 400 for a
+    bad key). The check still fails closed; this only names the cause."""
+
+
+# Last time xAI rejected the key, and with which HTTP status. Cleared on any
+# xAI success. A model that worked before is reused when only the model-list
+# lookup fails; it is never reused after a key rejection.
+_xai_key_rejected: tuple[float, int] = (0.0, 0)
+_xai_last_good_model = ""
+_xai_key_alert_at = 0.0
+XAI_KEY_REJECT_TTL = 60.0
+XAI_KEY_ALERT_INTERVAL = 600.0
+_XAI_AUTH_MARKERS = (
+    "api key", "apikey", "api-key", "authenticat", "unauthor", "invalid key",
+    "incorrect key", "credential", "permission",
+)
+# Transient xAI failures are retried a couple of times with a short backoff.
+CHILD_CHECK_XAI_ATTEMPTS = 3
+CHILD_CHECK_XAI_BACKOFF = (0.5, 1.5)
+CHILD_CHECK_RETRY_BUDGET = 6.0
+
+
+def _backoff_sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _xai_key_invalid(status, body: str = "", *, bare: bool = False) -> bool:
+    """True when an xAI HTTP error means the key was rejected.
+
+    401 and 403 always do. 400 does when the reply names the key, or when the
+    request had no body of its own (`bare`, the model-list GET).
+    """
+    if status in (401, 403):
+        return True
+    if status == 400:
+        if bare:
+            return True
+        low = (body or "").lower()
+        return any(marker in low for marker in _XAI_AUTH_MARKERS)
+    return False
+
+
+def _xai_transient(status, exc) -> bool:
+    """A failure worth another try: 408/425/429/5xx, or a dropped connection.
+    A timeout is not retried (the deadline is already spent)."""
+    if status is None:
+        return not _is_timeout_error(exc)
+    return status in (408, 425, 429) or status >= 500
+
+
+def _note_key_rejected(service: str, status) -> None:
+    """Remember and report a rejected xAI key. Never logs the key or the reply body."""
+    global _xai_key_rejected, _xai_key_alert_at
+    now = time.monotonic()
+    code = int(status or 0)
+    first = _xai_key_alert_at == 0.0 or now - _xai_key_alert_at >= XAI_KEY_ALERT_INTERVAL
+    with _xai_model_lock:
+        _xai_key_rejected = (now, code)
+        if first:
+            _xai_key_alert_at = now
+    try:
+        from core.audit import safe_activity
+        safe_activity(
+            "checker-key-invalid", outcome="error", backend="xai",
+            service=service, status=code, reason="checker key invalid",
+        )
+    except Exception:
+        pass
+    if not first:
+        return
+    message = (
+        f"The xAI API key the safety checker uses was rejected (HTTP {code or 'error'}, {service}). "
+        "Asset prompts and image checks are refused until the xAI key in Settings is fixed. "
+        "Safety checks stay on."
+    )
+    try:
+        from core.gui_bridge import log, emit
+        log(message, channel="error")
+        emit("error", {"message": message})
+    except Exception:
+        print(f"[classifier] {message}", flush=True)
+
+
+def _clear_key_rejected(model: str = "") -> None:
+    global _xai_key_rejected, _xai_last_good_model, _xai_key_alert_at
+    with _xai_model_lock:
+        _xai_key_rejected = (0.0, 0)
+        _xai_key_alert_at = 0.0
+        if model:
+            _xai_last_good_model = model
+
+
+def _key_recently_rejected() -> bool:
+    stamp = _xai_key_rejected[0]
+    return bool(stamp) and time.monotonic() - stamp < XAI_KEY_REJECT_TTL
+
+
+def _fallback_model() -> str:
+    """The last model that worked, unless the key was just rejected."""
+    if _key_recently_rejected():
+        return ""
+    return _xai_last_good_model
+
+
 def age_vision_ollama_model() -> str:
     """Hardcoded local age-vision model. No setting."""
     return LOCAL_VISION_MODEL
@@ -2186,9 +2317,10 @@ def _xai_vision_endpoint() -> tuple[str, str] | tuple[None, None]:
 
 
 def reset_xai_vision_model_cache() -> None:
-    global _xai_model_cache
+    global _xai_model_cache, _xai_last_good_model
     with _xai_model_lock:
         _xai_model_cache = (0.0, "")
+        _xai_last_good_model = ""
 
 
 def _pick_xai_vision_model(models: list) -> str:
@@ -2233,11 +2365,11 @@ def _xai_vision_model() -> str:
         stamp, model = _xai_model_cache
         ttl = _XAI_MODEL_TTL_OK if model else _XAI_MODEL_TTL_FAIL
         if stamp and now - stamp < ttl:
-            return model
+            return model or _fallback_model()
     model = _xai_vision_models_fetch()
     with _xai_model_lock:
         _xai_model_cache = (now, model)
-    return model
+    return model or _fallback_model()
 
 
 def _xai_vision_model_cached() -> str:
@@ -2260,11 +2392,21 @@ def _xai_vision_models_fetch() -> str:
             raw = resp.read()
             http_resp = resp
     except Exception as exc:
+        status, err_body = _http_error_payload(exc)
+        # The model-list GET has no body of its own, so a 400 means the key.
+        invalid = _xai_key_invalid(status, err_body, bare=True)
         try:
             from core.audit import api as audit_api
-            audit_api("vision-models", outcome="error", backend="xai", error_type=type(exc).__name__)
+            extra = {}
+            if status:
+                extra["status"] = int(status)
+            if invalid:
+                extra["reason"] = "checker key invalid"
+            audit_api("vision-models", outcome="error", backend="xai", error_type=type(exc).__name__, **extra)
         except Exception:
             pass
+        if invalid:
+            _note_key_rejected("vision-models", status)
         return ""
     try:
         payload = json.loads(raw.decode("utf-8"))
@@ -2274,6 +2416,8 @@ def _xai_vision_models_fetch() -> str:
         model = _pick_xai_vision_model(models or [])
     except Exception:
         model = ""
+    if model:
+        _clear_key_rejected(model)
     try:
         from core.audit import api_from_http
         api_from_http(
@@ -2292,6 +2436,8 @@ def _xai_vision_post(images: list, prompt: str, *, service: str) -> str:
         raise RuntimeError(f"{service} xAI key missing")
     model = _xai_vision_model()
     if not model:
+        if _key_recently_rejected():
+            raise CheckerKeyInvalid(f"{service} xAI key rejected")
         raise RuntimeError(f"{service} no xAI vision model")
     content = []
     for part in images or []:
@@ -2324,15 +2470,25 @@ def _xai_vision_post(images: list, prompt: str, *, service: str) -> str:
         status, err_body = _http_error_payload(exc)
         if is_missing_model_error(exc, err_body, status):
             reset_xai_vision_model_cache()
+        invalid = _xai_key_invalid(status, err_body)
         try:
             from core.audit import api as audit_api
-            audit_api(service, outcome="error", backend="xai", model=model, error_type=type(exc).__name__)
+            extra = {}
+            if status:
+                extra["status"] = int(status)
+            if invalid:
+                extra["reason"] = "checker key invalid"
+            audit_api(service, outcome="error", backend="xai", model=model, error_type=type(exc).__name__, **extra)
         except Exception:
             pass
+        if invalid:
+            _note_key_rejected(service, status)
+            raise CheckerKeyInvalid(f"{service} xAI key rejected") from exc
         raise RuntimeError(f"{service} xAI request failed: {type(exc).__name__}") from exc
     try:
         payload = json.loads(raw.decode("utf-8"))
         text = str(payload["choices"][0]["message"]["content"] or "")
+        _clear_key_rejected(model)
         try:
             from core.audit import api_from_http
             api_from_http(service, http_resp, payload, outcome="success", backend="xai", model=model)
