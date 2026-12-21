@@ -56,7 +56,16 @@ def clip_message(text: str, cap: int | None = None) -> str:
     cap = int(cap)
     if cap <= 0 or len(body) <= cap:
         return body
-    return body[: max(1, cap - 1)].rstrip() + "…"
+    # Keep the start and the end. A reply often ends with the question or
+    # offer the next message answers (live 2026-12-21: "Want me to actually
+    # try and predict something specific..." was cut off the stored reply).
+    mark = " […] "
+    if cap < len(mark) + 16:
+        return body[: max(1, cap - 1)].rstrip() + "…"
+    room = cap - len(mark)
+    tail_n = room // 2
+    head_n = room - tail_n
+    return body[:head_n].rstrip() + mark + body[-tail_n:].lstrip()
 
 
 def _held(pending: int) -> int:

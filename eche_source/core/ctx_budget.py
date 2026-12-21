@@ -541,6 +541,22 @@ def clip_to_input(text: str) -> str:
     return mark + tail
 
 
+def _keep_newest(head: str, room: int) -> str:
+    """The last ``room`` chars of ``head``, starting on a line boundary."""
+    if room <= 0:
+        return ""
+    if len(head) <= room:
+        return head
+    mark = _ELLIPSIS + "\n"
+    if room <= len(mark) + 1:
+        return head[-room:].lstrip()
+    tail = head[-(room - len(mark)):]
+    nl = tail.find("\n")
+    if 0 <= nl < len(tail) - 1:
+        tail = tail[nl + 1:]
+    return (mark + tail.lstrip("\n")).rstrip()
+
+
 def fit_user_turn(
     prompt: str,
     *,
@@ -605,7 +621,13 @@ def _fit_user_turn(
         return tail
     head = text[:idx].rstrip()
     if len(head) > head_room:
-        head = head[:head_room].rstrip()
+        # The newest conversation (recent messages, Eche's own last replies,
+        # the message being replied to) sits at the END of the head, right
+        # before the latest message. Older summaries sit at the start. Keep
+        # the end and drop the oldest lines (live 2026-12-21: keeping the
+        # start cut Eche's own last question off, and "Yeah do a specific
+        # one" got "A specific what?").
+        head = _keep_newest(head, head_room)
     if not head:
         return tail
     joined = f"{head}\n\n{tail}"

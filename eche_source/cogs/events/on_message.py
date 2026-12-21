@@ -377,6 +377,34 @@ AUTO_WATCH_FAILED_SYSTEM = (
 AUTO_WATCH_FAILED_REPLY = "I couldn't watch that clip this time."
 
 
+def _replied_to_block(message, bot) -> str:
+    """The earlier message this Discord reply points at, as a prompt block."""
+    try:
+        ref = getattr(message, "reference", None)
+        resolved = getattr(ref, "resolved", None) if ref is not None else None
+        if resolved is None or not hasattr(resolved, "attachments"):
+            return ""
+        if getattr(resolved, "id", None) == getattr(message, "id", None):
+            return ""
+        text = (getattr(resolved, "content", "") or "").strip()
+        if not text:
+            return ""
+        me = getattr(bot, "user", None)
+        author = getattr(resolved, "author", None)
+        if me is not None and getattr(author, "id", None) == getattr(me, "id", None):
+            who = "your earlier message (Eche)"
+        else:
+            who = f"{getattr(author, 'name', None) or 'someone'}'s earlier message"
+        if len(text) > 1500:
+            text = text[:700].rstrip() + " […] " + text[-700:].lstrip()
+        return (
+            f"The message they are replying to, {who}:\n{text}\n"
+            "(Their latest message below answers or refers to that message.)"
+        )
+    except Exception:
+        return ""
+
+
 class OnMessage(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -783,6 +811,18 @@ class OnMessage(commands.Cog):
             server_id=getattr(message.guild, "id", None),
             channel_id=getattr(getattr(message, "channel", None), "id", None),
         )
+        # A Discord reply points at one earlier message. Put that message
+        # right before this one, whole, so "Yeah do a specific one" still
+        # sees the question it answers even when older history was trimmed
+        # or the stored copy of the reply was shortened.
+        quoted = _replied_to_block(message, self.bot)
+        if quoted:
+            marker = "=== MOST RECENT MESSAGE ==="
+            at = prompt.rfind(marker)
+            if at >= 0:
+                prompt = prompt[:at].rstrip() + "\n\n" + quoted + "\n\n" + prompt[at:]
+            else:
+                prompt = quoted + "\n\n" + prompt
 
         # The chat pane is the conversation. The prompt stays off that pane.
         try:
@@ -984,6 +1024,10 @@ class OnMessage(commands.Cog):
                         spec for spec in (offered or [])
                         if str(((spec or {}).get("function") or {}).get("name") or "").casefold()
                         not in DECLINE_GATED_TOOLS
+                        # A declined context_raw (memory named, but not asked
+                        # to be shown) is answered in chat, without the tool.
+                        and str(((spec or {}).get("function") or {}).get("name") or "").casefold()
+                        != "context_raw"
                     ] or None,
                     extra_system=declined_turn_system(admin_injection(enabled=admin_visible)),
                     images=all_images or None,

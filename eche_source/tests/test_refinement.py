@@ -190,7 +190,10 @@ class ContextRoutingTests(TempRoot):
         with mock.patch.object(tools_context, "read_raw_context", fake_read):
             result = run(tools_context.show_own_context(ctx, {}))
         self.assertFalse(seen)
-        self.assertTrue(result.for_model)
+        # Declined (not run), so the turn is answered in chat. The old
+        # for_model path rewrote the note through the lookup prompt.
+        self.assertTrue(result.declined)
+        self.assertFalse(result.for_model)
         self.assertEqual(result.text, tools_context.NOT_A_MEMORY_REQUEST)
         self.assertNotIn("Likes cats", result.text)
 

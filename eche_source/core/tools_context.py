@@ -56,11 +56,20 @@ def own_memory_text(content: str | None) -> str:
 async def show_own_context(ctx: ToolContext, arguments: dict) -> ToolResult:
     """Always the speaker. Model arguments are ignored on purpose."""
     del arguments
-    from core.guardrails import asks_for_memory
+    from core.guardrails import asks_to_see_memory
 
     content = getattr(ctx.message, "content", "") or ""
-    if not asks_for_memory(content):
-        return ToolResult(text=NOT_A_MEMORY_REQUEST, fence=False, for_model=True)
+    # Only a plain request to SEE the memory is posted as the dump. "Based on
+    # your memory of me, give me my 2026 in review" mentions memory but asks
+    # for something else; posting the dump there replaced the answer (live
+    # 2026-12-21). Decline, so the turn is answered in chat instead.
+    if not asks_to_see_memory(content):
+        return ToolResult(
+            text=NOT_A_MEMORY_REQUEST,
+            fence=False,
+            declined=True,
+            outcome="declined",
+        )
     author = ctx.message.author
     stored = await read_raw_context(
         ctx.bot,
