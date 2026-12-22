@@ -160,7 +160,9 @@ class HardenedAssetTests(unittest.TestCase):
         self.assertEqual(path, "/images/generations")
         self.assertEqual(body["prompt"], diffusion)
         self.assertIn("a red paper boat", body["prompt"])
-        self.assertIn(ADULT_WORDING, body["prompt"])
+        # Owner 2026-12-22: "a red paper boat" clearly has no people, so no adult line.
+        self.assertEqual(body["prompt"], "a red paper boat")
+        self.assertNotIn(ADULT_WORDING, body["prompt"])
         self.assertFalse(footer_is_last(body["prompt"]))
         self.assertNotIn(SAFETY_FOOTER, body["prompt"])
         self.assertNotIn("negative_prompt", body)

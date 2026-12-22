@@ -199,7 +199,8 @@ class RetryTests(unittest.TestCase):
         d_first, d_second = self.diffusion_prompts
         self.assertIn(S.FORCED_ADULT_AGE, d_second)
         self.assertNotIn(SAFETY_FOOTER, d_second)
-        self.assertIn(S.ADULT_WORDING, d_first)
+        # Owner 2026-12-22: "a burger" clearly has no people, so no adult line.
+        self.assertEqual(d_first, "a burger")
         self.assertIn("aged 25 or older", d_second)  # the adult line was added again
 
     def test_rewrite_blocked_by_input_checks_falls_back_then_retries(self):

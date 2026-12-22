@@ -15,8 +15,9 @@
 #      for anything that could show a person or character, then the
 #      hardcoded safety footer, appended last as explicit rules
 #   7. Imagine is sent a diffusion-style body only (user prompt plus the
-#      approved 25+ adult line). The footer and rules stay in the audited
-#      sent_prompt and are not sent to the image model.
+#      approved 25+ adult line when the prompt could show people). The
+#      footer and rules stay in the audited sent_prompt and are not sent to
+#      the image model.
 #
 # Generated images, the first/middle/last frames of a generated video, and
 # every frame of source media or an animated GIF or WebP, go through the
@@ -699,6 +700,69 @@ def footer_is_last(sent: str) -> bool:
     return text.endswith(SAFETY_FOOTER) and text.count(SAFETY_FOOTER) == 1
 
 
+# Owner 2026-12-22: the line Imagine gets for prompts with no people used to
+# be ADULT_WORDING ("All characters are adults ..."), which pushed the image
+# model to put characters into scenes that should have none. It is now the
+# conditional ALWAYS_ADULT_LINE, and it is left off entirely when the prompt
+# clearly shows no people. Anything unclear keeps the line (fail closed).
+# Only the text sent to Imagine changes; the audited sent_prompt, the input
+# checks and the output image/age checks are unchanged.
+
+# Prompts whose subject is clearly a thing, place, animal, food or scene.
+_NO_PEOPLE_SUBJECT_RE = re.compile(
+    r"\b(?:"
+    r"landscapes?|mountains?|hills?|valleys?|sunsets?|sunrises?|sk(?:y|ies)|clouds?|forests?|woods|"
+    r"trees?|oceans?|seas?|lakes?|rivers?|waterfalls?|snow|snowy|deserts?|islands?|flowers?|gardens?|"
+    r"plants?|moons?|planets?|stars?|galax(?:y|ies)|auroras?|rainbows?|nature|scenery|"
+    r"cars?|trucks?|vehicles?|motorcycles?|bikes?|boats?|ships?|planes?|airplanes?|jets?|trains?|"
+    r"rockets?|spaceships?|submarines?|cockpits?|engines?|"
+    r"hamsters?|cats?|kittens?|dogs?|pupp(?:y|ies)|birds?|fish|horses?|rabbits?|bears?|foxe?s?|"
+    r"wolves|wolf|deer|owls?|turtles?|frogs?|penguins?|pandas?|lions?|tigers?|elephants?|animals?|"
+    r"food|burgers?|pizzas?|pasta|ramen|noodles?|sushi|cakes?|bread|fruit|fruits|apples?|plates?|"
+    r"bowls?|soups?|coffee|tea|sandwiches|steaks?|salads?|desserts?|ice cream|"
+    r"houses?|cabins?|castles?|buildings?|rooms?|kitchens?|boats?|bridges?|lighthouses?|temples?|"
+    r"objects?|furniture|chairs?|tables?|lamps?|clocks?|books?|guitars?|pianos?|gems?|crystals?|"
+    r"swords?|abstract|patterns?|textures?|logos?|wallpapers?"
+    r")\b",
+    re.IGNORECASE,
+)
+# Words that can mean people, a figure, a named character or a populated
+# place even though the person detector above does not list them. Any hit
+# keeps the adult line.
+_MAYBE_PEOPLE_RE = re.compile(
+    r"\b(?:"
+    r"crowded|busy|groups?|teams?|bands?|audiences?|spectators?|passengers?|drivers?|riders?|"
+    r"jockeys?|racers?|crews?|arm(?:y|ies)|soldiers?|troops?|stormtroopers?|ninjas?|samurai|"
+    r"weddings?|part(?:y|ies)|concerts?|festivals?|parades?|protests?|markets?|classrooms?|"
+    r"schools?|playgrounds?|offices?|restaurants?|cafes?|bars?|clubs?|stadiums?|shops?|stores?|"
+    r"malls?|airports?|stations?|hospitals?|church(?:es)?|gyms?|sidewalks?|streets?|cities|city|"
+    r"towns?|villages?|beaches|downtown|"
+    r"santas?|santa claus|gnomes?|dwar(?:f|ves)|goblins?|trolls?|orcs?|dragons?|demons?|devils?|"
+    r"ghosts?|skeletons?|mummies|mummy|clowns?|puppets?|dolls?|mannequins?|statues?|scarecrows?|"
+    r"minifigures?|figurines?|superhero(?:es)?|ninjas?|wizards?|"
+    r"mario|luigi|pikachu|pokemon|sonic|zelda|link|kirby|yoshi|minecraft|steve|lego|anime|manga|"
+    r"chibi|kawaii|disney|pixar|ghibli|studio ghibli|naruto|goku|batman|superman|spiderman|"
+    r"spider-man|elsa|shrek|hello kitty|mickey|minions?|"
+    r"hand|hands|arms?|legs?|feet|foot|heads?|skin|lips?|mouths?|teeth|beard|beards|moustache|"
+    r"clothes|clothing|shirts?|jackets?|hats?|shoes?|suits?|uniforms?|costumes?|masks?|"
+    r"human\w*|anthro\w*|fursonas?|oc|ocs|sona|persona|selfie|photo of|picture of me"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def prompt_clearly_no_people(prompt: str) -> bool:
+    """True only when the prompt plainly shows a thing, place, animal, food or
+    scene and has no person, character or populated-place cue. Fail closed:
+    empty, vague or mixed prompts return False, so they keep the adult line."""
+    text = " ".join((prompt or "").split())
+    if not text:
+        return False
+    if _CHARACTER_RE.search(text) or _MAYBE_PEOPLE_RE.search(text):
+        return False
+    return bool(_NO_PEOPLE_SUBJECT_RE.search(text))
+
+
 def edit_adult_hint(prompt: str) -> str:
     """Every edit gets the adult hint, person words or not (owner-approved
     2026-11-14 10:34 ET: "add a dickprint" on a picture of a person got none)."""
@@ -715,11 +779,19 @@ def build_diffusion_prompt(user_prompt: str, *, edit: bool = False) -> str:
     body = (user_prompt or "").strip()
     if len(body) > 2000:
         body = body[:2000].rstrip()
-    hint = edit_adult_hint(body) if edit else character_adult_hint(body)
+    # Edits keep their hint only when the edit text itself names people.
+    hint = character_adult_hint(body)
     if hint:
         out = f"{body}\n\n{hint}"
+    elif not edit and prompt_clearly_no_people(body):
+        # Owner 2026-12-22: a scene that clearly has no people gets no adult
+        # line (it used to get "All characters are adults ...", which pushed
+        # the image model to add characters).
+        out = body
     else:
-        out = f"{body}\n\n{ADULT_WORDING}"
+        # Unclear, or an edit (the source picture may show people): the
+        # conditional line, which never asks for people to be added.
+        out = f"{body}\n\n{ALWAYS_ADULT_LINE}"
     if SAFETY_FOOTER in out:
         raise ValueError("footer leaked into diffusion prompt")
     return out

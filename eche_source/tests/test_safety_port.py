@@ -30,7 +30,10 @@ def _prep(prompt: str, **kwargs):
 
 class DiffusionPromptTests(unittest.TestCase):
     def test_imagine_body_is_user_prompt_plus_25_line_without_footer(self):
-        for prompt in ("a red paper boat", "a goth woman on a bike"):
+        # Owner 2026-12-22: a scene with clearly no people gets no adult line;
+        # prompts with people (or unclear ones) still get the 25+ line.
+        self.assertEqual(S.build_diffusion_prompt("a red paper boat"), "a red paper boat")
+        for prompt in ("a goth woman on a bike", "make it blue"):
             body = S.build_diffusion_prompt(prompt)
             self.assertIn(prompt, body)
             self.assertIn("aged 25 or older", body)
