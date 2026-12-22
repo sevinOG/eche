@@ -166,6 +166,8 @@ def _public_reply(message, content: str) -> str:
     except Exception:
         pass
     _log_empty_reply(message, EMPTY_BACKEND_ERROR, detail=detail)
+    if _GPU_BUSY_MARK in detail.lower() or _GPU_SHARE_MARK in detail.lower():
+        return GPU_BUSY_REPLY
     return EMPTY_REPLY_FALLBACK
 
 
@@ -269,6 +271,12 @@ DECLINE_GATED_TOOLS = frozenset({"asset", "thread"})
 # Posted when a chat turn ends with no reply at all (owner 2026-11-20: Eche was
 # "dropping calls" when a 64-token reply was cut and its repair came back
 # empty). The drop itself is logged with its reason; see _log_empty_reply.
+# Shown instead of the fallback when the local model could not load because
+# another app kept the GPU (core.runtime.messages "no-room" / "gpu-share-timeout").
+GPU_BUSY_REPLY = "My brain's offline right now, the GPU is busy with another model. Try again in a bit."
+_GPU_BUSY_MARK = "gpu is busy with another model"
+_GPU_SHARE_MARK = "kept the gpu busy"
+
 EMPTY_REPLY_FALLBACK = "Sorry, lost my train of thought \u2014 say that again?"
 EMPTY_CUT_UNREPAIRED = "cut-unrepaired"
 EMPTY_TRACE = "empty-trace"

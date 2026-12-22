@@ -269,6 +269,19 @@ class ServerManager:
         for server in self._servers.values():
             if server.stopped:
                 continue
+            proc = server.proc
+            try:
+                exited = proc is not None and proc.poll() is not None
+            except Exception:
+                exited = False
+            if exited:
+                # The process died on its own. It holds no VRAM, so it is not a
+                # resident. Left unmarked, a dead server with a stale call count
+                # stayed "in flight" forever and blocked every later load.
+                server.stopped = True
+                server.loading = False
+                server.calls = 0
+                continue
             rows.append(Resident(
                 alias=server.alias,
                 nbytes=server.nbytes,

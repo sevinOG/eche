@@ -820,6 +820,32 @@ class LocalQueue:
         plan = self._plan_llama(job.footprint_bytes, job, rows, uses, ResidentView(False, ()), budget)
         return plan.blocked is None
 
+    def _phantom_room(self, job: _Job, rows, uses, view, budget) -> bool:
+        """True when ``no-room`` is blamed on claims no other app actually holds.
+
+        Other Eche processes' resident files are counted by the fit check but
+        never asked to unload (``read_holders`` skips Eche). A claim left by a
+        crashed Eche whose pid looks alive, or a desktop window that is gone,
+        then blocks every reload after an idle unload until Eche restarts.
+        When no other app holds memory and the job fits with those claims
+        ignored, load: ``launch_locked`` still refuses a second chat server
+        while another live Eche process really runs one.
+        """
+        from core import gpu_share
+        from core.runtime.residency import ResidentView
+
+        if view is None or getattr(view, "unknown", True) or not getattr(view, "models", ()):
+            return False
+        holders = gpu_share.read_holders()
+        if holders.unknown or holders.rows:
+            return False
+        plan = self._plan_llama(job.footprint_bytes, job, rows, uses, ResidentView(False, ()), budget)
+        if plan.blocked is None:
+            self._log(f"{job.label} for {_short(job.model)}: no other app holds the GPU; "
+                      "ignoring a stale Eche resident claim")
+            return True
+        return False
+
     def _share_ask(self, job: _Job) -> bool:
         from core import gpu_share
 
@@ -837,6 +863,8 @@ class LocalQueue:
         return True
 
     async def _llama_once(self, job: _Job, budget) -> str:
+        from core.runtime.residency import ResidentView
+
         if await self._share_boundary(job):
             return "handoff"
         listed, uses, view, rows = await self._snapshot(job)
@@ -854,6 +882,8 @@ class LocalQueue:
             raise RuntimeLoadFailed("llama-does-not-fit")
         if plan.blocked == "no-room" and self._share_helps(job, rows, uses, budget) and self._share_ask(job):
             return "share"
+        if plan.blocked == "no-room" and self._phantom_room(job, rows, uses, view, budget):
+            plan = self._plan_llama(job.footprint_bytes, job, rows, uses, ResidentView(False, ()), budget)
         if plan.blocked:
             raise GpuBusy(plan.blocked)
         self.residency_unknown = False

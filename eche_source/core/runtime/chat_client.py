@@ -136,7 +136,7 @@ class ChatHandle:
             raise ChatError("resident view unknown")
         own = [int(row.nbytes) for row in self.manager.resident_rows() if row.alias != self.alias]
         budget = GpuBudget.from_env()
-        if not budget.fits_view(self.nbytes, own, view):
+        if not budget.fits_view(self.nbytes, own, view) and not _phantom_eche_claim(budget, self.nbytes, own, view):
             raise ChatError("does not fit")
         from core.runtime.config import validate_server_path
 
@@ -162,6 +162,28 @@ class ChatHandle:
             raise ChatError("llama-server failed to start")
         dprint(f"[runtime] chat-ready alias={self.alias} port={server.port}")
         return server
+
+
+def _phantom_eche_claim(budget, needed, own, view) -> bool:
+    """True when the only thing in the way is another Eche process's claim and no other app holds memory.
+
+    Same rule as ``LocalQueue._phantom_room``: the queue already decided the
+    load may go ahead, so this second fit check must not refuse it. A live
+    second chat server in another Eche process is still refused by
+    ``launch_locked`` (``chat-server-elsewhere``).
+    """
+    try:
+        from core import gpu_share
+        from core.runtime.residency import ResidentView
+
+        if view is None or view.unknown or not view.models:
+            return False
+        holders = gpu_share.read_holders()
+        if holders.unknown or holders.rows:
+            return False
+        return bool(budget.fits_view(needed, own, ResidentView(False, ())))
+    except Exception:
+        return False
 
 
 def _wanted_ctx() -> int:
