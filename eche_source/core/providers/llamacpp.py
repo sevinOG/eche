@@ -581,6 +581,28 @@ async def _managed(payload: dict, timeout: float) -> dict:
         footprint_i = int(footprint)
     except (TypeError, ValueError):
         return {"error": _CANNOT_SIZE}
+    offload_plan = None
+    effective_bytes = footprint_i
+    try:
+        residency_mod = _mod("core.runtime.residency")
+        offload_mod = _mod("core.runtime.offload")
+        budget = residency_mod.GpuBudget.from_env()
+        room = max(0, int(budget.total_bytes) - int(budget.reserve_bytes))
+        if footprint_i > room:
+            plan = offload_mod.plan_chat_offload(
+                getattr(match, "path", ""),
+                getattr(match, "mmproj", "") or "",
+                ctx=effective_ctx(),
+                exe=exe,
+                budget=budget,
+            )
+            if plan is not None and plan.partial:
+                offload_plan = plan
+                effective_bytes = int(plan.gpu_bytes)
+            elif plan is not None and plan.method == "impossible":
+                offload_plan = plan
+    except Exception:
+        offload_plan = None
     manager = manager_mod.get_manager()
     handle = chat_client.ChatHandle(
         manager,
@@ -588,7 +610,8 @@ async def _managed(payload: dict, timeout: float) -> dict:
         str(exe),
         str(getattr(match, "path", "") or ""),
         mmproj=str(getattr(match, "mmproj", "") or ""),
-        nbytes=footprint_i,
+        nbytes=effective_bytes,
+        offload=offload_plan,
     )
 
     async def _job():
@@ -605,7 +628,7 @@ async def _managed(payload: dict, timeout: float) -> dict:
             label="chat",
             run_timeout=float(timeout) * 3 + 30,
             engine="llamacpp",
-            footprint_bytes=footprint_i,
+            footprint_bytes=effective_bytes,
             resident_key=alias,
             chat=handle,
         )

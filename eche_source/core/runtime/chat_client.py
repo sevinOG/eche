@@ -32,7 +32,7 @@ class ChatServerElsewhere(ChatError):
 class ChatHandle:
     """One chat alias on a shared ``ServerManager``."""
 
-    def __init__(self, manager: ServerManager, alias: str, exe: str, model: str, *, mmproj: str = "", nbytes: int = 0, http_post=None, timeout_s: float = 60.0):
+    def __init__(self, manager: ServerManager, alias: str, exe: str, model: str, *, mmproj: str = "", nbytes: int = 0, http_post=None, timeout_s: float = 60.0, offload=None):
         self.manager = manager
         self.alias = str(alias)
         self.exe = str(exe)
@@ -41,6 +41,7 @@ class ChatHandle:
         self.nbytes = int(nbytes or 0)
         self.http_post = http_post
         self.timeout_s = float(timeout_s)
+        self.offload = offload
 
     def prepare(self):
         """Load on this thread. Refuses the event-loop thread."""
@@ -144,6 +145,7 @@ class ChatHandle:
             exe = str(validate_server_path(self.exe))
         except (ValueError, OSError) as exc:
             raise ChatError("llama-server not found") from exc
+        plan = self.offload if getattr(self.offload, "partial", False) else None
         launch = Launch(
             alias=self.alias,
             kind="chat",
@@ -152,6 +154,9 @@ class ChatHandle:
             mmproj=self.mmproj,
             nbytes=self.nbytes,
             deadline=float(deadline),
+            ngl=int(plan.ngl) if plan is not None else None,
+            extra_args=tuple(plan.extra_args) if plan is not None else (),
+            offload_summary=plan.describe(self.alias) if plan is not None else "",
         )
         server, status = self.manager.launch_locked(launch)
         if status == "busy":

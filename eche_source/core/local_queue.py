@@ -998,12 +998,22 @@ class LocalQueue:
             room = int(budget.total_bytes) - int(budget.reserve_bytes)
             if need <= 0 or room <= 0:
                 return exc
-            text = (f"Model too big ({MODEL_TOO_BIG}): My model {name} ({_gb(need)}) is too big for the "
-                    f"GPU budget ({_gb(room)}), so I couldn't answer. Pick a smaller model on the Eche tab.")
+            offload = getattr(chat, "offload", None)
+            reason = str(getattr(offload, "reason", "") or "")
+            if reason == "insufficient-ram":
+                cpu_need = int(getattr(offload, "cpu_bytes", 0) or 0)
+                text = (f"Model too big ({MODEL_TOO_BIG}): My model {name} ({_gb(need)}) needs {_gb(cpu_need)} "
+                        f"of system RAM for CPU offload, which does not fit. Pick a smaller model on the Eche tab.")
+                self._log(f"model-too-big: {name} needs {_gb(need)} (GPU budget {_gb(room)}), "
+                          f"CPU offload needs {_gb(cpu_need)} RAM (insufficient system RAM)")
+            else:
+                text = (f"Model too big ({MODEL_TOO_BIG}): My model {name} ({_gb(need)}) is too big for the "
+                        f"GPU budget ({_gb(room)}), so I couldn't answer. Pick a smaller model on the Eche tab.")
+                suffix = " (partial offload disabled)" if reason == "offload-disabled" else ""
+                self._log(f"model-too-big: {name} needs {_gb(need)}, GPU budget {_gb(room)}{suffix}")
             if len(text) > 170:
                 text = text[:167] + "..."
             exc.plain = text
-            self._log(f"model-too-big: {name} needs {_gb(need)}, GPU budget {_gb(room)}")
         except Exception:
             pass
         return exc
@@ -1025,6 +1035,46 @@ class LocalQueue:
         job.share_asked.update(asked)
         return True
 
+    def _maybe_plan_offload(self, job: _Job, budget) -> None:
+        """Plan partial GPU offload for an oversized chat GGUF before the fit check.
+
+        Idle holders are still asked to unload first because ``plan.gpu_bytes``
+        targets the empty-card budget. If the GGUF header is unreadable or offload
+        is impossible, ``job.footprint_bytes`` stays at the full size so the
+        existing ``model-too-big`` path fires.
+        """
+        chat = getattr(job, "chat", None)
+        if chat is None:
+            return
+        existing = getattr(chat, "offload", None)
+        if existing is not None:
+            if getattr(existing, "partial", False) and not getattr(job, "_offload_logged", False):
+                job._offload_logged = True
+                self._log(existing.describe(_short(getattr(chat, "alias", "") or job.model)))
+            return
+        room = max(0, int(budget.total_bytes) - int(budget.reserve_bytes))
+        if not job.footprint_bytes or int(job.footprint_bytes) <= room:
+            return
+        try:
+            from core.runtime.offload import plan_chat_offload
+
+            offload = plan_chat_offload(
+                getattr(chat, "model", ""),
+                getattr(chat, "mmproj", "") or "",
+                exe=getattr(chat, "exe", None),
+                budget=budget,
+            )
+        except Exception:
+            offload = None
+        if offload is None:
+            return
+        chat.offload = offload
+        if offload.partial:
+            chat.nbytes = int(offload.gpu_bytes)
+            job.footprint_bytes = int(offload.gpu_bytes)
+            job._offload_logged = True
+            self._log(offload.describe(_short(getattr(chat, "alias", "") or job.model)))
+
     async def _llama_once(self, job: _Job, budget) -> str:
         from core.runtime.residency import ResidentView
 
@@ -1034,6 +1084,7 @@ class LocalQueue:
         if listed is None:
             self._unknown("residency-unknown")
             raise ResidencyUnknown("residency-unknown")
+        self._maybe_plan_offload(job, budget)
         plan = self._plan_llama(job.footprint_bytes, job, rows, uses, view, budget)
         if plan.blocked == "residency-unknown":
             self._unknown(plan.blocked)
@@ -1197,10 +1248,17 @@ class LocalQueue:
 
         chat = job.chat
         size = None
+        budget = GpuBudget.from_env()
         try:
-            from core.runtime.swap import chat_footprint
+            if getattr(getattr(chat, "offload", None), "partial", False):
+                from core.runtime.offload import plan_chat_offload
 
-            size = chat_footprint(chat.model, chat.mmproj, kv="f16", exe=chat.exe)
+                replan = plan_chat_offload(chat.model, chat.mmproj, kv="f16", exe=chat.exe, budget=budget)
+                size = int(replan.gpu_bytes) if (replan is not None and (replan.partial or replan.method == "full")) else None
+            else:
+                from core.runtime.swap import chat_footprint
+
+                size = chat_footprint(chat.model, chat.mmproj, kv="f16", exe=chat.exe)
         except Exception:
             size = None
         if not size:

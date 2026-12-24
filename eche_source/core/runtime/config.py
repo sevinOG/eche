@@ -36,6 +36,9 @@ class ServerFlags:
     no_reasoning_preserve: bool = False
     no_mmap: bool = False      # older builds: ``--no-mmap``
     load_mode: bool = False    # newer builds (b12628+): ``--load-mode none`` replaced ``--no-mmap``
+    n_cpu_moe: bool = False    # --n-cpu-moe / -ncmoe: keep first N MoE layers' experts on CPU
+    cpu_moe: bool = False      # --cpu-moe / -cmoe: keep all MoE experts on CPU
+    override_tensor: bool = False  # -ot / --override-tensor: regex tensor placement
 
 
 def mmap_off_args(flags) -> list[str]:
@@ -75,6 +78,23 @@ def public_value(key: str) -> str:
         return str(read_setting(key) or "")
     except Exception:
         return ""
+
+
+def partial_offload_enabled() -> bool:
+    """True when oversized chat models may partially offload layers/experts to CPU/RAM.
+
+    Set ``ECHE_ALLOW_PARTIAL_OFFLOAD=0`` (or public setting ``llama_partial_offload=false``)
+    to keep the strict full-GPU-only ``model-too-big`` refusal.
+    """
+    env = (os.environ.get("ECHE_ALLOW_PARTIAL_OFFLOAD") or "").strip().lower()
+    if env in ("0", "off", "false", "no"):
+        return False
+    if env in ("1", "on", "true", "yes"):
+        return True
+    saved = public_value("llama_partial_offload").strip().lower()
+    if saved in ("0", "off", "false", "no"):
+        return False
+    return True
 
 
 def chat_ctx() -> int:
@@ -378,6 +398,9 @@ def _parse_help(text: str) -> ServerFlags:
         no_reasoning_preserve="--no-reasoning-preserve" in low,
         no_mmap=bool(re.search(r"--no-mmap\b", low)),
         load_mode=bool(re.search(r"--load-mode\b", low)),
+        n_cpu_moe=bool(re.search(r"(?:^|\s)(?:-ncmoe,\s*)?--n-cpu-moe\b", low)),
+        cpu_moe=bool(re.search(r"(?:^|\s)(?:-cmoe,\s*)?--cpu-moe\b", low)),
+        override_tensor=bool(re.search(r"(?:^|\s)(?:-ot,\s*)?--override-tensor\b", low)),
     )
 
 

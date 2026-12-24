@@ -76,6 +76,9 @@ class Launch:
     nbytes: int = 0
     deadline: float = 0.0
     before_popen: object = None
+    ngl: int | None = None
+    extra_args: tuple[str, ...] = ()
+    offload_summary: str = ""
 
 
 def parse_offload(text: str) -> OffloadInfo:
@@ -121,6 +124,7 @@ class ManagedServer:
         self.argv_redacted: list[str] = []
         self.ctx = 0  # the -c it was started with; 0 when unknown
         self.offload = OffloadInfo(False)
+        self.offload_summary = ""
         self.eof = threading.Event()
         self._chunks: list[str] = []
         self._mu = threading.Lock()
@@ -373,7 +377,10 @@ class ServerManager:
                 dprint(f"[runtime] llama-server-retry alias={launch.alias}")
                 last = (server, "exit")
                 continue
-            self._note(event="llama-server-start", alias=launch.alias, port=port, status=status, kind=launch.kind)
+            note = dict(event="llama-server-start", alias=launch.alias, port=port, status=status, kind=launch.kind)
+            if launch.offload_summary:
+                note["offload"] = launch.offload_summary
+            self._note(**note)
             if status != "ok":
                 self._load_failed(launch, status, text)
             if status == "ok":
@@ -596,6 +603,8 @@ class ServerManager:
         ctx = 4096 if launch.kind == "checker" else int(chat_ctx())
         flags = probe_flags(exe)
         cfg = RuntimeConfig.load()
+        ngl = int(launch.ngl) if (launch.kind == "chat" and launch.ngl is not None) else int(cfg.ngl)
+        extra = tuple(str(a) for a in (launch.extra_args or ())) if launch.kind == "chat" else ()
         argv = [
             exe,
             "-m", str(launch.model),
@@ -603,13 +612,15 @@ class ServerManager:
             "--host", _HOST,
             "--port", str(port),
             "--api-key", key,
-            "-ngl", str(int(cfg.ngl)),
+            "-ngl", str(ngl),
             "-c", str(ctx),
             "--parallel", str(int(cfg.parallel)),
         ]
         if launch.mmproj:
             argv[3:3] = ["--mmproj", str(launch.mmproj)]
-        if launch.kind == "checker" or _no_mmap(cfg):
+        if extra:
+            argv.extend(extra)
+        if launch.kind == "checker" or (_no_mmap(cfg) and ngl >= 99 and not extra):
             argv.extend(mmap_off_args(flags))
         if launch.kind != "checker":
             self._chat_flags(argv, flags, fa_mode)
@@ -664,6 +675,7 @@ class ServerManager:
         )
         server.argv_redacted = redacted
         server.ctx = _argv_ctx(argv)
+        server.offload_summary = str(getattr(launch, "offload_summary", "") or "")
         dprint("[runtime] argv " + " ".join(redacted))
         kwargs = _popen_kwargs()
         try:
@@ -690,6 +702,9 @@ class ServerManager:
                 from core.gui_bridge import log as gui_log
 
                 gui_log(f"llama-server chat started with a {server.ctx or '?'}-token context", channel="gpu")
+                if server.offload_summary:
+                    dprint(f"[runtime] {server.offload_summary}")
+                    gui_log(server.offload_summary, channel="gpu")
             except Exception:
                 pass
         stream = getattr(server.proc, "stdout", None)
