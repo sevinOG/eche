@@ -16,6 +16,7 @@ import asyncio
 import inspect
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -42,6 +43,14 @@ _HOST_SEM = None
 _HOST_SEM_LOOP = None
 _PROPS = {"url": "", "at": 0.0, "n_ctx": None}
 _PROPS_LOCK = threading.Lock()
+_TEMPLATE_EFFORT_MODE: dict[str, str] = {}
+_TEMPLATE_EFFORT_LOCK = threading.Lock()
+_TEMPLATE_EFFORT_CAP = 64
+
+
+def clear_template_effort_cache() -> None:
+    with _TEMPLATE_EFFORT_LOCK:
+        _TEMPLATE_EFFORT_MODE.clear()
 
 
 def _scrub(text: str) -> str:
@@ -252,8 +261,7 @@ def _read_capped(response) -> tuple[bytes, bool]:
 _ERROR_BODY_CHARS = 120
 
 
-def _error_detail(body, secrets=()) -> str:
-    """One short line from an error body. Keys are removed and the length is capped."""
+def _extract_error_message(body) -> str:
     if isinstance(body, (bytes, bytearray)):
         body = bytes(body[:4096]).decode("utf-8", errors="replace")
     text = str(body or "")[:4096]
@@ -267,6 +275,12 @@ def _error_detail(body, secrets=()) -> str:
             err = err.get("message") or err.get("msg") or err.get("detail") or ""
         if isinstance(err, str) and err.strip():
             text = err
+    return text
+
+
+def _error_detail(body, secrets=()) -> str:
+    """One short line from an error body. Keys are removed and the length is capped."""
+    text = _extract_error_message(body)
     text = _scrub(text)
     for secret in secrets or ():
         secret = str(secret or "")
@@ -276,10 +290,134 @@ def _error_detail(body, secrets=()) -> str:
     if "Traceback (most recent call last)" in text:
         lines = [line for line in text.splitlines() if line.strip()]
         text = lines[-1] if lines else ""
+    elif "While executing " in text or "Jinja Exception:" in text:
+        err_lines = [line.strip() for line in text.splitlines() if line.strip().startswith("Error:")]
+        if err_lines:
+            text = err_lines[-1]
     text = " ".join(text.split())
     if len(text) > _ERROR_BODY_CHARS:
         text = text[: _ERROR_BODY_CHARS - 3].rstrip() + "..."
     return text
+
+
+def _template_effort_rejected(status: int, error_text: str, wire: dict) -> bool:
+    if status not in (400, 500):
+        return False
+    kwargs = wire.get("chat_template_kwargs")
+    if not isinstance(kwargs, dict) or "reasoning_effort" not in kwargs:
+        return False
+    low = (error_text or "").lower()
+    mentions_effort = (
+        "reasoning effort" in low
+        or "reasoning_effort" in low
+        or "conflicting thinking" in low
+    )
+    if not mentions_effort:
+        return False
+    return any(
+        marker in low
+        for marker in (
+            "jinja",
+            "raise_exception",
+            "unexpected reasoning",
+            "supported efforts",
+            "conflicting thinking",
+            "invalid reasoning",
+        )
+    )
+
+
+def _choose_template_effort_mode(wire: dict, error_text: str) -> str | None:
+    kwargs = wire.get("chat_template_kwargs")
+    if not isinstance(kwargs, dict) or "reasoning_effort" not in kwargs:
+        return None
+    # When enable_thinking is already present (e.g. Qwen4), dropping
+    # reasoning_effort lets enable_thinking control thinking cleanly without
+    # conflicting with templates that reject "none" or disagree on effort names.
+    if "enable_thinking" in kwargs:
+        return "drop"
+    if (
+        str(kwargs.get("reasoning_effort") or "").strip().lower() == "none"
+        and re.search(r"\boff\b", (error_text or "").lower())
+    ):
+        return "off"
+    return "drop"
+
+
+def _apply_template_effort_mode(wire: dict, mode: str) -> dict:
+    kwargs = wire.get("chat_template_kwargs")
+    if not isinstance(kwargs, dict) or "reasoning_effort" not in kwargs:
+        return wire
+    adapted = dict(wire)
+    new_kwargs = dict(kwargs)
+    if mode == "off" and str(new_kwargs.get("reasoning_effort") or "").strip().lower() == "none":
+        new_kwargs["reasoning_effort"] = "off"
+    elif mode == "drop":
+        new_kwargs.pop("reasoning_effort", None)
+    if new_kwargs:
+        adapted["chat_template_kwargs"] = new_kwargs
+    else:
+        adapted.pop("chat_template_kwargs", None)
+    return adapted
+
+
+def _post_chat_sync(
+    session,
+    url: str,
+    payload: dict,
+    *,
+    model: str = "",
+    headers: dict,
+    timeout: float,
+    secrets=(),
+) -> dict:
+    wire = _wire_body(payload, model=model)
+    cache_key = f"{url}|{model or wire.get('model') or ''}"
+    with _TEMPLATE_EFFORT_LOCK:
+        cached_mode = _TEMPLATE_EFFORT_MODE.get(cache_key)
+    if cached_mode:
+        wire = _apply_template_effort_mode(wire, cached_mode)
+    try:
+        response = session.post(
+            url,
+            json=wire,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+            stream=True,
+        )
+    except Exception:
+        return {"error": _CONN}
+    try:
+        status_i = int(getattr(response, "status_code", None))
+    except (TypeError, ValueError):
+        return {"error": _CONN}
+    if status_i == 200:
+        return _json_body(response, secrets)
+    raw_err = _error_body(response)
+    err_text = _extract_error_message(raw_err)
+    if _template_effort_rejected(status_i, err_text, wire):
+        mode = _choose_template_effort_mode(wire, err_text)
+        if mode:
+            adapted = _apply_template_effort_mode(wire, mode)
+            if adapted != wire:
+                with _TEMPLATE_EFFORT_LOCK:
+                    if len(_TEMPLATE_EFFORT_MODE) >= _TEMPLATE_EFFORT_CAP:
+                        _TEMPLATE_EFFORT_MODE.clear()
+                    _TEMPLATE_EFFORT_MODE[cache_key] = mode
+                try:
+                    retry_resp = session.post(
+                        url,
+                        json=adapted,
+                        headers=headers,
+                        timeout=timeout,
+                        allow_redirects=False,
+                        stream=True,
+                    )
+                except Exception:
+                    return {"error": _CONN}
+                return _json_body(retry_resp, secrets)
+    return _status_error(status_i, raw_err, secrets)
 
 
 def _status_error(status: int, body=None, secrets=()) -> dict:
@@ -330,18 +468,13 @@ def _host_post_sync(url: str, payload: dict, timeout: float) -> dict:
     chat = _completions_url(url)
     _refresh_props(url)
     session = _open_session()
-    try:
-        response = session.post(
-            chat,
-            json=_wire_body(payload),
-            headers=_auth_headers(),
-            timeout=timeout,
-            allow_redirects=False,
-            stream=True,
-        )
-    except Exception:
-        return {"error": _CONN}
-    return _json_body(response)
+    return _post_chat_sync(
+        session,
+        chat,
+        payload,
+        headers=_auth_headers(),
+        timeout=timeout,
+    )
 
 
 def _n_ctx_of(data) -> int | None:
@@ -499,18 +632,15 @@ def _post_managed(server, payload: dict, timeout: float) -> dict:
         "Accept": "application/json",
     }
     session = loopback_session()
-    try:
-        response = session.post(
-            url,
-            json=_wire_body(payload, model=alias),
-            headers=headers,
-            timeout=timeout,
-            allow_redirects=False,
-            stream=True,
-        )
-    except Exception:
-        return {"error": _CONN}
-    return _json_body(response, (getattr(server, "api_key", "") or "",))
+    return _post_chat_sync(
+        session,
+        url,
+        payload,
+        model=alias,
+        headers=headers,
+        timeout=timeout,
+        secrets=(getattr(server, "api_key", "") or "",),
+    )
 
 
 def _queue_error(exc: BaseException) -> dict:
