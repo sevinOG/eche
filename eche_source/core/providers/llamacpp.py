@@ -645,15 +645,19 @@ def _post_managed(server, payload: dict, timeout: float) -> dict:
 
 def _queue_error(exc: BaseException) -> dict:
     from core.client import LOCAL_QUEUE_BUSY, LOCAL_QUEUE_TIMEOUT
+    from core.error_codes import from_exception, reply_for
 
     name = type(exc).__name__
+    code = from_exception(exc)
+    code_s = code.value if code is not None else ""
     if name == "QueueTimeout":
-        return {"error": LOCAL_QUEUE_TIMEOUT}
+        return {"error": LOCAL_QUEUE_TIMEOUT, "code": "timeout"}
     plain = getattr(exc, "plain", None)
     text = str(plain).strip() if plain else ""
-    if name in ("GpuBusy", "ResidencyUnknown", "RuntimeLoadFailed", "IdleUnloadFailed", "QueueBusy"):
-        return {"error": _scrub(text or LOCAL_QUEUE_BUSY)}
-    return {"error": LOCAL_QUEUE_BUSY}
+    if name in ("GpuBusy", "ResidencyUnknown", "RuntimeLoadFailed", "IdleUnloadFailed",
+                "QueueBusy", "CancelledByUser"):
+        return {"error": _scrub(text or reply_for(code_s) or LOCAL_QUEUE_BUSY), "code": code_s or "no-room"}
+    return {"error": LOCAL_QUEUE_BUSY, "code": code_s or "queue-timeout"}
 
 
 def _alias() -> str:

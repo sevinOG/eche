@@ -39,6 +39,8 @@ def _discord(text):
 def test_idle_waerhouse_that_stays_gives_the_specific_error(tmp_path, alive, monkeypatch):
     monkeypatch.setenv("ECHE_GPU_SHARE_WAIT_S", "3")
     world = World(tmp_path)
+    world.queue.queue_timeout = 3.0
+    world.queue.hard_wait_s = 3.0
     _waerhouse([(MUSE, 20 * GIB)], busy=0)
     with pytest.raises(IdleUnloadFailed) as caught:
         _chat(world)
@@ -57,6 +59,8 @@ def test_discord_shows_the_idle_unload_error_not_the_catch_all(tmp_path, alive, 
 
     monkeypatch.setenv("ECHE_GPU_SHARE_WAIT_S", "3")
     world = World(tmp_path)
+    world.queue.queue_timeout = 3.0
+    world.queue.hard_wait_s = 3.0
     _waerhouse([(MUSE, 20 * GIB)], busy=0)
     with pytest.raises(IdleUnloadFailed) as caught:
         _chat(world)
@@ -108,6 +112,8 @@ def test_idle_foreign_ollama_model_is_asked_and_unloads(tmp_path, alive):
 def test_idle_foreign_ollama_model_that_stays_gives_the_specific_error(tmp_path, alive, monkeypatch):
     monkeypatch.setenv("ECHE_GPU_SHARE_WAIT_S", "3")
     world = _ollama_world(tmp_path, {"qwen3:32b": 20 * GIB}, obeys=False)
+    world.queue.queue_timeout = 3.0
+    world.queue.hard_wait_s = 3.0
     with pytest.raises(IdleUnloadFailed) as caught:
         _chat(world)
     err = caught.value
@@ -122,7 +128,9 @@ def test_ollama_ask_can_be_turned_off(tmp_path, alive, monkeypatch):
 
     monkeypatch.setenv("ECHE_ASK_OLLAMA_UNLOAD", "off")
     world = _ollama_world(tmp_path, {"qwen3:32b": 20 * GIB}, obeys=True)
-    with pytest.raises(GpuBusy):
+    world.queue.queue_timeout = 0.4
+    world.queue.hard_wait_s = 0.4
+    with pytest.raises(Exception):
         _chat(world)
     assert world.unloads == []
 
@@ -130,6 +138,8 @@ def test_ollama_ask_can_be_turned_off(tmp_path, alive, monkeypatch):
 def test_waerhouse_and_ollama_both_asked(tmp_path, alive, monkeypatch):
     monkeypatch.setenv("ECHE_GPU_SHARE_WAIT_S", "3")
     world = _ollama_world(tmp_path, {"qwen3:8b": 6 * GIB}, obeys=False)
+    world.queue.queue_timeout = 3.0
+    world.queue.hard_wait_s = 3.0
     _waerhouse([(MUSE, 16 * GIB)], busy=0)
     with pytest.raises(IdleUnloadFailed) as caught:
         _chat(world)

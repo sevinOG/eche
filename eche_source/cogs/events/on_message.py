@@ -168,7 +168,14 @@ def _public_reply(message, content: str) -> str:
     _log_empty_reply(message, EMPTY_BACKEND_ERROR, detail=detail)
     if _GPU_BUSY_MARK in detail.lower() or _GPU_SHARE_MARK in detail.lower():
         return GPU_BUSY_REPLY
-    return backend_error_reply(detail)
+    code = ""
+    try:
+        from core.client import current_error_code
+
+        code = current_error_code()
+    except Exception:
+        code = ""
+    return backend_error_reply(detail, code=code)
 
 
 async def _send_reply(message, content: str):
@@ -329,8 +336,24 @@ EMPTY_REPLY_TEXTS = {
 }
 
 
-def backend_error_reply(detail: str) -> str:
-    """A specific, fixed sentence for a backend error. Never repeats provider text."""
+def backend_error_reply(detail: str, code: str = "") -> str:
+    """A specific, fixed sentence for a backend error. Never repeats provider text.
+
+    Prefer the stable error-code enum when the queue or runtime supplied one.
+    """
+    if str(code or "") in ("cancelled", "cancelled_by_user"):
+        return "Stopped."
+    if code:
+        try:
+            from core.error_codes import parse, reply_for
+
+            parsed = parse(code)
+            if parsed is not None:
+                mapped = reply_for(parsed)
+                if mapped:
+                    return mapped
+        except Exception:
+            pass
     low = " ".join(str(detail or "").lower().split())
     if IDLE_UNLOAD_MARK in low:
         # Our own text: names the holder, its model and the memory still held. Already redacted.
@@ -829,7 +852,7 @@ class OnMessage(commands.Cog):
             # A clock reaction shows only if the reply has not started after a
             # short delay (queue, model load, summarizer). It is always gone when
             # this block ends: reply, error, cancel, or fallback.
-            async with watching(message, me=getattr(self.bot, "user", None)):
+            async with watching(message, me=getattr(self.bot, "user", None), bot=self.bot):
                 async with _memory_lock(message.author.id):
                     await self._answer_and_remember(message, guild, cleaned, remembered, media)
         finally:
@@ -1162,6 +1185,12 @@ class OnMessage(commands.Cog):
                 pass
 
             # 5. Send reply before any memory write.
+            try:
+                from core.client import set_error_code
+
+                set_error_code(getattr(turn, "error_code", "") or "")
+            except Exception:
+                pass
             await _send_reply(message, reply)
 
             # Reset override after use

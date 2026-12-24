@@ -373,6 +373,8 @@ def test_inflight_checker_is_kept_and_the_job_waits_then_fails(tmp_path, monkeyp
     monkeypatch.setenv("ECHE_LLAMA_RESERVE_GB", "1.5")
     world = World(tmp_path)
     world.fast_clock()
+    world.queue.queue_timeout = 0.4
+    world.queue.hard_wait_s = 0.4
     world.plant("checker", nbytes=20 * GIB, loading=True)
     called = []
 
@@ -380,14 +382,14 @@ def test_inflight_checker_is_kept_and_the_job_waits_then_fails(tmp_path, monkeyp
         called.append(1)
 
     async def main():
-        with pytest.raises(GpuBusy) as caught:
+        with pytest.raises(QueueBusy) as caught:
             await world.queue.run(
                 "m", fn, base="b", engine="llamacpp", chat=world.handle(), footprint_bytes=4 * GIB,
             )
         return caught.value
 
     exc = _run(main())
-    assert exc.code == "no-room"
+    assert exc.code == "queue-timeout"
     assert called == []
     assert world.popen.calls == []
     assert world.manager.live("checker") is not None
@@ -586,6 +588,8 @@ def test_preempt_retries_then_runs_and_a_stuck_preempt_does_not_call_fn(tmp_path
     world = World(tmp_path)
     world.fast_clock()
     world.queue.lock_wait_s = 4.0
+    world.queue.queue_timeout = 4.0
+    world.queue.hard_wait_s = 4.0
     world.queue.preempt_attempt_s = 2.0
     ticket = gpu_lock.acquire(gpu_lock.CHAT, "holder", 1)
     with gpu_lock._state.mu:
@@ -597,7 +601,7 @@ def test_preempt_retries_then_runs_and_a_stuck_preempt_does_not_call_fn(tmp_path
 
     async def stuck():
         try:
-            with pytest.raises(GpuBusy) as caught:
+            with pytest.raises(QueueBusy) as caught:
                 await world.queue.run(
                     "m", never, base="b", engine="llamacpp", chat=world.handle("stuck"), footprint_bytes=1024,
                 )
@@ -606,7 +610,7 @@ def test_preempt_retries_then_runs_and_a_stuck_preempt_does_not_call_fn(tmp_path
             gpu_lock.release(ticket)
 
     exc = _run(stuck())
-    assert exc.code == "preempt-requested"
+    assert exc.code == "queue-timeout"
     assert exc.plain
     assert called == []
     assert "directly" not in str(exc)
@@ -638,6 +642,8 @@ def test_plain_lock_timeout_and_path_change(tmp_path, monkeypatch):
     world = World(tmp_path)
     world.queue.preempt_attempt_s = 0.05
     world.queue.lock_wait_s = 1.0
+    world.queue.queue_timeout = 1.0
+    world.queue.hard_wait_s = 1.0
     ready = tmp_path / "ready"
     release_flag = tmp_path / "release"
     proc = _child_holds_lock(lock_path(), ready, release_flag)
@@ -647,7 +653,7 @@ def test_plain_lock_timeout_and_path_change(tmp_path, monkeypatch):
         called.append(1)
 
     async def main():
-        with pytest.raises(GpuBusy) as caught:
+        with pytest.raises(QueueBusy) as caught:
             await world.queue.run(
                 "m", fn, base="b", engine="llamacpp", chat=world.handle(), footprint_bytes=1024,
             )
@@ -669,7 +675,7 @@ def test_plain_lock_timeout_and_path_change(tmp_path, monkeypatch):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
-    assert exc.code == "gpu-lock-timeout"
+    assert exc.code == "queue-timeout"
     assert called == []
 
     from core.runtime import lockguard

@@ -316,7 +316,9 @@ class HardenedAssetTests(unittest.TestCase):
              mock.patch("core.classifier.asset_prompt_check_async", new=mock.AsyncMock(side_effect=TimeoutError("deadline"))):
             with self.assertRaises(ImagineError) as raised:
                 asyncio.run(prepare_generation("a red paper boat"))
-            self.assertEqual(raised.exception.text, REFUSAL)
+            from core.asset_safety import CHECKER_UNAVAILABLE
+            self.assertEqual(raised.exception.text, CHECKER_UNAVAILABLE)
+            self.assertEqual(raised.exception.status, "error")
 
     def test_age_ambiguous_prompts_go_to_the_child_check_not_a_keyword_filter(self):
         # The keyword media filter no longer gates asset prompts. Prompts it

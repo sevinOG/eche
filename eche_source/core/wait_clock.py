@@ -204,13 +204,18 @@ def current() -> WaitClock | None:
 
 
 @contextlib.asynccontextmanager
-async def watching(message, *, delay: float = DELAY_S, me=None):
+async def watching(message, *, delay: float = DELAY_S, me=None, bot=None):
     """Wrap one Discord turn. The clock is gone when this block ends."""
     clock = WaitClock(message, delay=delay, me=me)
     token = _current.set(clock)
     clock.start()
+    from core.turn_origin import bind_message
+    from core.wait_notice import watching as watching_notice
+
     try:
-        yield clock
+        with bind_message(message, bot=bot):
+            async with watching_notice():
+                yield clock
     finally:
         _current.reset(token)
         await clock.close()

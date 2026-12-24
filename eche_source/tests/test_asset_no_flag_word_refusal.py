@@ -52,6 +52,8 @@ def _refused(prompt: str, *, verdict="", **ids) -> bool:
     try:
         _gate(prompt, verdict=verdict, **ids)
     except ImagineError as exc:
+        if verdict == "child-check-error":
+            return exc.text == S.CHECKER_UNAVAILABLE
         return exc.text == B.REFUSAL
     return False
 
@@ -149,7 +151,8 @@ class KeptLayersStillRefuseTests(unittest.TestCase):
                 mock.patch("core.classifier.asset_prompt_check_async", new=boom):
             with self.assertRaises(ImagineError) as ctx:
                 asyncio.run(S.prepare_generation("a dragon eating a hamburger", mode=SFW, **IDS))
-        self.assertEqual(ctx.exception.text, B.REFUSAL)
+        self.assertEqual(ctx.exception.text, S.CHECKER_UNAVAILABLE)
+        self.assertEqual(ctx.exception.status, "error")
 
 
 class PerUserStateTests(unittest.TestCase):

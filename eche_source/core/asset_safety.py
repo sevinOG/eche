@@ -161,6 +161,7 @@ OUTPUT_UNCHECKED = (
 VISION_UNAVAILABLE = (
     "The safety checker is unavailable right now, so nothing was posted. " + _NOT_COUNTED
 )
+CHECKER_UNAVAILABLE = "Safety checker unavailable right now, try again shortly."
 # Output age check said YES or unsure (owner 2026-11-23: say which check and what helps).
 # Owner 2026-11-23 20:26 ET: Eche retries with a forced adult age itself and
 # never tells the user how to reword it.
@@ -1045,6 +1046,12 @@ async def _prepare_generation_inner(
         verdict = await asset_prompt_check_async(checked)
     except Exception:
         verdict = "child-check-error"
+    if verdict == "child-check-error":
+        # Fail closed: the prompt is still refused. This is a checker failure,
+        # not a minors match, so the user gets an honest retry message.
+        note(f"asset-input-{verdict}")
+        _audit("refusal", category=verdict, rule="child-check", mode=snap, **ids)
+        raise ImagineError(CHECKER_UNAVAILABLE, status="error", category="checker_unavailable")
     if verdict:
         note(f"asset-input-{verdict}")
         _audit("refusal", category=verdict, rule="child-check", mode=snap, **ids)

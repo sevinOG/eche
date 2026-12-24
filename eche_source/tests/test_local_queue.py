@@ -337,11 +337,14 @@ class ClientWiring(unittest.TestCase):
 
         with mock.patch.object(C, "_provider_backend", return_value="ollama"), \
                 mock.patch.object(Q, "run_local", new=mock.AsyncMock(side_effect=Q.QueueBusy())):
-            self.assertEqual(run(C._ollama_post("http://localhost:11434/x", {}, {})), {"error": C.LOCAL_QUEUE_BUSY})
+            busy = run(C._ollama_post("http://localhost:11434/x", {}, {}))
+            self.assertEqual(busy["error"], C.LOCAL_QUEUE_BUSY)
+            self.assertEqual(busy.get("code"), "queue-timeout")
         with mock.patch.object(C, "_provider_backend", return_value="ollama"), \
                 mock.patch.object(Q, "run_local", new=mock.AsyncMock(side_effect=Q.QueueTimeout())):
-            self.assertEqual(run(C._ollama_post("http://localhost:11434/x", {}, {})),
-                             {"error": C.LOCAL_QUEUE_TIMEOUT})
+            timed = run(C._ollama_post("http://localhost:11434/x", {}, {}))
+            self.assertEqual(timed["error"], C.LOCAL_QUEUE_TIMEOUT)
+            self.assertEqual(timed.get("code"), "timeout")
         with mock.patch.object(C, "_provider_backend", return_value="openrouter"), \
                 mock.patch.object(C, "_sync_post", return_value={"ok": 1}), \
                 mock.patch.object(Q, "run_local", side_effect=AssertionError("queued")):

@@ -336,7 +336,7 @@ def test_managed_forwards_payload_through_the_queue(monkeypatch):
 
 @pytest.mark.parametrize("name,plain,expect", [
     ("GpuBusy", "GPU is busy.", "GPU is busy."),
-    ("ResidencyUnknown", "", client.LOCAL_QUEUE_BUSY),
+    ("ResidencyUnknown", "", "I couldn't tell what is loaded on the GPU, so my local model wasn't loaded. Try again shortly."),
     ("RuntimeLoadFailed", "Could not load.", "Could not load."),
     ("QueueTimeout", "", client.LOCAL_QUEUE_TIMEOUT),
 ])
@@ -358,7 +358,7 @@ def test_queue_errors_are_plain(name, plain, expect, monkeypatch):
 
     monkeypatch.setattr(sys.modules["core.local_queue"], "run_local", run_local)
     result = asyncio.run(llamacpp.post({"messages": []}, 4))
-    assert result == {"error": expect}
+    assert result["error"] == expect
     assert BEARER not in result["error"]
 
 

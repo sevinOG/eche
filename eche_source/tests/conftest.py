@@ -77,6 +77,12 @@ def eche_gpu_lock_sandbox(tmp_path_factory, monkeypatch):
         reset_queue()
     except Exception:
         pass
+    try:
+        from core.scheduler_client import reset_for_tests as reset_scheduler
+
+        reset_scheduler()
+    except Exception:
+        pass
     _rebind_core_children()
 
 

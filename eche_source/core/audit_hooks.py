@@ -25,6 +25,12 @@ BACKGROUND_ALLOWLIST: dict[str, str] = {
     "_run": "core.turn_order summary wrapper; the LLM posts it makes write their own api audit rows",
     "_later": "core.wait_clock timer; only adds a clock reaction to the message whose on_message row is audited",
     "_remove": "core.wait_clock; only removes that clock reaction again",
+    "_event_pump": "scheduler SSE/poll loop; job wait notices are posted from the originating turn",
+    "_heartbeat_loop": "scheduler lease heartbeat while a granted slot is held; the chat/tool call writes its own audit row",
+    "_ack_grant": "scheduler grant ack; the originating chat/tool call writes its own audit row",
+    "_fire_wait": "scheduler wait-timer fan-out; the originating turn already has an on_message audit row",
+    "_notice_update": "wait-notice post/edit in the originating channel; the turn's on_message row is audited",
+    "_notice_clear": "wait-notice delete when the run starts; the turn's on_message row is audited",
 }
 
 # Qt slots that are UI chrome only. Operator slots must be reviewed and probed

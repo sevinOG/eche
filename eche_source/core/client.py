@@ -676,6 +676,29 @@ _IDLE_UNLOAD_PREFIX = "Idle model unload failed (idle-unload-failed):"
 _MODEL_TOO_BIG_PREFIX = "Model too big (model-too-big):"
 
 
+_error_code_var = None
+
+
+def _error_code_context():
+    global _error_code_var
+    if _error_code_var is None:
+        import contextvars
+
+        _error_code_var = contextvars.ContextVar("eche_error_code", default="")
+    return _error_code_var
+
+
+def set_error_code(code: str) -> None:
+    _error_code_context().set(str(code or ""))
+
+
+def current_error_code() -> str:
+    try:
+        return str(_error_code_context().get() or "")
+    except Exception:
+        return ""
+
+
 def _public_error(msg: str, limit: int = 180) -> str:
     """Short error string safe to show in Discord / Local chat."""
     one = " ".join(str(msg or "").split())
@@ -2062,10 +2085,22 @@ async def _ollama_post(url: str, payload: dict, headers: dict, timeout: int = 90
             url, str(payload.get("model") or ""), direct, label="chat",
             run_timeout=float(timeout) * 3 + 30,  # _sync_post may try up to three times
         )
-    except local_queue.QueueBusy:
-        return {"error": LOCAL_QUEUE_BUSY}
+    except local_queue.QueueBusy as exc:
+        from core.error_codes import from_exception, reply_for
+
+        code = from_exception(exc)
+        text = getattr(exc, "plain", None)
+        # QueueBusy()'s default constructor text is not a user-facing sentence.
+        if not text or str(text) == "local model queue is busy":
+            if code is not None and code.value == "timeout":
+                text = LOCAL_QUEUE_TIMEOUT
+            elif code is None or code.value in ("queue-timeout", "queue-full"):
+                text = LOCAL_QUEUE_BUSY
+            else:
+                text = reply_for(code) or LOCAL_QUEUE_BUSY
+        return {"error": text, "code": code.value if code is not None else "queue-timeout"}
     except local_queue.QueueTimeout:
-        return {"error": LOCAL_QUEUE_TIMEOUT}
+        return {"error": LOCAL_QUEUE_TIMEOUT, "code": "timeout"}
 
 
 async def _async_post(url: str, payload: dict, headers: dict, timeout: int = 45) -> dict:
@@ -3161,19 +3196,24 @@ class ModelTurn:
     quota: bool = False
     # True when the provider stopped on the token cap. The reply may end mid-sentence.
     cut: bool = False
+    error_code: str = ""
 
 
 def _quota_turn() -> ModelTurn:
     return ModelTurn("sorry, i'm being rate limited, check back later", "", [], True)
 
 
-def _error_turn(error_msg: str) -> ModelTurn:
-    return ModelTurn(
+def _error_turn(error_msg: str, error_code: str = "") -> ModelTurn:
+    turn = ModelTurn(
         _public_error(error_msg),
         f"({_provider_label()} error: {error_msg})",
         [],
         False,
     )
+    turn.error_code = str(error_code or "")
+    if turn.error_code:
+        set_error_code(turn.error_code)
+    return turn
 
 
 async def call_groq_turn(
@@ -3293,7 +3333,7 @@ async def _call_groq_turn(
             error_msg = result["error"]
             if is_quota_error(error_msg):
                 return _quota_turn()
-            return _error_turn(error_msg)
+            return _error_turn(error_msg, result.get("code") or "")
 
         if isinstance(result, str):
             msg = {"role": "assistant", "content": result}
@@ -3381,7 +3421,7 @@ async def _call_groq_turn(
             error_msg = _error_text(data["error"])
             if is_quota_error(error_msg):
                 return _quota_turn()
-            return _error_turn(error_msg)
+            return _error_turn(error_msg, data.get("code") or "")
 
         reason = _choice_finish_reason(data)
         msg = _extract_message(data)
