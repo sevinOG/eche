@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from core import gpu_share
-from core.local_queue import GpuBusy
+from core.local_queue import GpuBusy, IdleUnloadFailed
 from core.runtime.residency import GIB
 from tests.test_gpu_share import (  # noqa: F401
     OTHER_PID,
@@ -96,9 +96,9 @@ def test_real_waerhouse_holder_is_still_asked_and_still_refused_when_it_stays(tm
     monkeypatch.setenv("ECHE_GPU_SHARE_WAIT_S", "3")
     world = World(tmp_path)
     _waerhouse([("llamacpp:atomic_muse1.5", 22 * GIB)], busy=1)
-    with pytest.raises(GpuBusy) as caught:
+    with pytest.raises(IdleUnloadFailed) as caught:
         _chat(world)
-    assert caught.value.code == "gpu-share-timeout"
+    assert caught.value.code == "idle-unload-failed"
     assert not _our_request().exists()
 
 
@@ -126,6 +126,6 @@ def test_discord_says_gpu_busy_instead_of_lost_my_train_of_thought():
     other = "Sorry, I hit a backend error: The local model did not finish loading. Try again in a moment."
     assert om._public_reply(None, busy) == om.GPU_BUSY_REPLY
     assert om._public_reply(None, timeout) == om.GPU_BUSY_REPLY
-    assert om._public_reply(None, other) == om.EMPTY_REPLY_FALLBACK
+    assert om._public_reply(None, other) == "My local model didn't finish loading, so I couldn't answer. Try again in a moment."
     assert om.GPU_BUSY_REPLY == ("My brain's offline right now, the GPU is busy with another model. "
                                  "Try again in a bit.")

@@ -201,7 +201,9 @@ class DeclinedThreadReplyTests(unittest.TestCase):
         first = ModelTurn(reply="...", thoughts="", tool_calls=[{"name": "thread", "arguments": {}}])
         second = ModelTurn(reply="...", thoughts="")
         sent, _model = self._answer(first, second)
-        self.assertEqual(sent, [om.EMPTY_REPLY_FALLBACK])
+        self.assertEqual(len(sent), 1)
+        self.assertNotEqual(sent, ["..."])
+        self.assertIn(sent[0], set(om.EMPTY_REPLY_TEXTS.values()) | {om.EMPTY_REPLY_FALLBACK})
 
 
 class BarrierTimeoutTests(unittest.TestCase):

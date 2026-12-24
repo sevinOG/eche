@@ -672,12 +672,15 @@ def quota_retry_seconds(msg: str) -> float | None:
     return 8.0
 
 
+_IDLE_UNLOAD_PREFIX = "Idle model unload failed (idle-unload-failed):"
+
+
 def _public_error(msg: str, limit: int = 180) -> str:
     """Short error string safe to show in Discord / Local chat."""
     one = " ".join(str(msg or "").split())
-    if len(one) > limit:
+    if len(one) > limit and not one.startswith(_IDLE_UNLOAD_PREFIX):
         one = "the provider returned an error"
-    return f"Sorry, I hit a backend error: {one}"
+    return f"Sorry, I hit a backend error: {one[:400]}"
 
 
 # ---------------------------------------------------------------------------

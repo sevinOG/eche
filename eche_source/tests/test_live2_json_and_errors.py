@@ -60,7 +60,7 @@ def test_backend_error_text_is_never_posted():
     with mock.patch("core.gui_bridge.log", lambda line, channel=None: lines.append(line)), \
             mock.patch("core.audit.record", lambda event, **f: rows.append(dict(f, event=event))):
         out = om._public_reply(_message(), raw)
-    assert out == om.EMPTY_REPLY_FALLBACK
+    assert out == "The model server returned an error (HTTP 5xx), so I couldn't answer. Try again in a moment."
     assert any("Backend error kept out of Discord" in l and "HTTP 500" in l for l in lines)
     assert not any("SECRET123456789" in l or "Zx9_long" in l for l in lines)
     assert rows and rows[-1]["reason"] == om.EMPTY_BACKEND_ERROR
@@ -92,7 +92,7 @@ def test_send_reply_posts_the_fallback(monkeypatch):
     msg.to_reference = lambda **_k: None
     with mock.patch("core.audit.record"), mock.patch("core.gui_bridge.log"):
         asyncio.run(om._send_reply(msg, "Sorry, I hit a backend error: HTTP 500 boom"))
-    assert posted and posted[0] == om.EMPTY_REPLY_FALLBACK
+    assert posted and posted[0] == "The model server returned an error (HTTP 5xx), so I couldn't answer. Try again in a moment."
 
 
 # ------------------------------------------------------------- startup stall

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from core import gpu_lock, gpu_share
-from core.local_queue import GpuBusy, LocalQueue
+from core.local_queue import GpuBusy, IdleUnloadFailed, LocalQueue
 from core.runtime.chat_client import ChatHandle
 from core.runtime.residency import GIB, GpuBudget
 from core.runtime.residency import read_resident_file
@@ -281,9 +281,9 @@ def test_queue_gives_up_clearly_when_the_other_app_stays_busy(tmp_path, alive, m
     async def fn():
         called.append(1)
 
-    with pytest.raises(GpuBusy) as caught:
+    with pytest.raises(IdleUnloadFailed) as caught:
         _run(world.queue.run("m", fn, base="b", engine="llamacpp", chat=world.handle(), footprint_bytes=10 * GIB))
-    assert caught.value.code == "gpu-share-timeout"
+    assert caught.value.code == "idle-unload-failed"
     assert called == [] and world.popen.calls == []
     assert not _our_request().exists()
     assert gpu_lock.lock_held() is False

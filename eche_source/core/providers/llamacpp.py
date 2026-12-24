@@ -521,7 +521,7 @@ def _queue_error(exc: BaseException) -> dict:
         return {"error": LOCAL_QUEUE_TIMEOUT}
     plain = getattr(exc, "plain", None)
     text = str(plain).strip() if plain else ""
-    if name in ("GpuBusy", "ResidencyUnknown", "RuntimeLoadFailed", "QueueBusy"):
+    if name in ("GpuBusy", "ResidencyUnknown", "RuntimeLoadFailed", "IdleUnloadFailed", "QueueBusy"):
         return {"error": _scrub(text or LOCAL_QUEUE_BUSY)}
     return {"error": LOCAL_QUEUE_BUSY}
 

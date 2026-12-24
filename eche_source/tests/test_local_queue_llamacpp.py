@@ -435,13 +435,12 @@ def test_hidden_vram_is_counted_and_unknown_swaps_nothing(tmp_path, monkeypatch)
         return "no"
 
     async def main():
-        with pytest.raises(GpuBusy) as too_big:
-            await world.queue.run(
-                "m", fn, base="b", engine="llamacpp", chat=world.handle(), footprint_bytes=12 * GIB,
-            )
-        assert too_big.value.code == "no-room"
-        assert world.popen.calls == []
-        assert world.unloads == []
+        # LDS-122: a foreign idle Ollama model in the way is asked to unload (keep_alive 0), then Eche loads.
+        assert await world.queue.run(
+            "m", _ok, base="b", engine="llamacpp", chat=world.handle(), footprint_bytes=12 * GIB,
+        ) == "ok"
+        assert world.unloads == ["foreign-12"]
+        assert world.popen.calls
         world.loaded = {}
         await world.queue.run(
             "m", _ok, base="b", engine="llamacpp", chat=world.handle("empty"), footprint_bytes=1 * GIB,
@@ -458,7 +457,7 @@ def test_hidden_vram_is_counted_and_unknown_swaps_nothing(tmp_path, monkeypatch)
             "m", _ok, base="b", engine="llamacpp", chat=world.handle("next"), footprint_bytes=1 * GIB,
         ) == "ok"
         assert len(world.popen.calls) == before + 1
-        assert world.unloads == []
+        assert world.unloads == ["foreign-12"]
         world.loaded = {"mystery": None}
         world.queue.ps = world._ps
         with pytest.raises(ResidencyUnknown):

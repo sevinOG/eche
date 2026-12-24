@@ -215,7 +215,8 @@ class EmptyTurnTests(unittest.TestCase):
     def _assert_fallback(self, sent, empty, gui, remember_bot, reason):
         from cogs.events import on_message as om
 
-        self.assertEqual(sent, [om.EMPTY_REPLY_FALLBACK])
+        self.assertEqual(sent, [om.empty_reply_text(reason)])
+        self.assertNotEqual(sent, [om.EMPTY_REPLY_FALLBACK])
         self.assertEqual(len(empty), 1)
         self.assertEqual(empty[0]["reason"], reason)
         self.assertEqual(empty[0]["user_id"], 186263638472916992)
@@ -251,7 +252,11 @@ class EmptyTurnTests(unittest.TestCase):
 
     def test_fallback_wording(self):
         from cogs.events import on_message as om
-        self.assertIn("lost my train of thought", om.EMPTY_REPLY_FALLBACK)
+        self.assertIn("lost my train of thought", om.EMPTY_REPLY_FALLBACK)  # kept for safety withholdings
+        for reason in (om.EMPTY_CUT_UNREPAIRED, om.EMPTY_TRACE, om.EMPTY_DECLINED_EMPTY, om.EMPTY_DECLINED_TOOLCALL):
+            self.assertNotIn("lost my train of thought", om.empty_reply_text(reason))
+        self.assertEqual(om.empty_reply_text(om.EMPTY_RULES_QUOTE), om.EMPTY_REPLY_FALLBACK)
+        self.assertEqual(om.empty_reply_text(om.EMPTY_REASONING_LEAK), om.EMPTY_REPLY_FALLBACK)
 
 
 # ---------------------------------------------------------------- music

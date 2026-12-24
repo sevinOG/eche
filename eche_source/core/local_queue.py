@@ -198,6 +198,29 @@ class RuntimeLoadFailed(QueueBusy):
         super().__init__(self.plain)
 
 
+IDLE_UNLOAD_FAILED = "idle-unload-failed"
+IDLE_UNLOAD_PREFIX = "Idle model unload failed (idle-unload-failed):"
+
+
+class IdleUnloadFailed(RuntimeLoadFailed):
+    """An idle model holder Eche asked to unload did not free the GPU (LDS-122).
+
+    Raised instead of the generic load failure when another app (Waerhouse)
+    or an idle Ollama model was asked to unload and refused, did not answer
+    in time, or stayed loaded afterwards. Nothing is loaded over a full card.
+    """
+
+    code_name = IDLE_UNLOAD_FAILED
+
+    def __init__(self, plain: str, *, holders=(), still_bytes: int = 0, why: str = ""):
+        self.code = self.code_name
+        self.plain = str(plain)
+        self.holders = tuple(holders or ())
+        self.still_bytes = int(still_bytes or 0)
+        self.why = str(why or "")
+        RuntimeError.__init__(self, self.plain)
+
+
 class _QueueBroken(RuntimeError):
     """The queue machinery failed. An unmanaged Ollama job runs directly."""
 
@@ -289,6 +312,8 @@ class _Job:
     server_marked: bool = False
     share_asked: set = field(default_factory=set)
     share_waited: float = 0.0   # seconds spent waiting on another app; added to the prepare limit
+    ollama_asked: dict = field(default_factory=dict)   # foreign idle Ollama model -> bytes, asked to unload
+    share_write_failed: bool = False  # a request to another app could not be written
 
 
 def is_local(url: str) -> bool:
@@ -763,6 +788,8 @@ class LocalQueue:
                     self._emit()
                     if self.clock() >= share_deadline:
                         self._log(f"{job.label} for {_short(job.model)}: the other app did not free the GPU in time")
+                        if share_phase == "share":
+                            raise self._unload_failed(job, "timed out")
                         raise GpuBusy("gpu-share-timeout")
                     began = time.monotonic()
                     await self._pause(min(gpu_share.POLL_S, max(0.0, share_deadline - self.clock())))
@@ -846,6 +873,120 @@ class LocalQueue:
             return True
         return False
 
+    def _foreign_ollama(self, job: _Job, uses) -> list:
+        """Ollama models on this PC that Eche's queue did not load: (name, bytes or None)."""
+        out = []
+        for item in uses or []:
+            name = norm(getattr(item, "name", ""))
+            if not name or getattr(item, "owned", False) or (job.engine == "ollama" and name == norm(job.model)):
+                continue
+            out.append((name, getattr(item, "nbytes", None)))
+        return out
+
+    def _foreign_ollama_left(self, job: _Job, uses) -> bool:
+        names = {name for name, _size in self._foreign_ollama(job, uses)}
+        return any(name in names for name in job.ollama_asked)
+
+    def _share_helps_without_foreign_ollama(self, job: _Job, rows, uses, budget) -> bool:
+        """True when another app holds memory and the job fits once it and the foreign idle Ollama models are gone."""
+        from core import gpu_share
+        from core.runtime.residency import ResidentView
+
+        if not gpu_share.enabled():
+            return False
+        holders = gpu_share.read_holders()
+        if holders.unknown or not holders.rows:
+            return False
+        foreign = {name for name, _size in self._foreign_ollama(job, uses)}
+        if not foreign:
+            return False
+        kept = [item for item in uses or [] if norm(getattr(item, "name", "")) not in foreign]
+        plan = self._plan_llama(job.footprint_bytes, job, rows, kept, ResidentView(False, ()), budget)
+        return plan.blocked is None
+
+    def _ollama_unload_helps(self, job: _Job, rows, uses, budget) -> bool:
+        """True when idle Ollama models other programs loaded are in the way and the job fits without them
+        (and without other apps' models, which the GPU-share ask handles)."""
+        from core.runtime.residency import ResidentView
+
+        foreign = {name for name, _size in self._foreign_ollama(job, uses)}
+        if not foreign:
+            return False
+        kept = [item for item in uses or [] if norm(getattr(item, "name", "")) not in foreign]
+        plan = self._plan_llama(job.footprint_bytes, job, rows, kept, ResidentView(False, ()), budget)
+        return plan.blocked is None
+
+    async def _ask_idle_ollama(self, job: _Job, uses) -> bool:
+        """Ask idle Ollama models another program loaded to unload (keep_alive 0). Never stops a process.
+
+        Only when Eche has no job of its own running on Ollama (the queue runs
+        one job at a time, so a foreign model is not serving Eche). Each model is
+        asked once per job. True when at least one request was sent now.
+        """
+        if (os.environ.get("ECHE_ASK_OLLAMA_UNLOAD") or "").strip().lower() in ("0", "off", "false", "no"):
+            return False
+        sent = False
+        for name, size in self._foreign_ollama(job, uses):
+            if name in job.ollama_asked:
+                continue
+            job.ollama_asked[name] = size
+            self._log(f"{job.label} for {_short(job.model)}: asking idle Ollama model {_short(name)} to unload")
+            try:
+                await asyncio.wait_for(self.unload(job.base, name), UNLOAD_CALL_TIMEOUT_S)
+            except Exception as exc:  # includes asyncio.TimeoutError: checked in /api/ps afterwards
+                self._log(f"unload request to Ollama model {_short(name)} failed ({type(exc).__name__})")
+            sent = True
+        return sent
+
+    def _unload_failed(self, job: _Job, why: str, *, listed=None, uses=None, view=None) -> "IdleUnloadFailed":
+        """The one specific error for an idle holder that did not unload. Logs holders and bytes."""
+        from core import gpu_share
+
+        parts = []
+        holders = []
+        still = 0
+        try:
+            held = gpu_share.read_holders()
+        except Exception:
+            held = None
+        if held is not None and not held.unknown:
+            for app, rows in sorted(held.by_app().items()):
+                if app not in job.share_asked and not job.share_write_failed:
+                    continue
+                names = sorted({str(a) for row in rows for a in (row.models or ()) if a})
+                size = sum(int(row.nbytes) for row in rows)
+                still += size
+                label = gpu_share.app_name(app)
+                holders.append(label)
+                parts.append(f"{label} ({', '.join(_short(n) for n in names) or 'its model'}, {_gb(size)})")
+        left = []
+        if uses is not None:
+            present = {name: size for name, size in self._foreign_ollama(job, uses)}
+            left = [n for n in job.ollama_asked if n in present]
+        elif job.ollama_asked:
+            left = list(job.ollama_asked)
+        for name in left:
+            size = job.ollama_asked.get(name)
+            if size:
+                still += int(size)
+            holders.append(f"Ollama:{_short(name)}")
+            parts.append(f"Ollama model {_short(name)}" + (f" ({_gb(size)})" if size else ""))
+        if not parts:
+            parts.append("the idle model holder")
+        reason = {
+            "refused": "refused the unload request",
+            "timed out": "did not unload in time",
+            "still loaded": "is still loaded after the unload request",
+        }.get(why, "did not unload")
+        subject = "; ".join(parts)
+        text = (f"{IDLE_UNLOAD_PREFIX} {subject} {reason}. "
+                f"{_gb(still)} of GPU memory is still held by other models, so Eche did not load its model.")
+        if len(text) > 300:
+            text = text[:297] + "..."
+        self._log(f"idle-unload-failed: {job.label} for {_short(job.model)}: {', '.join(holders) or 'holder'} "
+                  f"{reason}; {_gb(still)} still held")
+        return IdleUnloadFailed(text, holders=holders, still_bytes=still, why=why)
+
     def _share_ask(self, job: _Job) -> bool:
         from core import gpu_share
 
@@ -856,6 +997,7 @@ class LocalQueue:
             return False
         asked = gpu_share.ask(holders, need_bytes=int(job.footprint_bytes or 0), model=_short(job.model))
         if not asked:
+            job.share_write_failed = True
             return False
         if not job.share_asked:
             self._log(f"{job.label} for {_short(job.model)}: " + gpu_share.wait_text(asked[0], holders).lower())
@@ -880,12 +1022,25 @@ class LocalQueue:
             return "wait"
         if plan.blocked == "llama-does-not-fit":
             raise RuntimeLoadFailed("llama-does-not-fit")
-        if plan.blocked == "no-room" and self._share_helps(job, rows, uses, budget) and self._share_ask(job):
-            return "share"
+        if plan.blocked == "no-room":
+            helps = self._share_helps(job, rows, uses, budget) or self._share_helps_without_foreign_ollama(
+                job, rows, uses, budget)
+            ollama_helps = self._ollama_unload_helps(job, rows, uses, budget)
+            if helps or ollama_helps:
+                asked_app = self._share_ask(job) if helps else False
+                asked_ollama = await self._ask_idle_ollama(job, uses) if ollama_helps else False
+                if asked_app or asked_ollama or job.ollama_asked:
+                    return "share"
+                if job.share_write_failed:
+                    raise self._unload_failed(job, "refused")
         if plan.blocked == "no-room" and self._phantom_room(job, rows, uses, view, budget):
             plan = self._plan_llama(job.footprint_bytes, job, rows, uses, ResidentView(False, ()), budget)
         if plan.blocked:
+            if plan.blocked == "no-room" and job.ollama_asked and self._foreign_ollama_left(job, uses):
+                raise self._unload_failed(job, "still loaded", listed=listed, uses=uses, view=view)
             raise GpuBusy(plan.blocked)
+        if job.ollama_asked:
+            self._log(f"{job.label} for {_short(job.model)}: idle Ollama models unloaded; room on the GPU now")
         self.residency_unknown = False
         await self._apply(job, plan)
         # Our requests stay open until the new server is in our resident file (``_launch_chat`` publishes):
@@ -1316,6 +1471,13 @@ def _known(uses, name: str):
 def _settle(job: _Job, outcome: tuple) -> None:
     if job.future is not None and not job.future.done():
         job.future.set_result(outcome)
+
+
+def _gb(nbytes) -> str:
+    try:
+        return f"{int(nbytes or 0) / (1024 ** 3):.1f} GB"
+    except (TypeError, ValueError):
+        return "an unknown amount"
 
 
 def _short(model: str) -> str:

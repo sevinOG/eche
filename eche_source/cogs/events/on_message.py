@@ -168,7 +168,7 @@ def _public_reply(message, content: str) -> str:
     _log_empty_reply(message, EMPTY_BACKEND_ERROR, detail=detail)
     if _GPU_BUSY_MARK in detail.lower() or _GPU_SHARE_MARK in detail.lower():
         return GPU_BUSY_REPLY
-    return EMPTY_REPLY_FALLBACK
+    return backend_error_reply(detail)
 
 
 async def _send_reply(message, content: str):
@@ -285,6 +285,66 @@ EMPTY_REASONING_LEAK = "reasoning-leak"
 EMPTY_RULES_QUOTE = "rules-quote"
 EMPTY_DECLINED_TOOLCALL = "declined-retry-toolcall"
 EMPTY_DECLINED_EMPTY = "declined-retry-empty"
+
+# Specific replies instead of the catch-all above (owner 2026-12-24: the catch-all
+# was "just an incorrect error"). Safety withholdings (rules quote, reasoning
+# leak, and a safety check that broke) still post EMPTY_REPLY_FALLBACK.
+IDLE_UNLOAD_MARK = "idle model unload failed (idle-unload-failed)"
+BACKEND_ERROR_REPLIES = (
+    # (needles, reply): first match wins; matched against the redacted detail, lower case.
+    (("did not finish loading", "llama-server failed to start"),
+     "My local model didn't finish loading, so I couldn't answer. Try again in a moment."),
+    (("does not fit on the gpu", "more gpu memory than eche's budget"),
+     "My local model doesn't fit in GPU memory, so it wasn't loaded."),
+    (("can't tell what is loaded", "cannot size the model"),
+     "I couldn't tell what is loaded on the GPU, so my local model wasn't loaded. Try again shortly."),
+    (("already running in eche's other process",),
+     "My local chat model is already running in Eche's other process, so I couldn't start it here."),
+    (("connection failed", "llama-server was not found", "llama-server not found", "not installed",
+      "eche_runtime_url", "eche_local_queue is off"),
+     "I can't reach my local model server (llama-server) right now, so I couldn't answer."),
+    (("took too long", "timed out", "timeout"),
+     "My model took too long to answer. Try again in a moment."),
+    (("busy with other work", "queue is busy", "queue is full"),
+     "My local model is busy with other work right now. Try again in a minute."),
+    (("no model is chosen", "model file for", "was not found. pick another"),
+     "No local model is set up for me to use. Pick one in Settings."),
+    (("http 401", "http 403", "api key", "auth rejected", "invalid key"),
+     "The model provider rejected my API key, so I couldn't answer."),
+    (("http 429", "rate limit"),
+     "The model provider is rate limiting me. Try again in a minute."),
+    (("http 5",),
+     "The model server returned an error (HTTP 5xx), so I couldn't answer. Try again in a moment."),
+    (("http 4",),
+     "The model server rejected the request (HTTP 4xx), so I couldn't answer."),
+)
+BACKEND_ERROR_GENERIC = "My model backend returned an error, so I couldn't answer. The details are in Eche's log."
+
+EMPTY_REPLY_TEXTS = {
+    EMPTY_CUT_UNREPAIRED: "My reply got cut off before it finished, and I couldn't finish it. Say that again?",
+    EMPTY_TRACE: "My model sent back an empty reply, so I have nothing to post. Say that again?",
+    EMPTY_DECLINED_EMPTY: "I couldn't put together a reply to that. Try asking in a different way?",
+    EMPTY_DECLINED_TOOLCALL: "I tried to use a tool for that but couldn't finish the reply. Try asking again?",
+}
+
+
+def backend_error_reply(detail: str) -> str:
+    """A specific, fixed sentence for a backend error. Never repeats provider text."""
+    low = " ".join(str(detail or "").lower().split())
+    if IDLE_UNLOAD_MARK in low:
+        # Our own text: names the holder, its model and the memory still held. Already redacted.
+        start = low.index(IDLE_UNLOAD_MARK)
+        own = " ".join(str(detail or "").split())[start:start + 400]
+        return "I couldn't load my local model. " + own
+    for needles, reply in BACKEND_ERROR_REPLIES:
+        if any(n in low for n in needles):
+            return reply
+    return BACKEND_ERROR_GENERIC
+
+
+def empty_reply_text(reason: str) -> str:
+    """What to post when a turn has nothing to send. Safety withholdings keep the old fallback."""
+    return EMPTY_REPLY_TEXTS.get(str(reason or ""), EMPTY_REPLY_FALLBACK)
 
 
 def _log_empty_reply(message, reason: str, *, outcome: str = "fallback", **detail) -> None:
@@ -1115,7 +1175,7 @@ class OnMessage(commands.Cog):
                 tools=",".join(str((c or {}).get("name") or "") for c in calls if isinstance(c, dict))[:120],
             )
             try:
-                await _send_reply(message, EMPTY_REPLY_FALLBACK)
+                await _send_reply(message, empty_reply_text(empty_reason))
             except Exception as e:
                 dprint(f"[on_message] fallback send failed: {type(e).__name__}")
 
