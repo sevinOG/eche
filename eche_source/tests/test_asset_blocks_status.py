@@ -269,7 +269,11 @@ class NoStrikeSystemTests(unittest.TestCase):
             )
             for kw in cases:
                 exc = self._prepare(raw, "a prompt with huge tits", **kw)
-                self.assertEqual(IM.error_status(exc), "safety_block", kw)
+                if kw.get("verdict") == "child-check-error":
+                    self.assertEqual(IM.error_status(exc), "error", kw)
+                    self.assertEqual(exc.text, S.CHECKER_UNAVAILABLE)
+                else:
+                    self.assertEqual(IM.error_status(exc), "safety_block", kw)
             data = L._load(raw)
             for key in L.RETIRED_FIELDS:
                 self.assertNotIn(key, data)

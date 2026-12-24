@@ -269,6 +269,12 @@ class Eche(commands.Bot):
             )
         except Exception:
             pass
+        try:
+            from core.scheduler_client import start_if_configured
+
+            await start_if_configured(self)
+        except Exception:
+            pass
 
     async def on_disconnect(self):
         try:

@@ -13,9 +13,11 @@
 #     runs the call, then releases the lock. The image checker is never queued;
 #   * a later job for a model that is already loaded may go first, at most
 #     MAX_BYPASS times / BATCH_WAIT_S for the job it passes, so nothing starves;
-#   * every wait is bounded: QUEUE_TIMEOUT_S in line, LOCK_WAIT_S on the GPU
-#     lock, FIT_WAIT_S when a checker is loading, the job's run limit once
-#     started, UNLOAD_TIMEOUT_S per unload. Nobody waits forever;
+#   * waits in line, on the GPU lock, on gpu_share, and on no-room emit
+#     queued/position/eta events and keep waiting. A generous hard ceiling
+#     (HARD_WAIT_S) then fails with queue-timeout. Only an explicit
+#     user Stop cancels a waiting job. The job's run limit once started and
+#     UNLOAD_TIMEOUT_S per unload still bound the work itself;
 #   * a "gpu_queue" GUI event and short [gpu] log lines say what it is doing.
 #     Logs name aliases, ports, byte counts, durations, and reason codes.
 #
@@ -32,14 +34,14 @@
 # If the queue itself breaks (a bug, another event loop, an unload that never
 # finishes) an Ollama job still runs directly when nothing is managed here
 # (no llama-server this process started, no checker resident). A llama.cpp job
-# never takes that direct path. A full queue, a GPU-lock timeout, a preempt
-# that outwaits LOCK_WAIT_S, or unknown residency fails clearly (QueueBusy or
-# a subclass). An exception from the job itself is passed through unchanged.
+# never takes that direct path. Hitting the hard wait ceiling, or unknown
+# residency, fails clearly (QueueBusy or a subclass). An exception from the
+# job itself is passed through unchanged.
 #
 # The lock is held only while a job is in flight (prepare through reply). A
 # warm model and a parked checker hold nothing. A lock timeout, including
 # preempt-requested, retries in short attempts so the shared lock pool is not
-# hogged, until LOCK_WAIT_S ends. The job stays queued. It is never run
+# hogged, until the hard wait ceiling. The job stays queued. It is never run
 # directly and never dropped on the floor.
 #
 # Whisper runs on the CPU and is not queued here (core/watch_listen keeps it to
@@ -68,7 +70,8 @@ GB = 1 << 30
 DEFAULT_VRAM_GB = 24.0
 DEFAULT_RESERVE_GB = 4.0
 KV_OVERHEAD = 1.12            # loaded = weights plus a context cache
-QUEUE_TIMEOUT_S = 240.0
+QUEUE_TIMEOUT_S = 240.0       # kept for tests that still name the old line wait
+HARD_WAIT_S = 1800.0          # generous ceiling for line / lock / share / no-room waits
 RUN_TIMEOUT_S = 300.0
 UNLOAD_TIMEOUT_S = 30.0
 UNLOAD_POLL_S = 0.5
@@ -160,6 +163,18 @@ async def _off_loop(fn, *args, **kwargs):
 class QueueBusy(RuntimeError):
     """Waited too long in line, or the GPU could not be taken. The call fails clearly."""
 
+    def __init__(self, message: str = "local model queue is busy", code: str = "queue-timeout"):
+        self.code = str(code or "queue-timeout")
+        self.plain = str(message or "local model queue is busy")
+        super().__init__(message)
+
+
+class CancelledByUser(QueueBusy):
+    """The user pressed Stop. The waiting job is dropped."""
+
+    def __init__(self, message: str = "cancelled by user"):
+        super().__init__(message, code="cancelled")
+
 
 class QueueTimeout(RuntimeError):
     """The job ran past its limit. The call fails clearly."""
@@ -173,7 +188,7 @@ class GpuBusy(QueueBusy):
 
         self.code = str(code or "no-room")
         self.plain = plain_message(self.code)
-        super().__init__(self.plain)
+        super().__init__(self.plain, code=self.code)
 
 
 class ResidencyUnknown(QueueBusy):
@@ -184,7 +199,7 @@ class ResidencyUnknown(QueueBusy):
 
         self.code = str(code or "residency-unknown")
         self.plain = plain_message(self.code)
-        super().__init__(self.plain)
+        super().__init__(self.plain, code=self.code)
 
 
 class RuntimeLoadFailed(QueueBusy):
@@ -195,7 +210,7 @@ class RuntimeLoadFailed(QueueBusy):
 
         self.code = str(code or "llama-load-failed")
         self.plain = plain_message(self.code)
-        super().__init__(self.plain)
+        super().__init__(self.plain, code=self.code)
 
 
 IDLE_UNLOAD_FAILED = "idle-unload-failed"
@@ -305,6 +320,10 @@ class _Job:
     started: asyncio.Event = field(default_factory=asyncio.Event)
     future: asyncio.Future | None = None
     cancelled: bool = False
+    user_stopped: bool = False
+    client_req_id: str = ""
+    job_id: str = ""
+    last_position: int = 0
     engine: str = "ollama"
     footprint_bytes: int | None = None
     resident_key: str | None = None
@@ -355,7 +374,8 @@ class LocalQueue:
         self.sizes: dict[str, int] = {}       # model -> bytes /api/ps showed while it was loaded
         self.resident: set[str] = set()       # last /api/ps view
         self.budget = Budget.from_env()
-        self.queue_timeout = QUEUE_TIMEOUT_S
+        self.queue_timeout = HARD_WAIT_S
+        self.hard_wait_s = HARD_WAIT_S
         self.unload_timeout = UNLOAD_TIMEOUT_S
         self.unload_poll = UNLOAD_POLL_S
         self.max_bypass = MAX_BYPASS
@@ -372,6 +392,7 @@ class LocalQueue:
         self._ollama_quiet = False
         self._yield_wait = 0.0
         self._bound_manager = None
+        self._user_stop = False
         self.listeners: list[Callable[[dict], None]] = []
         # I/O seams (tests replace these): base -> [(name, size_vram|None)] or None; base,name -> None;
         # base,name -> weight bytes or None. None from ps is unknown. [] is a daemon with nothing loaded.
@@ -392,51 +413,113 @@ class LocalQueue:
 
         QueueBusy / QueueTimeout fail clearly. A broken queue runs an unmanaged Ollama
         `fn()` directly. A llama.cpp job never runs directly. fn's own errors pass through."""
+        self._user_stop = False
         engine, priority, model, footprint_bytes, resident_key = self._checked(
             model, engine, footprint_bytes, resident_key, priority, chat,
         )
         from core.wait_clock import on_start
 
         fn = on_start(fn)
+        slot = None
         try:
-            job = self._enqueue(
+            from core import scheduler_client as sched
+
+            if sched.waerhouse_configured() or sched._transport is not None:
+                slot = await sched.acquire_slot(
+                    model=str(model or ""),
+                    estimated_vram_bytes=int(footprint_bytes) if footprint_bytes else None,
+                    priority=priority,
+                    label=label,
+                    max_wait_s=0,
+                    resource="gpu",
+                )
+        except Exception as exc:
+            from core.scheduler_client import SchedulerError
+
+            if isinstance(exc, SchedulerError):
+                raise QueueBusy(str(exc) or "scheduler refused the job", code=exc.code) from None
+            dprint(f"[gpu] scheduler slot skipped: {type(exc).__name__}")
+            slot = None
+        try:
+            job = await self._enqueue_waiting(
                 model, fn, base, label, run_timeout, engine, footprint_bytes, resident_key, priority, chat,
             )
         except _QueueBroken as exc:
             dprint(f"[gpu] queue unavailable ({exc}); running {label} directly")
-            return await fn()
+            try:
+                return await fn()
+            finally:
+                await self._release_slot(slot, outcome="completed")
         try:
-            await asyncio.wait_for(job.started.wait(), self.queue_timeout)
-        except asyncio.TimeoutError:
+            await self._wait_until_started(job)
+        except CancelledByUser:
+            job.cancelled = True
+            job.user_stopped = True
+            self._drop(job)
+            await self._release_slot(slot, outcome="failed")
+            if slot is not None:
+                try:
+                    from core import scheduler_client as sched
+
+                    await sched.cancel_job(slot.job_id, user_stop=True)
+                except Exception:
+                    pass
+            raise
+        except QueueBusy:
             job.cancelled = True
             self._drop(job)
-            self._log(f"{label} for {_short(model)} waited {self.queue_timeout:.0f}s in line; gave up")
-            raise QueueBusy("local model queue is busy") from None
+            await self._release_slot(slot, outcome="failed", error_code="queue-timeout")
+            raise
         except asyncio.CancelledError:
             job.cancelled = True
             self._drop(job)
+            await self._release_slot(slot, outcome="failed")
             raise
+        if job.user_stopped or self._user_stop:
+            job.cancelled = True
+            self._drop(job)
+            await self._release_slot(slot, outcome="failed")
+            raise CancelledByUser()
         # Started: the worker enforces the run limit; this is only a backstop so nobody hangs.
-        backstop = job.run_timeout + self.unload_timeout * 4 + self.lock_wait_s + self.fit_wait_s + 10
+        # Lock / share / no-room waits now run up to the hard ceiling after the job is taken.
+        backstop = job.run_timeout + self.unload_timeout * 4 + self._ceiling() + 10
         if job.engine == "llamacpp":
             backstop += _share_extra()
         try:
             outcome = await asyncio.wait_for(asyncio.shield(job.future), backstop)
         except asyncio.TimeoutError:
+            await self._release_slot(slot, outcome="failed")
             raise QueueTimeout(f"{label} ran past its limit") from None
         kind, value = outcome
         if kind == "ok":
+            await self._release_slot(slot, outcome="completed")
             return value
         if kind == "job":
+            await self._release_slot(slot, outcome="failed")
             raise value
         if kind == "timeout":
+            await self._release_slot(slot, outcome="failed")
             raise QueueTimeout(f"{label} ran past {job.run_timeout:.0f}s") from None
         if job.engine == "llamacpp" or self._has_managed(job):
             failed = RuntimeLoadFailed("llama-load-failed")
             self.notice = failed.plain
+            await self._release_slot(slot, outcome="failed", error_code="llama-load-failed")
             raise failed
         dprint(f"[gpu] queue failed before {label} ({value}); running it directly")
-        return await fn()
+        try:
+            return await fn()
+        finally:
+            await self._release_slot(slot, outcome="completed")
+
+    async def _release_slot(self, slot, *, outcome: str = "completed", error_code: str | None = None) -> None:
+        if slot is None:
+            return
+        try:
+            from core import scheduler_client as sched
+
+            await sched.release_slot(slot, outcome=outcome, error_code=error_code)
+        except Exception:
+            pass
 
     def status(self) -> dict:
         cur = self._current
@@ -508,8 +591,6 @@ class LocalQueue:
             self._queue, self._current = [], None
         elif self._loop is not loop:
             raise _QueueBroken("another event loop")
-        if len(self._queue) >= MAX_QUEUED:
-            raise QueueBusy("local model queue is full")
         job = _Job(
             next(self._seq), norm(model) if engine != "llamacpp" else str(model), base, fn, label,
             float(run_timeout), self.clock(), engine=engine, footprint_bytes=footprint_bytes,
@@ -522,7 +603,135 @@ class LocalQueue:
         self._wake.set()
         if self._current is not None:
             self._log(f"{label} for {_short(job.model)} waiting behind {self._current.label}")
+        self._note_waiting(job)
         return job
+
+    def _ceiling(self) -> float:
+        try:
+            hard = float(getattr(self, "hard_wait_s", HARD_WAIT_S) or HARD_WAIT_S)
+        except (TypeError, ValueError):
+            hard = HARD_WAIT_S
+        try:
+            line = float(self.queue_timeout or hard)
+        except (TypeError, ValueError):
+            line = hard
+        # Tests that shorten queue_timeout still bound the wait; production uses the generous ceiling.
+        return max(0.01, min(hard, line))
+
+    def _position_of(self, job: _Job) -> int:
+        waiting = [j for j in self._queue if not j.cancelled]
+        waiting.sort(key=lambda j: (_PRIORITY_RANK.get(j.priority, 9), j.seq))
+        try:
+            ahead = waiting.index(job)
+        except ValueError:
+            ahead = 0
+        if self._current is not None:
+            return ahead + 1
+        return max(1, ahead + 1)
+
+    def _eta_s(self, position: int) -> float:
+        return float(max(1, int(position)) * 20)
+
+    def _note_waiting(self, job: _Job, *, reason: str = "") -> None:
+        position = self._position_of(job)
+        eta = self._eta_s(position)
+        first = job.last_position == 0
+        if position != job.last_position or reason:
+            job.last_position = position
+            self._emit_scheduler(
+                job, "queued" if first else "wait_timer", position=position, eta_s=eta,
+            )
+        if reason == "gpu-share":
+            self._set_notice("gpu-share-wait")
+        elif reason in ("no-room", "gpu-lock"):
+            self._set_notice("no-room" if reason == "no-room" else "gpu-lock-timeout")
+
+    def _emit_scheduler(self, job: _Job, kind: str, **fields) -> None:
+        try:
+            from core import scheduler_client as sched
+
+            if not job.job_id:
+                job.job_id = f"local-{job.seq}"
+            if not job.client_req_id:
+                job.client_req_id = job.job_id
+            if kind in ("queued", "wait_timer"):
+                event = sched.queued_event(
+                    job_id=job.job_id,
+                    client_req_id=job.client_req_id,
+                    position=int(fields.get("position") or 1),
+                    eta_s=float(fields.get("eta_s") or 0),
+                )
+                if kind == "wait_timer":
+                    event["event"] = "job.wait_timer"
+                    event["data"]["ahead_count"] = max(0, int(fields.get("position") or 1) - 1)
+                    event["data"]["message"] = ""
+                    event["data"]["holder_client_id"] = ""
+            elif kind == "started":
+                event = sched.started_event(job_id=job.job_id)
+            elif kind == "done":
+                event = sched.done_event(job_id=job.job_id)
+            else:
+                event = sched.error_event(
+                    job_id=job.job_id,
+                    code=str(fields.get("code") or "queue-timeout"),
+                    message=str(fields.get("message") or ""),
+                )
+            sched.emit_event(event)
+        except Exception:
+            pass
+
+    async def _enqueue_waiting(self, model, fn, base, label, run_timeout, engine, footprint_bytes,
+                               resident_key, priority, chat) -> _Job:
+        deadline = self.clock() + self._ceiling()
+        while len(self._queue) >= MAX_QUEUED:
+            if self._user_stop:
+                raise CancelledByUser()
+            if self.clock() >= deadline:
+                raise QueueBusy("local model queue is full", code="queue-full")
+            try:
+                from core.wait_notice import note_queued
+
+                note_queued(position=len(self._queue) + 1, eta_s=self._eta_s(len(self._queue) + 1))
+            except Exception:
+                pass
+            await self._pause(min(0.2, max(0.0, deadline - self.clock())))
+        return self._enqueue(
+            model, fn, base, label, run_timeout, engine, footprint_bytes, resident_key, priority, chat,
+        )
+
+    async def _wait_until_started(self, job: _Job) -> None:
+        deadline = self.clock() + self._ceiling()
+        last_beat = 0.0
+        while not job.started.is_set():
+            if job.user_stopped or self._user_stop:
+                raise CancelledByUser()
+            if job.cancelled:
+                raise CancelledByUser()
+            now = self.clock()
+            if now >= deadline:
+                self._log(f"{job.label} for {_short(job.model)} waited {self._ceiling():.0f}s in line; gave up")
+                raise QueueBusy("local model queue wait timed out", code="queue-timeout")
+            self._note_waiting(job)
+            last_beat = now
+            try:
+                await asyncio.wait_for(job.started.wait(), min(1.0, max(0.05, deadline - now)))
+            except asyncio.TimeoutError:
+                if now - last_beat >= 5.0:
+                    self._note_waiting(job, reason="heartbeat")
+                continue
+
+    def cancel_waiting(self, *, user_stop: bool = False) -> None:
+        """Drop waiting jobs only when the user explicitly pressed Stop."""
+        if not user_stop:
+            return
+        self._user_stop = True
+        for job in list(self._queue):
+            job.cancelled = True
+            job.user_stopped = True
+            if job.started is not None:
+                job.started.set()
+        self._queue = [j for j in self._queue if not j.cancelled]
+        self._emit()
 
     def _drop(self, job: _Job) -> None:
         try:
@@ -572,6 +781,7 @@ class LocalQueue:
                 continue
             self._current = job
             job.started.set()
+            self._emit_scheduler(job, "started")
             self._emit()
             try:
                 if _host_owned():
@@ -596,13 +806,12 @@ class LocalQueue:
         from core.gpu_lock import GpuLockTimeout
         from core.runtime.lockguard import LockPathChanged
 
-        deadline = self.clock() + float(self.lock_wait_s)
+        deadline = self.clock() + self._ceiling()
         saw_preempt = False
         while True:
             remaining = deadline - self.clock()
             if remaining <= 0:
-                code = "preempt-requested" if saw_preempt else "gpu-lock-timeout"
-                self._fail(job, GpuBusy(code))
+                self._fail(job, QueueBusy("local model queue wait timed out", code="queue-timeout"))
                 self._arm_yield()
                 return
             wait = min(float(self.preempt_attempt_s), max(0.0, remaining))
@@ -623,10 +832,10 @@ class LocalQueue:
                     self._emit()
                 left = deadline - self.clock()
                 if left <= 0:
-                    code = "preempt-requested" if saw_preempt else "gpu-lock-timeout"
-                    self._fail(job, GpuBusy(code))
+                    self._fail(job, QueueBusy("local model queue wait timed out", code="queue-timeout"))
                     self._arm_yield()
                     return
+                self._note_waiting(job, reason="gpu-lock")
                 # A plain timeout already waited out this attempt. Pausing again
                 # would leave the lock idle after the holder lets go. Preempt
                 # returns immediately, so that case still waits out the attempt.
@@ -637,7 +846,7 @@ class LocalQueue:
                 self._fail(job, GpuBusy("gpu-lock-path-changed"))
                 self._arm_yield()
                 return
-            except (GpuBusy, ResidencyUnknown, RuntimeLoadFailed) as exc:
+            except (GpuBusy, ResidencyUnknown, RuntimeLoadFailed, QueueBusy) as exc:
                 self._fail(job, exc)
                 self._arm_yield()
                 return
@@ -767,7 +976,7 @@ class LocalQueue:
         from core import gpu_share
         from core.runtime.residency import GpuBudget, amutate
 
-        deadline = self.clock() + float(self.fit_wait_s)
+        deadline = self.clock() + self._ceiling()
         share_deadline = None
         share_phase = ""
         try:
@@ -781,17 +990,17 @@ class LocalQueue:
                         action = await self._llama_once(job, GpuBudget.from_env())
                 if action in ("handoff", "share"):
                     if share_phase != action:
-                        # Each phase gets its own bounded wait: the hand-off, then asking the other app.
+                        # Keep asking and waiting until the hard ceiling, not the old share wait.
                         share_phase = action
-                        limit = gpu_share.handoff_s() if action == "handoff" else gpu_share.wait_s()
-                        share_deadline = self.clock() + float(limit)
+                        share_deadline = deadline
                     self._set_notice("gpu-share-wait")
+                    self._note_waiting(job, reason="gpu-share")
                     self._emit()
                     if self.clock() >= share_deadline:
-                        self._log(f"{job.label} for {_short(job.model)}: the other app did not free the GPU in time")
+                        self._log(f"{job.label} for {_short(job.model)}: waited for the GPU until the hard ceiling")
                         if share_phase == "share":
                             raise self._unload_failed(job, "timed out")
-                        raise GpuBusy("gpu-share-timeout")
+                        raise QueueBusy("local model queue wait timed out", code="queue-timeout")
                     began = time.monotonic()
                     await self._pause(min(gpu_share.POLL_S, max(0.0, share_deadline - self.clock())))
                     job.share_waited += max(0.0, time.monotonic() - began)
@@ -800,9 +1009,12 @@ class LocalQueue:
                     self._clear_notice()
                     return
                 if self.clock() >= deadline:
-                    raise GpuBusy("no-room")
+                    raise QueueBusy("local model queue wait timed out", code="queue-timeout")
+                self._note_waiting(job, reason="no-room")
                 step = min(float(self.preempt_attempt_s), max(0.0, deadline - self.clock()))
+                began = time.monotonic()
                 await self._pause(step)
+                job.share_waited += max(0.0, time.monotonic() - began)
         finally:
             if job.share_asked:
                 gpu_share.withdraw_all(job.share_asked)
@@ -1112,6 +1324,9 @@ class LocalQueue:
                 raise self._unload_failed(job, "still loaded", listed=listed, uses=uses, view=view)
             if plan.blocked == "model-too-big":
                 raise self._model_too_big(job, budget)
+            if plan.blocked == "no-room":
+                self._set_notice("no-room")
+                return "wait"
             raise GpuBusy(plan.blocked)
         if job.ollama_asked:
             self._log(f"{job.label} for {_short(job.model)}: idle Ollama models unloaded; room on the GPU now")
@@ -1126,7 +1341,7 @@ class LocalQueue:
     async def _prepare_ollama_managed(self, job: _Job) -> None:
         from core.runtime.residency import amutate
 
-        deadline = self.clock() + float(self.fit_wait_s)
+        deadline = self.clock() + self._ceiling()
         while True:
             async with amutate():
                 action = await self._ollama_once(job)
@@ -1134,9 +1349,12 @@ class LocalQueue:
                 self._clear_notice()
                 return
             if self.clock() >= deadline:
-                raise GpuBusy("no-room")
+                raise QueueBusy("local model queue wait timed out", code="queue-timeout")
+            self._note_waiting(job, reason="no-room")
             step = min(float(self.preempt_attempt_s), max(0.0, deadline - self.clock()))
+            began = time.monotonic()
             await self._pause(step)
+            job.share_waited += max(0.0, time.monotonic() - began)
 
     async def _ollama_once(self, job: _Job) -> str:
         from core.runtime.swap import plan_ollama_job
@@ -1158,6 +1376,9 @@ class LocalQueue:
             self._unknown(plan.blocked)
             raise ResidencyUnknown(plan.blocked)
         if plan.blocked == "checker-busy":
+            self._set_notice("no-room")
+            return "wait"
+        if plan.blocked == "no-room":
             self._set_notice("no-room")
             return "wait"
         if plan.blocked:

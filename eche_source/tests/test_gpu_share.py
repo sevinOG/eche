@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from core import gpu_lock, gpu_share
-from core.local_queue import GpuBusy, IdleUnloadFailed, LocalQueue
+from core.local_queue import GpuBusy, IdleUnloadFailed, LocalQueue, QueueBusy
 from core.runtime.chat_client import ChatHandle
 from core.runtime.residency import GIB, GpuBudget
 from core.runtime.residency import read_resident_file
@@ -275,6 +275,8 @@ def test_queue_asks_waerhouse_waits_for_it_then_loads(tmp_path, alive):
 def test_queue_gives_up_clearly_when_the_other_app_stays_busy(tmp_path, alive, monkeypatch):
     monkeypatch.setenv("ECHE_GPU_SHARE_WAIT_S", "3")
     world = World(tmp_path)
+    world.queue.queue_timeout = 3.0
+    world.queue.hard_wait_s = 3.0
     _waerhouse([("llamacpp:Qwen", 18 * GIB)], busy=1)
     called = []
 
@@ -292,11 +294,13 @@ def test_queue_gives_up_clearly_when_the_other_app_stays_busy(tmp_path, alive, m
 def test_share_off_keeps_the_old_no_room_answer(tmp_path, alive, monkeypatch):
     monkeypatch.setenv("ECHE_GPU_SHARE", "off")
     world = World(tmp_path)
+    world.queue.queue_timeout = 0.4
+    world.queue.hard_wait_s = 0.4
     _waerhouse([("llamacpp:Qwen", 18 * GIB)])
-    with pytest.raises(GpuBusy) as caught:
+    with pytest.raises(QueueBusy) as caught:
         _run(world.queue.run("m", lambda: None, base="b", engine="llamacpp", chat=world.handle(),
                              footprint_bytes=10 * GIB))
-    assert caught.value.code == "no-room"
+    assert caught.value.code == "queue-timeout"
     assert not _our_request().exists()
 
 

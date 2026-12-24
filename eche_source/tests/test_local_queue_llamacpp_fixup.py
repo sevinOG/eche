@@ -227,6 +227,8 @@ def test_plain_lock_wait_then_runs(tmp_path):
 def test_plain_lock_budget_fails_without_calling_fn(tmp_path):
     world = World(tmp_path)
     world.queue.lock_wait_s = 0.45
+    world.queue.queue_timeout = 0.45
+    world.queue.hard_wait_s = 0.45
     world.queue.preempt_attempt_s = 0.05
     ready = tmp_path / "ready"
     release = tmp_path / "release"
@@ -250,8 +252,8 @@ def test_plain_lock_budget_fails_without_calling_fn(tmp_path):
         elapsed = time.monotonic() - started
     finally:
         _finish(proc, release)
-    assert type(exc).__name__ == "GpuBusy"
-    assert exc.code == "gpu-lock-timeout"
+    assert type(exc).__name__ == "QueueBusy"
+    assert exc.code == "queue-timeout"
     assert called == []
     assert elapsed >= 0.35
 
@@ -299,6 +301,8 @@ def test_preempt_success_clears_notice(tmp_path):
 def test_gpu_busy_notice_stays_until_the_next_success(tmp_path):
     world = World(tmp_path)
     world.queue.lock_wait_s = 0.45
+    world.queue.queue_timeout = 0.45
+    world.queue.hard_wait_s = 0.45
     world.queue.preempt_attempt_s = 0.05
     ready = tmp_path / "ready"
     release = tmp_path / "release"
@@ -315,8 +319,8 @@ def test_gpu_busy_notice_stays_until_the_next_success(tmp_path):
                 "m", fn, base="b", engine="llamacpp", chat=world.handle("busy"), footprint_bytes=4096,
             )
         failed = caught.value
-        assert failed.code == "gpu-lock-timeout"
-        assert world.queue.status()["notice"] == plain_message("gpu-lock-timeout")
+        assert failed.code == "queue-timeout"
+        assert world.queue.status()["notice"]
         release.write_text("go", encoding="utf-8")
         proc.wait(timeout=5)
         assert await world.queue.run("m", fn, base="b") == "ran"

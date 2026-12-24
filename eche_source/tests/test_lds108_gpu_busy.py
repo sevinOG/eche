@@ -95,6 +95,8 @@ def test_dead_own_server_with_stale_call_count_does_not_block(tmp_path, alive):
 def test_real_waerhouse_holder_is_still_asked_and_still_refused_when_it_stays(tmp_path, alive, monkeypatch):
     monkeypatch.setenv("ECHE_GPU_SHARE_WAIT_S", "3")
     world = World(tmp_path)
+    world.queue.queue_timeout = 3.0
+    world.queue.hard_wait_s = 3.0
     _waerhouse([("llamacpp:atomic_muse1.5", 22 * GIB)], busy=1)
     with pytest.raises(IdleUnloadFailed) as caught:
         _chat(world)
