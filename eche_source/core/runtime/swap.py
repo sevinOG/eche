@@ -59,7 +59,7 @@ def chat_footprint(model_path, mmproj_path="", ctx=None, kv=None, exe=None):
     ``exe`` is optional because the flag probe needs the server binary; the
     published arguments did not include it.
     """
-    weights = _file_size(model_path)
+    weights = _weights_size(model_path)
     if weights is None or weights <= 0:
         return None
     projector = 0
@@ -270,6 +270,18 @@ def _quant_flags(exe) -> bool:
     except Exception:
         return False
     return bool(getattr(flags, "fa", False) and getattr(flags, "ctk", False) and getattr(flags, "ctv", False))
+
+
+def _weights_size(path):
+    """Model weights on disk, every part of a split GGUF summed (LDS-122)."""
+    if not path:
+        return None
+    try:
+        from core.runtime.gguf import split_total_size
+
+        return split_total_size(path)
+    except Exception:
+        return None
 
 
 def _file_size(path):

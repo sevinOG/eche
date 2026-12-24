@@ -14,6 +14,7 @@ from pathlib import Path
 
 _FILE_CAP = 500
 _SPLIT = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
+_SPLIT_PART = re.compile(r"^(?P<base>.+)-(?P<index>\d{5})-of-(?P<count>\d{5})\.gguf$", re.IGNORECASE)
 _MODEL_TYPE = "application/vnd.ollama.image.model"
 _PROJECTOR_TYPE = "application/vnd.ollama.image.projector"
 
@@ -26,6 +27,43 @@ class GgufEntry:
     size: int
     source: str
     read_only: bool
+
+
+def split_total_size(path) -> int | None:
+    """Bytes of a GGUF model, summing every part of a split model in its folder.
+
+    A split model is named ``<base>-NNNNN-of-MMMMM.gguf``; llama.cpp loads the
+    other parts beside the first one, so the size must count all of them.
+    Returns None when the file, or any part of a split model, is missing or
+    unreadable, so the caller fails closed instead of undercounting.
+    """
+    try:
+        file = Path(path)
+        if not file.is_file():
+            return None
+        match = _SPLIT_PART.match(file.name)
+        if match is None:
+            return int(file.stat().st_size)
+        count = int(match.group("count"))
+        base = match.group("base").lower()
+        if count <= 1:
+            return int(file.stat().st_size)
+        found: dict[int, int] = {}
+        for item in file.parent.iterdir():
+            part = _SPLIT_PART.match(item.name)
+            if part is None or part.group("base").lower() != base or int(part.group("count")) != count:
+                continue
+            if not item.is_file():
+                return None
+            index = int(part.group("index"))
+            if index in found:
+                return None
+            found[index] = int(item.stat().st_size)
+        if set(found) != set(range(1, count + 1)):
+            return None
+        return sum(found.values())
+    except (OSError, TypeError, ValueError):
+        return None
 
 
 def _managed_models_dir(user_root) -> Path | None:
@@ -123,10 +161,12 @@ def _discover(scan_dirs, *, include_ollama: bool, ollama_root) -> list[GgufEntry
         if not alias or alias.lower() in seen:
             continue
         seen.add(alias.lower())
-        try:
-            size = int(path.stat().st_size)
-        except OSError:
-            size = 0
+        size = split_total_size(path)
+        if size is None:
+            try:
+                size = int(path.stat().st_size)
+            except OSError:
+                size = 0
         entries.append(GgufEntry(
             alias=alias,
             path=str(path),

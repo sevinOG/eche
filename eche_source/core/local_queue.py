@@ -200,6 +200,7 @@ class RuntimeLoadFailed(QueueBusy):
 
 IDLE_UNLOAD_FAILED = "idle-unload-failed"
 IDLE_UNLOAD_PREFIX = "Idle model unload failed (idle-unload-failed):"
+MODEL_TOO_BIG = "model-too-big"
 
 
 class IdleUnloadFailed(RuntimeLoadFailed):
@@ -987,6 +988,26 @@ class LocalQueue:
                   f"{reason}; {_gb(still)} still held")
         return IdleUnloadFailed(text, holders=holders, still_bytes=still, why=why)
 
+    def _model_too_big(self, job: _Job, budget) -> "GpuBusy":
+        """model-too-big, naming the model, its estimated size and the GPU budget (LDS-122)."""
+        exc = GpuBusy("model-too-big")
+        try:
+            chat = getattr(job, "chat", None)
+            name = _short(str(getattr(chat, "alias", "") or job.model or "")) or "the local model"
+            need = int(job.footprint_bytes or 0)
+            room = int(budget.total_bytes) - int(budget.reserve_bytes)
+            if need <= 0 or room <= 0:
+                return exc
+            text = (f"Model too big ({MODEL_TOO_BIG}): My model {name} ({_gb(need)}) is too big for the "
+                    f"GPU budget ({_gb(room)}), so I couldn't answer. Pick a smaller model on the Eche tab.")
+            if len(text) > 170:
+                text = text[:167] + "..."
+            exc.plain = text
+            self._log(f"model-too-big: {name} needs {_gb(need)}, GPU budget {_gb(room)}")
+        except Exception:
+            pass
+        return exc
+
     def _share_ask(self, job: _Job) -> bool:
         from core import gpu_share
 
@@ -1038,6 +1059,8 @@ class LocalQueue:
         if plan.blocked:
             if plan.blocked == "no-room" and job.ollama_asked and self._foreign_ollama_left(job, uses):
                 raise self._unload_failed(job, "still loaded", listed=listed, uses=uses, view=view)
+            if plan.blocked == "model-too-big":
+                raise self._model_too_big(job, budget)
             raise GpuBusy(plan.blocked)
         if job.ollama_asked:
             self._log(f"{job.label} for {_short(job.model)}: idle Ollama models unloaded; room on the GPU now")

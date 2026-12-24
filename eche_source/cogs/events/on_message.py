@@ -290,6 +290,7 @@ EMPTY_DECLINED_EMPTY = "declined-retry-empty"
 # was "just an incorrect error"). Safety withholdings (rules quote, reasoning
 # leak, and a safety check that broke) still post EMPTY_REPLY_FALLBACK.
 IDLE_UNLOAD_MARK = "idle model unload failed (idle-unload-failed)"
+MODEL_TOO_BIG_MARK = "model too big (model-too-big):"
 BACKEND_ERROR_REPLIES = (
     # (needles, reply): first match wins; matched against the redacted detail, lower case.
     (("did not finish loading", "llama-server failed to start"),
@@ -336,6 +337,12 @@ def backend_error_reply(detail: str) -> str:
         start = low.index(IDLE_UNLOAD_MARK)
         own = " ".join(str(detail or "").split())[start:start + 400]
         return "I couldn't load my local model. " + own
+    if MODEL_TOO_BIG_MARK in low:
+        # Our own text: names the model, its size and the GPU budget. Already redacted.
+        start = low.index(MODEL_TOO_BIG_MARK) + len(MODEL_TOO_BIG_MARK)
+        own = " ".join(str(detail or "").split())[start:start + 300].strip()
+        if own:
+            return own
     for needles, reply in BACKEND_ERROR_REPLIES:
         if any(n in low for n in needles):
             return reply
