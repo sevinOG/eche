@@ -32,13 +32,14 @@ def test_wire_body_keeps_template_effort_and_drops_top_level():
         "_private": 1,
     })
     assert "reasoning_effort" not in body
-    assert body["chat_template_kwargs"] == {"enable_thinking": False, "reasoning_effort": "none"}
+    # Unknown template: "none" becomes "off" (Qwen4 rejects "none").
+    assert body["chat_template_kwargs"] == {"enable_thinking": False, "reasoning_effort": "off"}
     assert "_private" not in body
 
 
 def test_wire_body_moves_a_top_level_effort_into_the_template():
     body = llamacpp._wire_body({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"})
-    assert body["chat_template_kwargs"] == {"reasoning_effort": "none"}
+    assert body["chat_template_kwargs"] == {"reasoning_effort": "off"}
 
 
 @pytest.mark.parametrize("effort", ["bogus", 5, None])
@@ -122,7 +123,7 @@ def test_post_managed_retries_and_caches_when_qwen4_template_rejects_effort_none
         assert len(session.sent) == 2
         assert session.sent[0]["json"]["chat_template_kwargs"] == {
             "enable_thinking": False,
-            "reasoning_effort": "none",
+            "reasoning_effort": "off",
         }
         assert session.sent[1]["json"]["chat_template_kwargs"] == {"enable_thinking": False}
 
@@ -153,8 +154,9 @@ def test_post_host_rewrites_effort_none_to_off_when_enable_thinking_absent(monke
         out = llamacpp._host_post_sync("http://127.0.0.1:8080", payload, timeout=30.0)
         assert out["choices"][0]["message"]["content"] == "done"
         assert len(session.sent) == 2
-        assert session.sent[0]["json"]["chat_template_kwargs"] == {"reasoning_effort": "none"}
-        assert session.sent[1]["json"]["chat_template_kwargs"] == {"reasoning_effort": "off"}
+        # Sent as "off" up front; this fake still rejects it, so the retry uses "none".
+        assert session.sent[0]["json"]["chat_template_kwargs"] == {"reasoning_effort": "off"}
+        assert session.sent[1]["json"]["chat_template_kwargs"] == {"reasoning_effort": "none"}
     finally:
         llamacpp.clear_template_effort_cache()
 

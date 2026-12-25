@@ -363,6 +363,40 @@ def _host_owned() -> bool:
     return bool((os.environ.get("ECHE_RUNTIME_URL") or "").strip())
 
 
+
+def _loaded_chat_server(manager, alias: str):
+    """The running chat server for ``alias`` when it is already loaded, else None.
+
+    A server whose process is alive and whose load finished is loaded, even
+    when its alias differs only by case. A ``loading`` flag left set on a
+    server that answers /health is stale: clear it. Never raises.
+    """
+    try:
+        live = manager.live(alias)
+        if live is None:
+            want = str(alias or "").strip().lower()
+            for other in list(getattr(manager, "_servers", {}).values()):
+                if str(getattr(other, "alias", "") or "").strip().lower() != want:
+                    continue
+                if getattr(other, "kind", "chat") != "chat":
+                    continue
+                cand = manager.live(other.alias)
+                if cand is not None:
+                    live = cand
+                    break
+        if live is None:
+            return None
+        if not bool(getattr(live, "loading", False)):
+            return live
+        probe = getattr(manager, "probe_health", None)
+        if probe is not None and probe(live) == "ok":
+            live.loading = False
+            return live
+        return None
+    except Exception:
+        return None
+
+
 class LocalQueue:
     def __init__(self):
         self._queue: list[_Job] = []
@@ -1491,8 +1525,8 @@ class LocalQueue:
         before = len(manager.audit)
         deadline = float(manager.clock()) + float(self.prepare_timeout)
         try:
-            live = manager.live(chat.alias)
-            if live is None or bool(getattr(live, "loading", False)):
+            live = _loaded_chat_server(manager, chat.alias)
+            if live is None:
                 # Not resident (or still loading): this job really loads the model.
                 # A live server, including one with MoE experts spilled to CPU, is loaded.
                 from core.wait_notice import note_loading
