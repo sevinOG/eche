@@ -150,11 +150,11 @@ def asset_text(message: str) -> str:
     return body
 
 
-async def announce_start(channel, mode: str = "") -> None:
+async def announce_start(channel, mode: str = "", ctx=None) -> None:
     """Eche used *asset*! as its own message (no separate "Making that!")."""
-    from core.announce import announce_tool
+    from core.announce import announce_tool_use
 
-    await announce_tool(channel, "asset")
+    await announce_tool_use(channel, "asset", ctx=ctx)
 
 
 def retry_notifier(channel, mode: str = ""):
@@ -382,7 +382,7 @@ async def make_asset(ctx, arguments: dict) -> ToolResult:
         plan.user_text = user_text
         plan.model_prompt = model_prompt
         ctx._asset_announced = True
-        await announce_start(channel, getattr(plan, "mode", ""))
+        await announce_start(channel, getattr(plan, "mode", ""), ctx=ctx)
         result = await run_asset(
             plan,
             api_key(),

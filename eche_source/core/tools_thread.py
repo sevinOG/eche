@@ -21,7 +21,6 @@ from core.tools import (
     Tool,
     ToolContext,
     ToolResult,
-    announcement,
     register,
 )
 
@@ -1146,15 +1145,8 @@ async def open_thread(ctx: ToolContext, arguments: dict) -> ToolResult:
                 fence=False,
             )
 
-    try:
-        await thread.send(announcement("thread"))
-    except Exception as exc:
-        dprint(f"[tools] thread announcement failed: {exc}")
-        return ToolResult(
-            text="I opened the thread, but I couldn't post in it.",
-            fence=False,
-        )
-
+    # Usage line already went out at execute() start. A failed send must
+    # not stop the thread or change its result.
     body = await _execute(ctx, thread, plan, searches, source)
     detail = thread_log_detail(title, plan, body)
     if not body:
