@@ -87,6 +87,69 @@ async def announce_tool(channel, name: str) -> bool:
     return await post_line(channel, tool_line(name), kind="tool", tool=display_name(name))
 
 
+def reset_for_tests() -> None:
+    """Clear rate windows. Tests only."""
+    _sent.clear()
+    _window.clear()
+
+
+def _announced_names(ctx) -> set[str] | None:
+    if ctx is None:
+        return None
+    seen = getattr(ctx, "_tool_use_announced_names", None)
+    if isinstance(seen, set):
+        return seen
+    seen = set()
+    try:
+        ctx._tool_use_announced_names = seen
+    except Exception:
+        return None
+    return seen
+
+
+def _channel_from(channel, ctx):
+    if channel is not None:
+        return channel
+    if ctx is None:
+        return None
+    message = getattr(ctx, "message", None)
+    found = getattr(message, "channel", None) if message is not None else None
+    if found is not None:
+        return found
+    return getattr(ctx, "channel", None)
+
+
+async def announce_tool_use(channel=None, name: str = "", *, ctx=None) -> bool:
+    """Send "Eche used *tool*!" as the first step of a tool call.
+
+    Exactly once per invocation (same ctx + tool name). A Discord send
+    failure is logged without secrets and never raises, so the tool still
+    runs. The line is the registered tool name only.
+    """
+    try:
+        label = (name or "").strip() or "a tool"
+        seen = _announced_names(ctx)
+        if seen is not None:
+            if label in seen:
+                return True
+            seen.add(label)
+        if ctx is not None:
+            try:
+                ctx._tool_use_announced = True
+            except Exception:
+                pass
+        target = _channel_from(channel, ctx)
+        return await announce_tool(target, name)
+    except Exception as exc:
+        try:
+            from core.debuglog import dprint
+
+            dprint(f"[announce] tool use send failed: {type(exc).__name__}")
+        except Exception:
+            pass
+        return False
+
+
 def _log(channel, outcome: str, kind: str, tool: str, **extra) -> None:
     try:
         from core.audit import safe_activity

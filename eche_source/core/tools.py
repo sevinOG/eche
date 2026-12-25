@@ -55,7 +55,7 @@ class ToolResult:
     detail: str = ""
     # When set, chat gets a model reply written from `text`, not `text` itself.
     for_model: bool = False
-    # When set, the channel gets nothing. The tool already posted, including its announcement.
+    # When set, the channel gets nothing. The tool already posted its result.
     quiet: bool = False
     # Audit outcome for the tool event (success, refusal, error). Empty means success.
     outcome: str = ""
@@ -65,7 +65,7 @@ class ToolResult:
     # The tool declined before doing anything (no request in the message).
     # It counts as not run, so the model's own chat reply is used instead.
     declined: bool = False
-    # The tool already posted its own "Eche used" line.
+    # Kept for older callers. execute() posts the usage line at the start.
     announced: bool = False
     # Posted under the chat reply written from `text` (web search: the Google
     # search links for the queries that ran).
@@ -271,6 +271,14 @@ async def execute(name: str, arguments: dict | None, ctx: ToolContext) -> ToolRe
         if not allowed:
             _audit_tool(tool.name, "refusal", ctx)
             return ToolResult(name=tool.name, ran=False)
+
+    # Usage line first, before the handler. A failed send never stops the tool.
+    try:
+        from core.announce import announce_tool_use
+
+        await announce_tool_use(ctx=ctx, name=tool.name)
+    except Exception as e:
+        dprint(f"[tools] usage announce failed: {type(e).__name__}")
 
     try:
         result = await tool.handler(ctx, arguments or {})

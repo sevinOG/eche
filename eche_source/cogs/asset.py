@@ -70,6 +70,12 @@ class Asset(commands.Cog):
             return
         mode = gate["mode"]
         try:
+            # Usage line first. Safety checks still run and can still block;
+            # the line names only the tool.
+            from core.announce import announce_tool_use
+            from core.tools_asset import retry_notifier
+
+            await announce_tool_use(channel, "asset")
             # Replying to a picture or video edits it; the command text is
             # the instruction. A reply without media makes a new asset.
             from core.asset_source import source_from_reply
@@ -77,9 +83,6 @@ class Asset(commands.Cog):
             source = await source_from_reply(getattr(ctx, "message", None))
             audit_request(prompt=prompt, kind="", source="?asset", has_media=source is not None, ids=ids)
             plan = plan_asset(prompt, asset_mode=mode, source=source)
-            from core.tools_asset import announce_start, retry_notifier
-
-            await announce_start(channel, getattr(plan, "mode", ""))
             result = await run_asset(
                 plan,
                 api_key(),
