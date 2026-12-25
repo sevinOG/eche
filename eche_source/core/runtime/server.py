@@ -246,6 +246,13 @@ class ServerManager:
 
     def live(self, alias: str) -> ManagedServer | None:
         server = self._servers.get(alias)
+        if server is None:
+            # Aliases are unique ignoring case (core.runtime.gguf.discover).
+            want = str(alias or "").strip().lower()
+            for key, cand in self._servers.items():
+                if str(key).strip().lower() == want:
+                    server = cand
+                    break
         if server is None or server.stopped:
             return None
         proc = server.proc

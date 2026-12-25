@@ -210,7 +210,125 @@ def _auth_headers() -> dict:
 _EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 
 
-def _wire_body(payload: dict, *, model: str = "") -> dict:
+
+# The Qwen4 chat template (atomic_qwen4) accepts only these effort names and
+# raises "Jinja Exception: Unexpected reasoning effort none" for "none".
+_QWEN_EFFORTS = ("xhigh", "high", "low", "off")
+# Names that mean "do not think".
+_OFF_WORDS = frozenset({"", "none", "off", "false", "0", "no", "null"})
+# Effort names llama.cpp probes, plus "off".
+_KNOWN_EFFORTS = _EFFORTS | {"off"}
+
+
+def _fit_template_effort(kwargs: dict, levels=None) -> None:
+    """Rewrite chat_template_kwargs["reasoning_effort"] so the template accepts it.
+
+    ``levels`` is the template's reasoning_effort_levels from GET /props, or
+    None when unknown.
+
+    Reasoning off ("none", blank, "off"):
+    - template lists "none" (Inkling): send "none".
+    - otherwise: send "off" (Qwen4 accepts it when enable_thinking is false
+      or absent). If that template rejects "off", the retry sends "none".
+    Reasoning on: keep a name the template lists; otherwise use "low" when
+    that is listed or the levels are unknown, else "high" or the first listed
+    level that is not an off word.
+    """
+    if not isinstance(kwargs, dict):
+        return
+    known = None
+    if isinstance(levels, (list, tuple, set, frozenset)):
+        known = {str(x).strip().lower() for x in levels if str(x).strip()}
+        if not known:
+            known = None
+    thinking = kwargs.get("enable_thinking")
+    has_effort = "reasoning_effort" in kwargs
+    raw = kwargs.get("reasoning_effort")
+    effort = raw.strip().lower() if isinstance(raw, str) else ("" if raw is None else str(raw).strip().lower())
+
+    if thinking is False or (has_effort and effort in _OFF_WORDS):
+        if thinking is True and effort in _OFF_WORDS:
+            # enable_thinking=true with effort off is a conflict on Qwen4.
+            kwargs["reasoning_effort"] = _on_effort("low", known)
+            return
+        if known is not None and "none" in known:
+            # Inkling: "none" is its off switch, and a missing effort means heavy thinking.
+            kwargs["reasoning_effort"] = "none"
+            return
+        if known is None and thinking is False and not has_effort:
+            # Only enable_thinking=false was asked for; leave it alone.
+            return
+        # Qwen4 rejects "none". "off" is valid with enable_thinking false or absent.
+        kwargs["reasoning_effort"] = "off"
+        return
+
+    if not has_effort:
+        return
+    if effort not in _KNOWN_EFFORTS or (known is not None and effort not in known):
+        kwargs["reasoning_effort"] = _on_effort(effort, known)
+    elif effort != raw:
+        kwargs["reasoning_effort"] = effort
+
+
+def _on_effort(wanted: str, known) -> str:
+    if known is None:
+        return wanted if wanted in _QWEN_EFFORTS and wanted != "off" else "low"
+    if wanted in known and wanted not in _OFF_WORDS:
+        return wanted
+    for name in ("low", "high", "medium", "xhigh"):
+        if name in known:
+            return name
+    for name in sorted(known):
+        if name not in _OFF_WORDS:
+            return name
+    return "low"
+
+
+_LEVELS: dict[str, tuple[float, list | None]] = {}
+_LEVELS_LOCK = threading.Lock()
+_LEVELS_TTL = 300.0
+
+
+def clear_template_levels_cache() -> None:
+    with _LEVELS_LOCK:
+        _LEVELS.clear()
+
+
+def _template_levels(session, url: str, headers: dict):
+    """reasoning_effort_levels of the loaded template from GET /props, or None.
+
+    Cached per server URL. Never raises: unknown levels fall back to "off".
+    """
+    getter = getattr(session, "get", None)
+    if getter is None:
+        return None
+    try:
+        props = _props_url(url)
+    except Exception:
+        return None
+    now = time.monotonic()
+    with _LEVELS_LOCK:
+        hit = _LEVELS.get(props)
+        if hit is not None and (now - hit[0]) < _LEVELS_TTL:
+            return hit[1]
+    levels = None
+    try:
+        response = getter(props, headers=headers, timeout=2, allow_redirects=False)
+        if int(getattr(response, "status_code", 0) or 0) == 200:
+            data = response.json()
+            caps = data.get("chat_template_caps") if isinstance(data, dict) else None
+            if isinstance(caps, dict) and isinstance(caps.get("reasoning_effort_levels"), list):
+                levels = [str(x) for x in caps["reasoning_effort_levels"]]
+    except Exception:
+        levels = None
+    with _LEVELS_LOCK:
+        if len(_LEVELS) >= 32:
+            _LEVELS.clear()
+        _LEVELS[props] = (now, levels)
+    return levels
+
+
+def _wire_body(payload: dict, *, model: str = "", levels=None) -> dict:
     body = {
         key: value
         for key, value in (payload or {}).items()
@@ -225,6 +343,7 @@ def _wire_body(payload: dict, *, model: str = "") -> dict:
     kwargs = dict(kwargs) if isinstance(kwargs, dict) else {}
     if "reasoning_effort" not in kwargs and isinstance(effort, str) and effort.strip().lower() in _EFFORTS:
         kwargs["reasoning_effort"] = effort.strip().lower()
+    _fit_template_effort(kwargs, levels)
     if kwargs:
         body["chat_template_kwargs"] = kwargs
     if isinstance(body.get("messages"), list):
@@ -334,13 +453,17 @@ def _choose_template_effort_mode(wire: dict, error_text: str) -> str | None:
     # When enable_thinking is already present (e.g. Qwen4), dropping
     # reasoning_effort lets enable_thinking control thinking cleanly without
     # conflicting with templates that reject "none" or disagree on effort names.
+    sent = str(kwargs.get("reasoning_effort") or "").strip().lower()
+    if sent == "off" and "unknown reasoning_effort" in (error_text or "").lower():
+        # Inkling rejects "off" and ignores enable_thinking; "none" is its off switch.
+        return "none"
     if "enable_thinking" in kwargs:
         return "drop"
-    if (
-        str(kwargs.get("reasoning_effort") or "").strip().lower() == "none"
-        and re.search(r"\boff\b", (error_text or "").lower())
-    ):
+    if sent == "none" and re.search(r"\boff\b", (error_text or "").lower()):
         return "off"
+    if sent == "off":
+        # A template that rejects "off" (Inkling) takes "none" as its off switch.
+        return "none"
     return "drop"
 
 
@@ -352,6 +475,8 @@ def _apply_template_effort_mode(wire: dict, mode: str) -> dict:
     new_kwargs = dict(kwargs)
     if mode == "off" and str(new_kwargs.get("reasoning_effort") or "").strip().lower() == "none":
         new_kwargs["reasoning_effort"] = "off"
+    elif mode == "none":
+        new_kwargs["reasoning_effort"] = "none"
     elif mode == "drop":
         new_kwargs.pop("reasoning_effort", None)
     if new_kwargs:
@@ -371,7 +496,7 @@ def _post_chat_sync(
     timeout: float,
     secrets=(),
 ) -> dict:
-    wire = _wire_body(payload, model=model)
+    wire = _wire_body(payload, model=model, levels=_template_levels(session, url, headers))
     cache_key = f"{url}|{model or wire.get('model') or ''}"
     with _TEMPLATE_EFFORT_LOCK:
         cached_mode = _TEMPLATE_EFFORT_MODE.get(cache_key)
