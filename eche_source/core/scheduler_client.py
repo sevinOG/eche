@@ -397,6 +397,34 @@ def handle_clear_idle_weights(reason: str = "", deadline_s: float | None = None,
                 retry_after_s=retry,
             )
 
+    # Keep the chat model resident between messages. A clear request that
+    # arrives while this process used its model recently (within the idle
+    # unload window) is deferred, unless the waiting job already waited out
+    # the fair-wait time: that is real GPU contention.
+    try:
+        from core import gpu_share
+
+        idle_limit = float(gpu_share.idle_unload_s())
+        since_use = float(gpu_share.idle_for())
+        fair = float(gpu_share.fair_wait_s())
+    except Exception:
+        idle_limit, since_use, fair = 0.0, 0.0, 30.0
+    waited = 0.0
+    try:
+        if cmd.get("wait_s") is not None:
+            waited = float(cmd.get("wait_s") or 0)
+    except (TypeError, ValueError):
+        waited = 0.0
+    if idle_limit > 0 and 0.0 < since_use < idle_limit and waited < fair:
+        retry = max(0.1, min(idle_limit - since_use, max(0.1, fair - waited)))
+        dprint("[scheduler] clear_idle_weights deferred: model was used recently and no job waited out the fair wait")
+        return clear_idle_weights_ack_request(
+            status="deferred",
+            freed_vram_bytes=0,
+            detail="The model was used recently; it stays loaded unless another job waits for the GPU.",
+            retry_after_s=retry,
+        )
+
     stopped_any = False
     why = str(reason or (command or {}).get("reason") or "clear_idle_weights")
     failed = False

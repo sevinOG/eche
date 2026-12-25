@@ -326,21 +326,21 @@ def test_hard_ceiling_yields_queue_timeout_and_user_stop_cancels():
 
 
 def test_wait_notice_posts_edits_and_clears_on_start():
+    """Hourglass-only: a queue wait posts no channel message."""
     channel = FakeChannel()
     message = FakeMessage(channel)
 
     async def main():
         with bind_message(message):
             async with notices.watching() as notice:
-                notice.edit_every = 0.0
                 await notice.update(position=2, eta_s=40)
-                assert channel.sent and "#2 in queue" in channel.sent[0].content
+                assert notice.real_wait
                 await notice.update(position=1, eta_s=10)
-                assert channel.sent[0].edits
                 await notice.clear()
-                assert channel.sent[0].deleted is True
+                assert not notice.waiting
 
     run(main())
+    assert channel.sent == []
 
 
 def test_wait_timer_uses_echoed_channel_hint():
@@ -350,8 +350,6 @@ def test_wait_timer_uses_echoed_channel_hint():
     async def main():
         with bind_hosted(discord_channel_id=555, discord_message_id=9, bot=bot):
             async with notices.watching() as notice:
-                notice.edit_every = 0.0
-                notice.grace_s = 0.0
                 notices.note_wait_timer({
                     "job_id": "job_1",
                     "position": 3,
@@ -365,8 +363,8 @@ def test_wait_timer_uses_echoed_channel_hint():
                     },
                 })
                 await asyncio.sleep(0.05)
-                assert channel.sent
-                assert "#3 in queue" in channel.sent[0].content
+                assert notice.real_wait
+                assert channel.sent == []
 
     run(main())
 
@@ -546,8 +544,7 @@ def test_broker_queues_on_202_and_wait_timer_echoes_channel_hint(monkeypatch):
     validate(posts[0][2], "JobSubmitRequest")
     assert posts[0][2]["channel_hint"]["channel_id"] == "555"
     assert any(e.get("event") == "job.wait_timer" for e in seen)
-    assert channel.sent
-    assert "position" in channel.sent[0].content or "Waiting" in channel.sent[0].content
+    assert channel.sent == []  # hourglass-only: no wait message
 
 
 def test_scheduler_client_schedule_maps_origin_to_channel_hint():

@@ -26,7 +26,7 @@ import contextlib
 import contextvars
 
 EMOJI = "\u23f3"  # hourglass
-DELAY_S = 1.5
+DELAY_S = 2.5  # a real wait must last this long before the hourglass shows
 _REMOVE_TIMEOUT_S = 5.0
 _REMOVE_RETRY_S = 1.0
 # message id -> how many live clocks are showing on it.
@@ -61,6 +61,7 @@ class WaitClock:
         # The hourglass only shows for a real wait: queued behind other work,
         # or the model actually loading. A slow reply on a loaded model gets none.
         self.real_wait = False
+        self.wait_over = False
         self._loop = None
 
     def start(self) -> None:
@@ -72,11 +73,14 @@ class WaitClock:
 
     def allow(self) -> None:
         """A real wait began: start the delay, then react if still waiting."""
-        if self.real_wait:
-            return
         self.real_wait = True
-        if self.started or self.closed or self._posting or self._timer is not None:
+        self.wait_over = False
+        if self.started or self.closed or self._posting:
             return
+        if self._timer is not None and not self._timer.done():
+            return
+        if self.added:
+            return  # already showing on this message
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -88,7 +92,7 @@ class WaitClock:
             await asyncio.sleep(self.delay)
         except asyncio.CancelledError:
             return
-        if self.started or self.closed or self._posting:
+        if self.started or self.closed or self._posting or self.wait_over:
             return
         self._adding = True
         await self._add()
@@ -290,6 +294,19 @@ def on_start(fn):
                 pass
 
     return wrapped
+
+
+def real_wait_ended() -> None:
+    """The real wait is over (model call started). An hourglass not yet added is
+    not added; one already showing stays until the reply is posted or the turn ends."""
+    clock = _current.get()
+    if clock is None:
+        return
+    clock.wait_over = True
+    timer = clock._timer
+    if timer is not None and not timer.done() and not clock._adding:
+        timer.cancel()
+    clock._timer = None
 
 
 def real_wait_began() -> None:

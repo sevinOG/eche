@@ -1,62 +1,30 @@
 # core/wait_notice.py
-"""A short wait notice in the originating text channel while a job is queued.
+"""Tracks real waits for one Discord turn. Posts no message.
 
-The clock reaction (core.wait_clock) stays. Protocol v1 ``job.wait_timer``
-events echo ``channel_hint``; this module uses that hint to post and edit
-(rate-limited) position and ETA in the right channel. Standalone uses
-``message.channel``. Hosted turns use the originating Discord channel id.
-The notice is deleted when the run starts, or when the turn ends.
+The only wait signal is the hourglass reaction on the user's message
+(core.wait_clock). A real wait is: the job waiting behind other work or for
+the GPU (queue, GPU lock, GPU share, no room), or the model actually loading.
+A job that starts right away with the model already loaded is not a wait.
+
+Protocol v1 ``job.wait_timer`` events echo ``channel_hint``; it is used only to
+find the turn. Nothing here sends, edits, or deletes a Discord message.
 """
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
-import time
+import contextvars
 
-EDIT_EVERY_S = 5.0
-_POST_TIMEOUT_S = 5.0
-# Only post the notice when the wait has lasted this long. A job that starts
-# right away (model already loaded) never shows it.
+# The hourglass appears only once a real wait has lasted this long.
 GRACE_S = 2.5
-DISMISS_DENIED = "Only the person who asked, or the bot owner, can dismiss this."
 
-_notices: dict[str, "WaitNotice"] = {}
+_notices: dict[str, "TurnNotices"] = {}
 _bot = None
 
 
 def set_bot(bot) -> None:
     global _bot
     _bot = bot
-
-
-def _dprint(text: str) -> None:
-    try:
-        from core.debuglog import dprint
-
-        dprint(text)
-    except Exception:
-        pass
-
-
-def notice_text(*, position: int, eta_s: float | int | None) -> str:
-    pos = max(1, int(position or 1))
-    if eta_s is None:
-        eta = ""
-    else:
-        try:
-            seconds = max(0, int(round(float(eta_s))))
-        except (TypeError, ValueError):
-            seconds = 0
-        if seconds <= 0:
-            eta = ""
-        elif seconds < 60:
-            eta = f", about {seconds}s"
-        else:
-            eta = f", about {max(1, seconds // 60)} min"
-    if pos <= 1:
-        return f"Waiting for the local model (next in line{eta})."
-    return f"Waiting for the local model (position {pos}{eta})."
 
 
 def _hint_key(hint: dict | None) -> str:
@@ -86,7 +54,7 @@ def _origin_key() -> str:
 
 
 def resolve_channel(hint: dict | None = None):
-    """The Discord channel named by ``channel_hint``, else the turn origin."""
+    """The Discord channel named by ``channel_hint``, else the turn origin. Kept for callers."""
     from core.turn_origin import current
 
     origin = current()
@@ -125,302 +93,89 @@ def resolve_channel(hint: dict | None = None):
         return None
 
 
-def _requester_id():
-    """Discord user id of whoever started this turn, if known."""
-    try:
-        from core.turn_origin import current
-
-        origin = current()
-    except Exception:
-        return None
-    message = getattr(origin, "message", None) if origin is not None else None
-    author = getattr(message, "author", None) if message is not None else None
-    uid = getattr(author, "id", None)
-    try:
-        return int(uid) if uid is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _owner_ids(interaction=None) -> set[int]:
-    ids: set[int] = set()
-    try:
-        from core.admin_tools import configured_owner_ids
-
-        ids.update(int(x) for x in (configured_owner_ids() or []) if x)
-    except Exception:
-        pass
-    client = getattr(interaction, "client", None)
-    for attr in ("owner_id",):
-        value = getattr(client, attr, None)
-        if value:
-            try:
-                ids.add(int(value))
-            except (TypeError, ValueError):
-                pass
-    owners = getattr(client, "owner_ids", None)
-    for value in owners or ():
-        try:
-            ids.add(int(value))
-        except (TypeError, ValueError):
-            pass
-    return ids
-
-
-def make_dismiss_view(notice: "WaitNotice"):
-    """A Dismiss button. Only the requester (or the bot owner) may use it."""
-    try:
-        import discord
-    except Exception:
-        return None
-
-    class DismissView(discord.ui.View):
-        def __init__(self):
-            super().__init__(timeout=None)
-            self.notice = notice
-
-        @discord.ui.button(label="Dismiss", style=discord.ButtonStyle.secondary)
-        async def dismiss(self, interaction: discord.Interaction, button: discord.ui.Button):
-            uid = getattr(getattr(interaction, "user", None), "id", None)
-            try:
-                uid = int(uid) if uid is not None else None
-            except (TypeError, ValueError):
-                uid = None
-            requester = self.notice.requester_id
-            allowed = uid is not None and (
-                (requester is not None and uid == requester) or uid in _owner_ids(interaction)
-            )
-            if not allowed:
-                try:
-                    await interaction.response.send_message(DISMISS_DENIED, ephemeral=True)
-                except Exception as exc:
-                    _dprint(f"[wait-notice] dismiss deny failed: {type(exc).__name__}")
-                return
-            await self.notice.dismiss()
-            try:
-                if not interaction.response.is_done():
-                    await interaction.response.defer()
-            except Exception:
-                pass
-
-    try:
-        return DismissView()
-    except Exception as exc:
-        _dprint(f"[wait-notice] view failed: {type(exc).__name__}")
-        return None
-
-
-class _Target:
-    """The originating text channel."""
-
-    def __init__(self, hint: dict | None):
-        self.hint = hint
-
-    async def send(self, text: str, view):
-        channel = resolve_channel(self.hint)
-        send = getattr(channel, "send", None) if channel is not None else None
-        if send is None:
-            return None
-        if view is not None:
-            try:
-                return await asyncio.wait_for(send(text, view=view), _POST_TIMEOUT_S)
-            except TypeError:
-                pass
-        return await asyncio.wait_for(send(text), _POST_TIMEOUT_S)
-
-
-class NoticeSlot:
-    """One notice (GPU queue or model loading) for one turn. Posted at most once."""
-
-    def __init__(self, turn: "TurnNotices", kind: str):
-        self.turn = turn
-        self.kind = kind
-        self.posted = None
-        self.posted_once = False
-        self.dismissed = False
-        self.active = False
-        self.text = ""
-        self.last_text = ""
-        self.last_edit = 0.0
-        self.grace_task: asyncio.Task | None = None
-        self.lock = asyncio.Lock()
-
-    @property
-    def requester_id(self):
-        return self.turn.requester_id
-
-    def arm(self, text: str) -> None:
-        self.text = text
-        if self.turn.closed or self.dismissed or self.posted_once:
-            if self.posted is not None and not self.turn.closed:
-                self._schedule_edit()
-            return
-        self.active = True
-        self.turn.real_wait = True
-        _tell_clock()
-        if self.grace_task is not None and not self.grace_task.done():
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        self.grace_task = loop.create_task(self._after_grace())
-
-    def _schedule_edit(self) -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        self.turn.work.append(loop.create_task(self.edit_now()))
-
-    async def _after_grace(self) -> None:
-        try:
-            await asyncio.sleep(max(0.0, float(self.turn.grace_s)))
-        except asyncio.CancelledError:
-            return
-        if self.turn.closed or self.dismissed or not self.active or self.posted_once:
-            return
-        await self.post_now()
-
-    def cancel_grace(self) -> None:
-        task = self.grace_task
-        self.grace_task = None
-        if task is not None and not task.done():
-            task.cancel()
-
-    async def post_now(self) -> None:
-        async with self.lock:
-            if self.turn.closed or self.dismissed or self.posted_once or self.posted is not None:
-                return
-            if not self.active:
-                return
-            view = make_dismiss_view(self)
-            self.posted_once = True  # even if the send fails, never try twice in a loop
-            try:
-                self.posted = await self.turn.target.send(self.text, view)
-            except Exception as exc:
-                _dprint(f"[wait-notice] post failed: {type(exc).__name__}")
-                self.posted = None
-                return
-            self.last_text = self.text
-            self.last_edit = time.monotonic()
-            if self.turn.closed or not self.active:
-                posted, self.posted = self.posted, None
-                await _take_down(posted)
-
-    async def edit_now(self) -> None:
-        async with self.lock:
-            if self.posted is None or self.text == self.last_text:
-                return
-            now = time.monotonic()
-            if self.turn.edit_every and (now - self.last_edit) < self.turn.edit_every:
-                return
-            edit = getattr(self.posted, "edit", None)
-            if edit is None:
-                return
-            try:
-                await asyncio.wait_for(edit(content=self.text), _POST_TIMEOUT_S)
-            except Exception as exc:
-                _dprint(f"[wait-notice] edit failed: {type(exc).__name__}")
-                return
-            self.last_text = self.text
-            self.last_edit = time.monotonic()
-
-    async def take_down(self) -> None:
-        self.active = False
-        self.cancel_grace()
-        async with self.lock:
-            posted, self.posted = self.posted, None
-        await _take_down(posted)
-
-    async def dismiss(self) -> None:
-        self.dismissed = True
-        await self.take_down()
-
-
-async def _take_down(posted) -> None:
-    if posted is None:
-        return
-    delete = getattr(posted, "delete", None)
-    if delete is None:
-        edit = getattr(posted, "edit", None)
-        if edit is not None:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(edit(content="Starting now."), _POST_TIMEOUT_S)
-        return
-    try:
-        await asyncio.wait_for(delete(), _POST_TIMEOUT_S)
-    except Exception as exc:
-        _dprint(f"[wait-notice] delete failed: {type(exc).__name__}")
-
-
-def gpu_text(position: int) -> str:
-    pos = max(1, int(position or 1))
-    return f"Waiting for GPU (#{pos} in queue)."
-
-
-def loading_text() -> str:
-    return "Loading model..."
-
-
 class TurnNotices:
-    """Both notices for one Discord turn."""
+    """Real-wait state for one Discord turn. Never posts a message."""
 
-    def __init__(self, *, hint: dict | None = None, edit_every: float = EDIT_EVERY_S):
+    def __init__(self, *, hint: dict | None = None, edit_every: float = 0.0):
         self.hint = dict(hint) if isinstance(hint, dict) else None
-        self.edit_every = max(0.0, float(edit_every))
-        self.grace_s = GRACE_S
-        self.requester_id = _requester_id()
-        self.target = _Target(self.hint)
-        self.gpu = NoticeSlot(self, "gpu")
-        self.loading = NoticeSlot(self, "loading")
         self.closed = False
         self.suppressed = False  # a model call is running right now
-        self.real_wait = False
-        self.work: list[asyncio.Task] = []
+        self.real_wait = False  # a real wait began at some point in this turn
+        self.waiting = False  # a real wait is going on right now
+        self.kinds: set[str] = set()
 
-    # Back-compat for older callers/tests that treated the turn as one notice.
     @property
     def posted(self):
-        return self.gpu.posted or self.loading.posted
+        return None  # nothing is ever posted
 
     @property
     def started(self):
         return self.suppressed
 
+    def begin(self, kind: str) -> None:
+        if self.closed or self.suppressed:
+            return
+        self.real_wait = True
+        self.waiting = True
+        self.kinds.add(kind)
+        _tell_clock_began()
+
+    def end(self) -> None:
+        """The wait is over (the model call started, the reply went out, or the turn ended)."""
+        if self.waiting:
+            self.waiting = False
+            _tell_clock_ended()
+
     async def update(self, *, position: int, eta_s=None, channel_hint=None) -> None:
-        """Direct update of the GPU notice (posts now, no grace)."""
         if isinstance(channel_hint, dict):
             self.hint = dict(channel_hint)
-            self.target.hint = self.hint
-        self.gpu.text = gpu_text(position)
-        self.gpu.active = True
-        if self.gpu.posted is None:
-            await self.gpu.post_now()
-        else:
-            await self.gpu.edit_now()
+        try:
+            pos = int(position or 1)
+        except (TypeError, ValueError):
+            pos = 1
+        if pos > 1:
+            self.begin("gpu")
 
     async def clear(self) -> None:
-        await self.end_waits()
+        self.end()
 
     async def end_waits(self) -> None:
-        """The model call started: both notices come down."""
         self.suppressed = True
-        me = asyncio.current_task()
-        pending = [t for t in self.work if not t.done() and t is not me]
-        if pending:
-            await asyncio.wait(pending, timeout=_POST_TIMEOUT_S)
-        await self.gpu.take_down()
-        await self.loading.take_down()
+        self.end()
 
     async def close(self) -> None:
         self.closed = True
-        await self.end_waits()
+        self.end()
 
 
 WaitNotice = TurnNotices  # old name
 
 _current_notice: TurnNotices | None = None
+# The turn notice of the task that enqueued a job. The queue worker runs in its
+# own task, whose context was copied when the worker started (possibly during an
+# earlier turn), so channel lookups can land on the wrong turn. Each job carries
+# its own turn notice instead (see local_queue).
+_turn_notice: contextvars.ContextVar["TurnNotices | None"] = contextvars.ContextVar(
+    "eche_turn_notice", default=None
+)
+_job_notice: contextvars.ContextVar["TurnNotices | None"] = contextvars.ContextVar(
+    "eche_job_notice", default=None
+)
+
+
+def turn_notice():
+    """The notice of the turn running in this task (captured when a job is enqueued)."""
+    return _turn_notice.get()
+
+
+@contextlib.contextmanager
+def use_notice(notice):
+    """Route notes made in this block (the queue worker) to ``notice``."""
+    token = _job_notice.set(notice)
+    try:
+        yield
+    finally:
+        _job_notice.reset(token)
 
 
 def current() -> TurnNotices | None:
@@ -428,12 +183,12 @@ def current() -> TurnNotices | None:
 
 
 def real_wait_active() -> bool:
-    """True once this turn really waited (queued behind other work, or a model load)."""
+    """True while this turn is really waiting (queued behind other work, GPU held, or model loading)."""
     notice = _lookup(None)
-    return bool(notice is not None and notice.real_wait and not notice.closed)
+    return bool(notice is not None and notice.waiting and not notice.closed)
 
 
-def _tell_clock() -> None:
+def _tell_clock_began() -> None:
     try:
         from core.wait_clock import real_wait_began
 
@@ -442,11 +197,22 @@ def _tell_clock() -> None:
         pass
 
 
-async def _notice_clear(notice: TurnNotices) -> None:
-    await notice.end_waits()
+def _tell_clock_ended() -> None:
+    try:
+        from core.wait_clock import real_wait_ended
+
+        real_wait_ended()
+    except Exception:
+        pass
 
 
 def _lookup(channel_hint):
+    bound = _job_notice.get()
+    if bound is not None:
+        return bound
+    own = _turn_notice.get()
+    if own is not None and not channel_hint:
+        return own
     notice = None
     key = _hint_key(channel_hint) or _origin_key()
     if key:
@@ -457,19 +223,21 @@ def _lookup(channel_hint):
 
 
 def note_queued(*, position: int, eta_s=None, channel_hint=None, behind: bool | None = None) -> None:
-    """The job is waiting in the GPU queue. Only a job behind other work shows "Waiting for GPU"."""
+    """The job is waiting in the GPU queue. Only a job behind other work counts."""
     notice = _lookup(channel_hint)
     if notice is None:
         return
     if isinstance(channel_hint, dict):
         notice.hint = dict(channel_hint)
-        notice.target.hint = notice.hint
-    pos = max(1, int(position or 1))
+    try:
+        pos = max(1, int(position or 1))
+    except (TypeError, ValueError):
+        pos = 1
     if behind is None:
         behind = pos > 1
     if not behind:
         return
-    notice.gpu.arm(gpu_text(pos))
+    notice.begin("gpu")
 
 
 def note_wait_timer(data: dict) -> None:
@@ -490,13 +258,7 @@ def note_loading(*, channel_hint=None) -> None:
     notice = _lookup(channel_hint)
     if notice is None:
         return
-    # Queue wait is over once loading starts.
-    if notice.gpu.active or notice.gpu.posted is not None:
-        try:
-            notice.work.append(asyncio.get_running_loop().create_task(notice.gpu.take_down()))
-        except RuntimeError:
-            pass
-    notice.loading.arm(loading_text())
+    notice.begin("loading")
 
 
 def note_gpu_wait(*, position: int = 1, channel_hint=None) -> None:
@@ -509,8 +271,7 @@ def note_model_call_started() -> None:
 
 
 def note_model_call_finished() -> None:
-    """That call is over. A later real wait in the same turn may show again,
-    but a notice already shown once is not shown again."""
+    """That call is over. A later real wait in the same turn may count again."""
     notice = _lookup(None)
     if notice is not None and not notice.closed:
         notice.suppressed = False
@@ -520,29 +281,21 @@ def note_started(*, channel_hint=None) -> None:
     notice = _lookup(channel_hint)
     if notice is None:
         return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    notice.work.append(loop.create_task(_notice_clear(notice)))
+    notice.suppressed = True
+    notice.end()
 
 
 async def reply_sent() -> None:
-    """Eche's response is out (or failed): delete both notices for this request.
-
-    Safe when a notice was already dismissed or deleted (NotFound is ignored)."""
+    """Eche's response is out (or failed): the wait is over. Nothing to delete."""
     notice = _lookup(None)
     if notice is None:
         return
-    try:
-        await notice.end_waits()
-    except Exception as exc:
-        _dprint(f"[wait-notice] cleanup failed: {type(exc).__name__}")
+    notice.end()
 
 
 @contextlib.asynccontextmanager
 async def watching(*, hint: dict | None = None):
-    """Show wait notices for this turn. Always cleared when the block ends."""
+    """Track real waits for this turn."""
     global _current_notice
     from core.turn_origin import current_channel_hint
 
@@ -550,6 +303,7 @@ async def watching(*, hint: dict | None = None):
     notice = TurnNotices(hint=bound)
     previous = _current_notice
     _current_notice = notice
+    token = _turn_notice.set(notice)
     key = _hint_key(bound) or _origin_key()
     previous_keyed = _notices.get(key) if key else None
     if key:
@@ -557,6 +311,7 @@ async def watching(*, hint: dict | None = None):
     try:
         yield notice
     finally:
+        _turn_notice.reset(token)
         _current_notice = previous
         if key:
             if previous_keyed is None:

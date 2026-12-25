@@ -332,6 +332,7 @@ class _Job:
     server_marked: bool = False
     share_asked: set = field(default_factory=set)
     share_waited: float = 0.0   # seconds spent waiting on another app; added to the prepare limit
+    turn_notice: object = None  # core.wait_notice turn this job belongs to
     ollama_asked: dict = field(default_factory=dict)   # foreign idle Ollama model -> bytes, asked to unload
     share_write_failed: bool = False  # a request to another app could not be written
 
@@ -597,6 +598,12 @@ class LocalQueue:
             resident_key=str(resident_key) if resident_key else None, priority=priority, chat=chat,
         )
         job.future = loop.create_future()
+        try:
+            from core.wait_notice import turn_notice
+
+            job.turn_notice = turn_notice()
+        except Exception:
+            job.turn_notice = None
         self._queue.append(job)
         if self._worker is None or self._worker.done():
             self._worker = loop.create_task(self._work(), name="eche-local-queue")
@@ -809,10 +816,13 @@ class LocalQueue:
             self._emit_scheduler(job, "started")
             self._emit()
             try:
-                if _host_owned():
-                    await self._run_host(job)
-                else:
-                    await self._run_locked(job)
+                from core.wait_notice import use_notice
+
+                with use_notice(getattr(job, "turn_notice", None)):
+                    if _host_owned():
+                        await self._run_host(job)
+                    else:
+                        await self._run_locked(job)
             except asyncio.CancelledError:
                 if job.future is not None and not job.future.done():
                     _settle(job, ("timeout", None))

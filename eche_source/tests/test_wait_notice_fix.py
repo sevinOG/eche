@@ -1,5 +1,8 @@
-"""Wait-notice fixes: once per request, only on a real wait, split GPU/loading
-notices, requester-only Dismiss, hourglass reaction, cleanup after the reply.
+"""Hourglass-only wait signal: Eche posts no wait message at all (no "Loading
+model...", no "Waiting for GPU (#N in queue)", no Dismiss button). The only
+signal is the hourglass reaction, added only when a real wait (queued behind
+other work, GPU held elsewhere, or the model loading) has lasted 2.5 s, and
+removed when the reply posts or the turn ends.
 Fakes only: no Discord, no llama-server, no network."""
 
 from __future__ import annotations
@@ -7,41 +10,17 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
-import discord
 import pytest
 
 from core import wait_clock as W
 from core import wait_notice as notices
-from core.turn_origin import bind_message
+from core.turn_origin import bind_message, bind_hosted
 from tests.test_local_queue import FakeOllama, job, make_queue
 from tests.test_local_queue_llamacpp import World, _ok
-
-REQUESTER = 111
-OTHER = 222
-OWNER = 333
 
 
 def run(coro):
     return asyncio.run(coro)
-
-
-class Sent:
-    def __init__(self, text, view):
-        self.content = text
-        self.view = view
-        self.edits = []
-        self.deleted = False
-        self.delete_calls = 0
-
-    async def edit(self, content=None, **_kw):
-        self.content = content
-        self.edits.append(content)
-
-    async def delete(self):
-        self.delete_calls += 1
-        if self.deleted:
-            raise discord.NotFound.__new__(discord.NotFound)
-        self.deleted = True
 
 
 class Channel:
@@ -50,17 +29,16 @@ class Channel:
         self.sent = []
 
     async def send(self, text, **kw):
-        msg = Sent(text, kw.get("view"))
-        self.sent.append(msg)
-        return msg
+        self.sent.append(text)
+        return SimpleNamespace(content=text)
 
 
 class Message:
-    def __init__(self, channel, author=REQUESTER):
+    def __init__(self, channel):
         self.channel = channel
         self.id = 9
         self.guild = None
-        self.author = SimpleNamespace(id=author)
+        self.author = SimpleNamespace(id=111)
         self.reactions = []
 
     async def add_reaction(self, emoji):
@@ -70,41 +48,22 @@ class Message:
         self.reactions.append(("remove", emoji))
 
 
-class Response:
-    def __init__(self):
-        self.messages = []
-        self._done = False
+def test_no_dismiss_button_or_notice_text_left():
+    import inspect
 
-    def is_done(self):
-        return self._done
-
-    async def send_message(self, text, ephemeral=False):
-        self._done = True
-        self.messages.append((text, ephemeral))
-
-    async def defer(self):
-        self._done = True
+    src = inspect.getsource(notices)
+    for gone in ("Dismiss", "Loading model", "Waiting for GPU", "import discord"):
+        assert gone not in src
 
 
-def interaction(uid):
-    return SimpleNamespace(user=SimpleNamespace(id=uid), response=Response(), client=None)
-
-
-async def press_dismiss(sent, uid):
-    view = sent.view
-    button = view.children[0]
-    inter = interaction(uid)
-    await button.callback(inter)
-    return inter
-
-
-def visible(channel):
-    return [m for m in channel.sent if not m.deleted]
+def test_grace_is_two_and_a_half_seconds():
+    assert W.DELAY_S == 2.5
+    assert notices.GRACE_S == 2.5
 
 
 # --- plain queue (Ollama fakes) -------------------------------------------
 
-def test_loaded_model_idle_queue_shows_no_notice_and_turn_is_not_delayed():
+def test_loaded_model_idle_queue_shows_nothing_and_turn_is_not_delayed():
     fake = FakeOllama(loaded={"m": 4})
     ch = Channel()
     msg = Message(ch)
@@ -113,84 +72,101 @@ def test_loaded_model_idle_queue_shows_no_notice_and_turn_is_not_delayed():
         q = make_queue(fake)
         with bind_message(msg):
             start = asyncio.get_running_loop().time()
-            async with notices.watching() as turn:
-                turn.grace_s = 0.05
+            async with W.watching(msg, delay=0.01, me=object()):
                 order = []
                 for i in range(3):
                     await q.run("m", job(fake, order, "m", str(i)), base="b")
-                    await asyncio.sleep(0.1)
-                assert ch.sent == []
-                assert not turn.real_wait
-            return asyncio.get_running_loop().time() - start
+                    await asyncio.sleep(0.05)
+                assert not notices.current().real_wait
+        return asyncio.get_running_loop().time() - start
 
     elapsed = run(main())
-    assert elapsed < 3.0  # the old clear() waited out a 5 s self-deadlock
+    assert ch.sent == []
+    assert msg.reactions == []
+    assert elapsed < 3.0
 
 
-def test_queued_behind_other_work_posts_gpu_notice_once_with_position():
+def test_queued_behind_other_work_posts_no_message_but_marks_real_wait():
+    """Two Discord turns: the second waits behind the first and is a real wait."""
     fake = FakeOllama(loaded={"m": 4})
+    ch1, ch2 = Channel(), Channel()
+    msg1, msg2 = Message(ch1), Message(ch2)
+    seen = {}
+
+    async def turn_one(gate, order):
+        with bind_message(msg1):
+            async with notices.watching():
+                await fake_q.run("m", job(fake, order, "m", "1", gate), base="b")
+
+    async def turn_two(order):
+        with bind_message(msg2):
+            async with notices.watching() as turn:
+                await fake_q.run("m", job(fake, order, "m", "2"), base="b")
+                seen["real"] = turn.real_wait
+
+    async def main():
+        global fake_q
+        fake_q = make_queue(fake)
+        gate = asyncio.Event()
+        order = []
+        first = asyncio.create_task(turn_one(gate, order))
+        await asyncio.sleep(0.02)
+        second = asyncio.create_task(turn_two(order))
+        await asyncio.sleep(0.3)
+        gate.set()
+        await first
+        await second
+
+    run(main())
+    assert seen["real"]
+    assert ch1.sent == [] and ch2.sent == []
+
+
+def test_queue_position_one_alone_is_not_a_wait():
     ch = Channel()
     msg = Message(ch)
 
     async def main():
-        q = make_queue(fake)
         with bind_message(msg):
             async with notices.watching() as turn:
-                turn.grace_s = 0.05
-                turn.edit_every = 0.0
-                gate = asyncio.Event()
-                order = []
-                first = asyncio.create_task(q.run("m", job(fake, order, "m", "1", gate), base="b"))
-                await asyncio.sleep(0.02)
-                second = asyncio.create_task(q.run("m", job(fake, order, "m", "2"), base="b"))
-                await asyncio.sleep(0.6)  # several queue polls / heartbeats
-                assert len(ch.sent) == 1
-                assert ch.sent[0].content.startswith("Waiting for GPU (#2 in queue)")
+                notices.note_queued(position=1)
+                notices.note_wait_timer({"position": 1})
+                assert not turn.real_wait
+                notices.note_wait_timer({"position": 1, "behind": True})  # GPU held elsewhere
                 assert turn.real_wait
-                gate.set()
-                await first
-                await second
-                await asyncio.sleep(0.05)
-                assert len(ch.sent) == 1
-                assert ch.sent[0].deleted
 
     run(main())
+    assert ch.sent == []
 
 
-def test_position_change_edits_in_place():
-    ch = Channel()
-    msg = Message(ch)
+def test_wait_timer_with_channel_hint_posts_nothing():
+    channel = Channel(cid=555)
+    bot = SimpleNamespace(get_channel=lambda cid: channel if cid == 555 else None)
 
     async def main():
-        with bind_message(msg):
-            async with notices.watching() as turn:
-                turn.edit_every = 0.0
-                notices.note_queued(position=3, behind=True)
-                await asyncio.sleep(0.01)
-                turn.gpu.grace_s = 0
-                await asyncio.sleep(notices.GRACE_S + 0.1)
-                notices.note_queued(position=2, behind=True)
-                await asyncio.sleep(0.05)
-                assert len(ch.sent) == 1
-                assert ch.sent[0].edits and "#2 in queue" in ch.sent[0].content
+        with bind_hosted(discord_channel_id=555, discord_message_id=9, bot=bot):
+            async with notices.watching() as notice:
+                notices.note_wait_timer({"position": 3, "channel_hint": {"channel_id": "555"}})
+                await notice.update(position=2)
+                await asyncio.sleep(0.02)
+                assert notice.real_wait
 
     run(main())
+    assert channel.sent == []
 
 
 # --- llama.cpp residency ----------------------------------------------------
 
-def _llama_turn(world, handle, *, grace=0.05, hold=0.15):
+def _llama_turn(world, handle, *, delay=0.01, hold=0.15):
     ch = Channel()
     msg = Message(ch)
 
     async def main():
         with bind_message(msg):
-            async with W.watching(msg, delay=0.01, me=object()):
-                turn = notices.current()
-                turn.grace_s = grace
+            async with W.watching(msg, delay=delay, me=object()):
                 await world.queue.run("m", _ok, base="b", engine="llamacpp", chat=handle, footprint_bytes=1024)
                 await asyncio.sleep(hold)
-                during = [m.content for m in ch.sent]
+                during = list(ch.sent)
         return ch, msg, during
 
     return run(main())
@@ -206,82 +182,52 @@ def test_llamacpp_already_loaded_including_cpu_moe_spillover_shows_nothing(tmp_p
 
     run(first())
     live = world.manager.live("chat")
-    assert live is not None and not live.loading  # spillover server is resident and serving
+    assert live is not None and not live.loading
     launches = len(world.popen.calls)
-    ch, msg, during = _llama_turn(world, handle)
-    assert len(world.popen.calls) == launches  # no reload
-    assert during == []
-    assert msg.reactions == []
+    for _ in range(3):
+        ch, msg, during = _llama_turn(world, handle)
+        assert during == []
+        assert msg.reactions == []
+    assert len(world.popen.calls) == launches  # no reload between messages
+    assert world.stops == []
 
 
-def test_llamacpp_loading_shows_loading_notice_once(tmp_path):
+def test_llamacpp_loading_marks_real_wait_and_posts_no_message(tmp_path):
     world = World(tmp_path)
     handle = world.handle()
     ch = Channel()
     msg = Message(ch)
-
-    async def slow_ok():
-        await asyncio.sleep(0.0)
-        return "ok"
+    seen = {}
 
     async def main():
         with bind_message(msg):
             async with notices.watching() as turn:
-                turn.grace_s = 0.0
-                # Make the load itself take longer than the grace period.
-                real = world.manager.live
-
-                async def fn():
-                    await asyncio.sleep(0.1)
-                    return "ok"
-
-                await world.queue.run("m", fn, base="b", engine="llamacpp", chat=handle, footprint_bytes=1024)
-                await asyncio.sleep(0.05)
-                return [m.content for m in ch.sent]
-
-    contents = run(main())
-    assert contents == ["Loading model..."]
-
-
-# --- dismiss ----------------------------------------------------------------
-
-def test_dismiss_only_requester_or_owner(monkeypatch):
-    from core import admin_tools
-
-    monkeypatch.setattr(admin_tools, "configured_owner_ids", lambda: [OWNER])
-    ch = Channel()
-    msg = Message(ch)
-
-    async def main():
-        with bind_message(msg):
-            async with notices.watching() as turn:
-                turn.grace_s = 0.0
-                notices.note_queued(position=2, behind=True)
-                await asyncio.sleep(0.05)
-                sent = ch.sent[0]
-                assert sent.view is not None
-                inter = await press_dismiss(sent, OTHER)
-                assert not sent.deleted
-                assert inter.response.messages and inter.response.messages[0][1] is True
-                assert "Only the person who asked" in inter.response.messages[0][0]
-                await press_dismiss(sent, REQUESTER)
-                assert sent.deleted
-                # dismissed: not posted again this turn
-                notices.note_queued(position=3, behind=True)
-                await asyncio.sleep(0.05)
-                assert len(ch.sent) == 1
-
-        ch2 = Channel()
-        with bind_message(Message(ch2)):
-            async with notices.watching() as turn:
-                turn.grace_s = 0.0
-                notices.note_loading()
-                await asyncio.sleep(0.05)
-                assert ch2.sent[0].content == "Loading model..."
-                await press_dismiss(ch2.sent[0], OWNER)
-                assert ch2.sent[0].deleted
+                await world.queue.run("m", _ok, base="b", engine="llamacpp", chat=handle, footprint_bytes=1024)
+                seen["kinds"] = set(turn.kinds)
 
     run(main())
+    assert "loading" in seen["kinds"]
+    assert ch.sent == []
+
+
+def test_reload_after_server_died_marks_loading_again(tmp_path):
+    world = World(tmp_path)
+    handle = world.handle()
+    run(world.queue.run("m", _ok, base="b", engine="llamacpp", chat=handle, footprint_bytes=1024))
+    world.manager.live("chat").proc.returncode = 1  # the server exited between messages
+    ch = Channel()
+    msg = Message(ch)
+    seen = {}
+
+    async def main():
+        with bind_message(msg):
+            async with notices.watching() as turn:
+                await world.queue.run("m", _ok, base="b", engine="llamacpp", chat=handle, footprint_bytes=1024)
+                seen["kinds"] = set(turn.kinds)
+
+    run(main())
+    assert "loading" in seen["kinds"]
+    assert len(world.popen.calls) == 2
 
 
 # --- hourglass --------------------------------------------------------------
@@ -306,55 +252,63 @@ def test_hourglass_emoji_and_gating():
     run(main())
 
 
-# --- cleanup once the reply is sent ----------------------------------------
+def test_hourglass_not_added_when_wait_ends_before_grace():
+    msg = Message(Channel())
 
-def test_reply_sent_deletes_notices_even_if_already_dismissed():
-    from cogs.events import on_message as om
+    async def main():
+        async with W.watching(msg, delay=0.1, me=object()):
+            W.real_wait_began()
+            await asyncio.sleep(0.02)
+            W.real_wait_ended()  # model call started before  the grace ran out
+            await asyncio.sleep(0.15)
+            assert msg.reactions == []
 
+    run(main())
+
+
+def test_hourglass_shown_stays_until_reply_after_wait_ends():
+    msg = Message(Channel())
+
+    async def main():
+        async with W.watching(msg, delay=0.01, me=object()) as clock:
+            W.real_wait_began()
+            await asyncio.sleep(0.05)
+            assert msg.reactions == [("add", "\u23f3")]
+            W.real_wait_ended()  # generation started: hourglass stays
+            await asyncio.sleep(0.02)
+            assert msg.reactions == [("add", "\u23f3")]
+            await clock.posted()
+            assert msg.reactions[-1] == ("remove", "\u23f3")
+
+    run(main())
+
+
+def test_hourglass_removed_when_turn_ends_with_error():
+    msg = Message(Channel())
+
+    async def main():
+        with pytest.raises(RuntimeError):
+            async with W.watching(msg, delay=0.01, me=object()):
+                notices.note_loading()
+                await asyncio.sleep(0.05)
+                assert msg.reactions == [("add", "\u23f3")]
+                raise RuntimeError("boom")
+
+    run(main())
+    assert msg.reactions == [("add", "\u23f3"), ("remove", "\u23f3")]
+
+
+def test_reply_sent_posts_and_deletes_nothing():
     ch = Channel()
     msg = Message(ch)
 
     async def main():
         with bind_message(msg):
-            async with notices.watching() as turn:
-                turn.grace_s = 0.0
+            async with notices.watching():
                 notices.note_queued(position=2, behind=True)
                 notices.note_loading()
-                # loading takes the GPU notice down; post the GPU one first instead
-                await asyncio.sleep(0.05)
-        # fresh turn: both visible
-        ch2 = Channel()
-        msg2 = Message(ch2)
-        async with W.watching(msg2, delay=0.01, me=object()):
-            turn = notices.current()
-            turn.grace_s = 0.0
-            notices.note_queued(position=2, behind=True)
-            await asyncio.sleep(0.05)
-            gpu = ch2.sent[0]
-            await press_dismiss(gpu, REQUESTER)  # user already dismissed it
-            notices.note_loading()
-            await asyncio.sleep(0.05)
-            assert len(ch2.sent) == 2
-            await notices.reply_sent()
-            assert all(m.deleted for m in ch2.sent)
-            await notices.reply_sent()  # idempotent, tolerates NotFound
+                await notices.reply_sent()
+                await notices.reply_sent()
 
     run(main())
-
-
-def test_turn_end_after_error_deletes_notices():
-    ch = Channel()
-    msg = Message(ch)
-
-    async def main():
-        with pytest.raises(RuntimeError):
-            async with W.watching(msg, delay=0.01, me=object()):
-                turn = notices.current()
-                turn.grace_s = 0.0
-                notices.note_loading()
-                await asyncio.sleep(0.05)
-                assert ch.sent and not ch.sent[0].deleted
-                raise RuntimeError("boom")
-        assert ch.sent[0].deleted
-
-    run(main())
+    assert ch.sent == []
