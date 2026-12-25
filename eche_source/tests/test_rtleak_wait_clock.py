@@ -38,6 +38,7 @@ def test_fast_reply_gets_no_clock():
 
     async def main():
         async with W.watching(msg, delay=0.05, me=ME) as clock:
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             with W.reply_call():
                 W.started()
             clock.posting()
@@ -54,6 +55,7 @@ def test_clock_stays_through_generation_until_the_reply_is_posted():
 
     async def main():
         async with W.watching(msg, delay=0.02, me=ME) as clock:
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             await asyncio.sleep(0.06)  # queue / model load
             assert msg.events == [("add", W.EMOJI)]
             with W.reply_call():
@@ -77,6 +79,7 @@ def test_clock_is_removed_however_the_turn_ends(ending):
 
     async def turn():
         async with W.watching(msg, delay=0.01, me=ME):
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             await asyncio.sleep(0.05)
             if ending == "error":
                 raise ValueError("boom")
@@ -103,6 +106,7 @@ def test_side_calls_do_not_count_as_the_reply():
 
     async def main():
         async with W.watching(msg, delay=0.02, me=ME) as clock:
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             with W.reply_call():
                 with W.side_call():
                     W.started()  # summarizer condensing memory
@@ -120,6 +124,7 @@ def test_calls_outside_the_reply_mark_are_ignored():
 
     async def main():
         async with W.watching(msg, delay=0.02, me=ME) as clock:
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             W.started()
             assert not clock.started
 
@@ -131,6 +136,7 @@ def test_reply_starting_while_the_add_is_in_flight_still_removes():
 
     async def main():
         async with W.watching(msg, delay=0.01, me=ME):
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             await asyncio.sleep(0.03)  # add_reaction is in flight
             with W.reply_call():
                 W.started()
@@ -145,6 +151,7 @@ def test_add_failure_is_swallowed():
 
     async def main():
         async with W.watching(msg, delay=0.0, me=ME):
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             await asyncio.sleep(0.02)
 
     run(main())
@@ -167,6 +174,7 @@ def test_queue_job_start_removes_the_clock(tmp_path):
 
     async def main():
         async with W.watching(msg, delay=0.0, me=ME):
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             await asyncio.sleep(0.02)
             with W.reply_call():
                 return await world.queue.run(
@@ -188,6 +196,7 @@ def test_send_reply_marks_responding():
 
     async def main():
         async with W.watching(msg, delay=0.0, me=ME) as clock:
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             await asyncio.sleep(0.02)
             try:
                 await om._send_reply(msg, "hi")
@@ -225,6 +234,7 @@ def test_send_reply_removes_the_clock_after_posting(fails):
 
     async def main():
         async with W.watching(msg, delay=0.01, me=ME):
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             await asyncio.sleep(0.05)  # slow generation: the clock is up
             try:
                 await om._send_reply(msg, "hello there")

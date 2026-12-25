@@ -334,7 +334,7 @@ def test_wait_notice_posts_edits_and_clears_on_start():
             async with notices.watching() as notice:
                 notice.edit_every = 0.0
                 await notice.update(position=2, eta_s=40)
-                assert channel.sent and "position 2" in channel.sent[0].content
+                assert channel.sent and "#2 in queue" in channel.sent[0].content
                 await notice.update(position=1, eta_s=10)
                 assert channel.sent[0].edits
                 await notice.clear()
@@ -351,6 +351,7 @@ def test_wait_timer_uses_echoed_channel_hint():
         with bind_hosted(discord_channel_id=555, discord_message_id=9, bot=bot):
             async with notices.watching() as notice:
                 notice.edit_every = 0.0
+                notice.grace_s = 0.0
                 notices.note_wait_timer({
                     "job_id": "job_1",
                     "position": 3,
@@ -365,7 +366,7 @@ def test_wait_timer_uses_echoed_channel_hint():
                 })
                 await asyncio.sleep(0.05)
                 assert channel.sent
-                assert "position 3" in channel.sent[0].content
+                assert "#3 in queue" in channel.sent[0].content
 
     run(main())
 
@@ -527,7 +528,8 @@ def test_broker_queues_on_202_and_wait_timer_echoes_channel_hint(monkeypatch):
 
     async def main():
         with bind_hosted(discord_channel_id=555, discord_message_id=9, bot=bot):
-            async with notices.watching():
+            async with notices.watching() as notice:
+                notice.grace_s = 0.0
                 result = await sched.submit(work, kind="chat", model="local")
                 await asyncio.sleep(0.05)
                 return result

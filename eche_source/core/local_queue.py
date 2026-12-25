@@ -632,14 +632,37 @@ class LocalQueue:
     def _eta_s(self, position: int) -> float:
         return float(max(1, int(position)) * 20)
 
+    def _behind_other_work(self, job: _Job, reason: str = "") -> tuple[bool, int]:
+        """Is this job really waiting behind other work? Returns (behind, display position).
+
+        A job that is alone in an idle queue is not waiting for the GPU, even
+        though its queue position is 1. Once the worker has taken the job, a
+        gpu-lock / gpu-share / no-room wait means the GPU is held elsewhere.
+        """
+        if reason in ("gpu-share", "gpu-lock", "no-room"):
+            return True, 1
+        if job not in self._queue:
+            return False, 1
+        waiting = [j for j in self._queue if not j.cancelled]
+        waiting.sort(key=lambda j: (_PRIORITY_RANK.get(j.priority, 9), j.seq))
+        try:
+            ahead = waiting.index(job)
+        except ValueError:
+            ahead = 0
+        busy = self._current is not None and self._current is not job
+        position = ahead + (2 if busy else 1)
+        return (busy or ahead > 0), max(1, position)
+
     def _note_waiting(self, job: _Job, *, reason: str = "") -> None:
         position = self._position_of(job)
         eta = self._eta_s(position)
         first = job.last_position == 0
         if position != job.last_position or reason:
             job.last_position = position
+            behind, shown = self._behind_other_work(job, reason)
             self._emit_scheduler(
-                job, "queued" if first else "wait_timer", position=position, eta_s=eta,
+                job, "queued" if first else "wait_timer", position=shown if behind else position,
+                eta_s=eta, behind=behind,
             )
         if reason == "gpu-share":
             self._set_notice("gpu-share-wait")
@@ -661,6 +684,8 @@ class LocalQueue:
                     position=int(fields.get("position") or 1),
                     eta_s=float(fields.get("eta_s") or 0),
                 )
+                if "behind" in fields:
+                    event["data"]["behind"] = bool(fields.get("behind"))
                 if kind == "wait_timer":
                     event["event"] = "job.wait_timer"
                     event["data"]["ahead_count"] = max(0, int(fields.get("position") or 1) - 1)
@@ -691,7 +716,7 @@ class LocalQueue:
             try:
                 from core.wait_notice import note_queued
 
-                note_queued(position=len(self._queue) + 1, eta_s=self._eta_s(len(self._queue) + 1))
+                note_queued(position=len(self._queue) + 1, eta_s=self._eta_s(len(self._queue) + 1), behind=True)
             except Exception:
                 pass
             await self._pause(min(0.2, max(0.0, deadline - self.clock())))
@@ -950,6 +975,14 @@ class LocalQueue:
         if job.engine != "llamacpp" and not self._has_managed(job):
             from core.runtime.residency import amutate
 
+            if self.resident and job.model not in self.resident:
+                # Only when we have seen /api/ps before and the model was not in it.
+                try:
+                    from core.wait_notice import note_loading
+
+                    note_loading()
+                except Exception:
+                    pass
             async with amutate():
                 await self._prepare(job)
             return
@@ -1447,6 +1480,16 @@ class LocalQueue:
         stop_checker = any(victim.kind == "checker" for victim in plan.victims)
         before = len(manager.audit)
         deadline = float(manager.clock()) + float(self.prepare_timeout)
+        try:
+            live = manager.live(chat.alias)
+            if live is None or bool(getattr(live, "loading", False)):
+                # Not resident (or still loading): this job really loads the model.
+                # A live server, including one with MoE experts spilled to CPU, is loaded.
+                from core.wait_notice import note_loading
+
+                note_loading()
+        except Exception:
+            pass
         try:
             server = await _off_loop(chat._prepare_locked, deadline, stop_idle_checker=stop_checker)
         except Exception as exc:

@@ -271,13 +271,10 @@ def emit_event(event: dict) -> None:
         except Exception:
             pass
     elif kind in ("job.granted", "job.started", "started"):
-        try:
-            from core.wait_notice import note_started
-
-            hint = data.get("channel_hint") if isinstance(data, dict) else None
-            note_started(channel_hint=hint)
-        except Exception:
-            pass
+        # The queue picked the job up, but the model may still be loading.
+        # The notice comes down when the model call itself starts
+        # (wait_clock.on_start) or when the turn ends.
+        pass
     for fn in list(_listeners):
         try:
             fn(event)

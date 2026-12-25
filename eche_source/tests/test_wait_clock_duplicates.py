@@ -54,7 +54,9 @@ def test_two_turns_on_one_message_share_one_clock():
 
     async def main():
         async with W.watching(msg, delay=0.01, me=ME):
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             async with W.watching(msg, delay=0.01, me=ME):
+                W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
                 await asyncio.sleep(0.05)
                 assert [e[0] for e in msg.events] == ["add"]
             assert msg.shown() == 1  # the outer turn still waits
@@ -71,6 +73,7 @@ def test_failed_remove_is_retried(monkeypatch):
 
     async def main():
         async with W.watching(msg, delay=0.01, me=ME):
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             await asyncio.sleep(0.05)
 
     asyncio.run(main())
@@ -83,6 +86,7 @@ def test_no_me_falls_back_to_the_guild_member():
 
     async def main():
         async with W.watching(msg, delay=0.01, me=None):
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             await asyncio.sleep(0.05)
 
     asyncio.run(main())
@@ -100,6 +104,7 @@ def test_no_me_and_no_guild_uses_clear_reaction():
 
     async def main():
         async with W.watching(msg, delay=0.01, me=None):
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             await asyncio.sleep(0.05)
 
     asyncio.run(main())
@@ -128,6 +133,7 @@ def test_reply_posted_removes_the_clock_once():
 
     async def main():
         async with W.watching(msg, delay=0.01, me=ME) as clock:
+            W.real_wait_began()  # a real wait (queue/model load) gates the hourglass
             await asyncio.sleep(0.05)
             clock.posting()
             await clock.posted()
