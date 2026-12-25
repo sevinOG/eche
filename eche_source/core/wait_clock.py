@@ -25,7 +25,7 @@ import asyncio
 import contextlib
 import contextvars
 
-EMOJI = "\u23f0"  # alarm clock
+EMOJI = "\u23f3"  # hourglass
 DELAY_S = 1.5
 _REMOVE_TIMEOUT_S = 5.0
 _REMOVE_RETRY_S = 1.0
@@ -58,12 +58,30 @@ class WaitClock:
         self._adding = False
         self._posting = False
         self._work: list[asyncio.Task] = []
+        # The hourglass only shows for a real wait: queued behind other work,
+        # or the model actually loading. A slow reply on a loaded model gets none.
+        self.real_wait = False
+        self._loop = None
 
     def start(self) -> None:
         try:
-            self._timer = asyncio.get_running_loop().create_task(self._later())
+            self._loop = asyncio.get_running_loop()
         except RuntimeError:
-            self._timer = None
+            self._loop = None
+        self._timer = None
+
+    def allow(self) -> None:
+        """A real wait began: start the delay, then react if still waiting."""
+        if self.real_wait:
+            return
+        self.real_wait = True
+        if self.started or self.closed or self._posting or self._timer is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._timer = loop.create_task(self._later())
 
     async def _later(self) -> None:
         try:
@@ -248,6 +266,34 @@ def started() -> None:
 
 
 def on_start(fn):
-    """Queued reply jobs: kept for callers. The clock no longer goes when the
-    job starts; it goes when the reply is posted or the turn ends."""
-    return fn
+    """Queued local jobs: the wait notice comes down when the job's call
+    really starts (the model is loaded by then). The clock reaction no longer
+    goes when the job starts; it goes when the reply is posted or the turn ends."""
+    import functools
+
+    @functools.wraps(fn)
+    async def wrapped(*args, **kwargs):
+        try:
+            from core.wait_notice import note_model_call_started
+
+            note_model_call_started()
+        except Exception:
+            pass
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            try:
+                from core.wait_notice import note_model_call_finished
+
+                note_model_call_finished()
+            except Exception:
+                pass
+
+    return wrapped
+
+
+def real_wait_began() -> None:
+    """The turn is really waiting (GPU queue behind other work, or model loading)."""
+    clock = _current.get()
+    if clock is not None:
+        clock.allow()

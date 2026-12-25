@@ -192,6 +192,12 @@ async def _send_reply(message, content: str):
             # Posted, or the send failed: the clock goes either way. The end of
             # the turn (wait_clock.watching) removes it too on cancel.
             await clock.posted()
+        try:
+            from core.wait_notice import reply_sent
+
+            await reply_sent()
+        except Exception:
+            pass
 
 
 async def _post_chunks(message, content: str):
