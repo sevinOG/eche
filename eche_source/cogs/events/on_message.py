@@ -1040,6 +1040,21 @@ class OnMessage(commands.Cog):
                 "sorry, i'm being rate limited"
             )
 
+        if not calls and not quota_reply and not auto_call and not memory_call:
+            # Casual questions that tag other people ("yo what's @x like",
+            # "@a @b thoughts?") run mem_search on the message's own mentions,
+            # even when the model did not call it (owner 2026-12-25).
+            try:
+                from core.tools_mem_search import auto_call as plan_mem_search
+
+                mention_call = plan_mem_search(message, self.bot, names)
+            except Exception as exc:
+                dprint(f"[on_message] auto mem search plan failed: {type(exc).__name__}")
+                mention_call = None
+            if mention_call:
+                dprint("[on_message] auto mem search from mentions")
+                calls = [mention_call]
+
         ran_tools = False
         episode_lines: list[str] = []
         tools_used: list[str] = []

@@ -20,6 +20,14 @@
 #   * stored text goes through the same memory filter as the chat prompt
 #     (no mentions, ids, or slurs) and is cut per user to fit the context
 #   * any error fails closed: a status line, never a partial dump
+#
+# Follow-up (owner 2026-12-25): "more informal ... parse the message for @s
+# and submit them separate on its own". The tagged users are taken straight
+# from the message's own @mentions (mentioned_targets), and each one is
+# looked up separately. When the model calls mem_search with a missing or
+# garbled users argument, the message's mentions are used instead. When the
+# model calls no tool at all, a message that tags other people and asks
+# about them runs mem_search by itself (auto_call).
 
 from __future__ import annotations
 
@@ -41,6 +49,7 @@ _DESCRIPTION = (
     "Use it when they ask what you think of, know about, or remember about someone they tag or name, "
     "for example \"what do you think about @someone\", or to compare up to 3 people. "
     "users: up to 3 people separated by commas, each a mention like <@123>, a user id, or a name. "
+    "May be left empty: the people tagged with @ in their message are used. "
     "Only members of the speaker's server; in a DM only the speaker. "
     "To show the speaker their own memory, use context_raw instead."
 )
@@ -59,6 +68,141 @@ CAPPED = f"Note: only the first {MAX_USERS} users were read; the rest were ignor
 _MENTION = re.compile(r"<@!?(\d{15,22})>")
 _ID = re.compile(r"^@?(\d{15,22})$")
 _SPLIT = re.compile(r"\s*(?:,|;|\band\b|&)\s*", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Mentions in the message itself
+# ---------------------------------------------------------------------------
+
+_RAW_MENTION = re.compile(r"<@!?(\d{15,22})>")
+_AT_NAME = re.compile(r"(?<![\w@<])@([A-Za-z0-9_.]{2,32})")
+_NOT_NAMES = frozenset({"everyone", "here"})
+
+
+def _bot_id(bot) -> int:
+    try:
+        return int(getattr(getattr(bot, "user", None), "id", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _mention_objects(message) -> dict[int, object]:
+    found: dict[int, object] = {}
+    for user in list(getattr(message, "mentions", None) or []):
+        try:
+            found[int(getattr(user, "id", 0) or 0)] = user
+        except (TypeError, ValueError):
+            continue
+    return found
+
+
+def raw_mention_ids(message) -> list[int]:
+    """User ids written as <@id> / <@!id> in the message text, in order."""
+    ids: list[int] = []
+    for match in _RAW_MENTION.finditer(getattr(message, "content", "") or ""):
+        uid = int(match.group(1))
+        if uid not in ids:
+            ids.append(uid)
+    return ids
+
+
+def mentioned_targets(message, bot=None) -> list:
+    """The other people this message tags with @, in order, deduped.
+
+    Only mentions written in the message text count. A reply ping (Discord
+    lists the replied-to author in message.mentions without an <@id> in the
+    text) does not. Eche itself, the speaker, and bots are left out. A typed
+    "@name" that is not a real mention is kept as the name, to be resolved
+    in the speaker's server. Not capped here; the caller caps at 3.
+    """
+    content = getattr(message, "content", "") or ""
+    bot_id = _bot_id(bot)
+    speaker_id = int(getattr(getattr(message, "author", None), "id", 0) or 0)
+    objects = _mention_objects(message)
+    guild = getattr(message, "guild", None)
+    out: list = []
+    seen: set = set()
+    events: list[tuple[int, object]] = []
+    for match in _RAW_MENTION.finditer(content):
+        events.append((match.start(), int(match.group(1))))
+    for match in _AT_NAME.finditer(content):
+        name = match.group(1).rstrip(".")
+        if name and name.casefold() not in _NOT_NAMES and not name.isdigit():
+            events.append((match.start(), "@" + name))
+    for _pos, item in sorted(events, key=lambda e: e[0]):
+        if isinstance(item, int):
+            uid = item
+            if uid in seen or uid == bot_id or uid == speaker_id:
+                continue
+            user = objects.get(uid)
+            if user is None and guild is not None:
+                getter = getattr(guild, "get_member", None)
+                user = getter(uid) if callable(getter) else None
+            if user is not None and getattr(user, "bot", False):
+                seen.add(uid)
+                continue
+            seen.add(uid)
+            out.append(user if user is not None else f"<@{uid}>")
+        else:
+            key = item.casefold()
+            if key in seen:
+                continue
+            # "@Eche" typed by name is Eche itself.
+            bot_user = getattr(bot, "user", None)
+            if bot_user is not None and key[1:] in _names_of(bot_user):
+                continue
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def _token_for(target) -> str:
+    if isinstance(target, str):
+        return target
+    return f"<@{int(getattr(target, 'id', 0) or 0)}>"
+
+
+# Casual questions about the people tagged. Plain statements that happen to
+# tag someone ("tell @x I said hi", "thanks @x") do not match.
+_ABOUT_CUES = re.compile(
+    r"(?:"
+    r"\?"
+    r"|\b(?:what|what's|whats|who|who's|whos|whom|how|how's|hows|which|thoughts?|opinion|opinions|"
+    r"think|thinks|reckon|rate|rating|review|describe|vibe|vibes|impression|compare|versus|vs|"
+    r"better|funnier|cooler|smarter|nicer|prefer)\b"
+    r"|\b(?:tell me|you know|know about|remember about|like)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def asks_about_mentions(text: str) -> bool:
+    """The message asks something or wants a view, so tagged people are the subject."""
+    raw = _RAW_MENTION.sub(" ", text or "")
+    raw = _AT_NAME.sub(" ", raw)
+    return bool(_ABOUT_CUES.search(raw))
+
+
+def auto_call(message, bot, offered_names) -> dict | None:
+    """A mem_search call when the message tags other people and asks about them.
+
+    None when mem_search is not offered, nobody else is tagged in the text,
+    or the message is not asking about them.
+    """
+    try:
+        if TOOL_NAME not in set(offered_names or ()):
+            return None
+        if getattr(message, "guild", None) is None:
+            # DMs: only the speaker's own memory, so no auto lookup of others.
+            return None
+        if not mentioned_targets(message, bot):
+            return None
+        if not asks_about_mentions(getattr(message, "content", "") or ""):
+            return None
+        return {"name": TOOL_NAME, "arguments": {}}
+    except Exception as exc:
+        dprint(f"[mem_search] auto plan failed: {type(exc).__name__}")
+        return None
 
 
 def split_users(value) -> list[str]:
@@ -285,24 +429,53 @@ def _safe_label(text: str) -> str:
     return text[:60] or "that user"
 
 
-async def mem_search(ctx: ToolContext, arguments: dict) -> ToolResult:
-    """Read up to 3 named users' memory and return notes for the chat model."""
+async def _resolve_argument_tokens(tokens: list[str], message) -> list[tuple[str, object | None, str]]:
+    out = []
+    for token in tokens:
+        try:
+            member, reason = await resolve_token(token, message)
+        except Exception as exc:
+            dprint(f"[mem_search] resolve failed: {type(exc).__name__}")
+            member, reason = None, NOT_FOUND
+        out.append((token, member, reason))
+    return out
+
+
+async def _lookup_one(bot, member) -> str:
+    """One separate memory lookup for one user."""
     try:
-        tokens = split_users(_argument(arguments))
-        if not tokens:
-            return ToolResult(text=NO_USERS, fence=False, for_model=True, outcome="declined", status="no_users")
-        extra = len(tokens) > MAX_USERS
-        tokens = tokens[:MAX_USERS]
+        content, ok = await read_stored_memory(bot, int(getattr(member, "id", 0) or 0))
+    except Exception as exc:
+        dprint(f"[mem_search] memory read failed: {type(exc).__name__}")
+        content, ok = None, False
+    if not ok:
+        return UNREADABLE
+    return summarize_pin(content)
+
+
+async def mem_search(ctx: ToolContext, arguments: dict) -> ToolResult:
+    """Look up each tagged user separately and return combined notes for the chat model."""
+    try:
         message = ctx.message
+        tokens = split_users(_argument(arguments))
+        resolved = await _resolve_argument_tokens(tokens[:MAX_USERS], message) if tokens else []
+        extra = len(tokens) > MAX_USERS
+        source = "argument"
+        if not any(member is not None for _t, member, _r in resolved):
+            # Missing or garbled argument: take the people tagged in the message.
+            targets = mentioned_targets(message, ctx.bot)
+            if targets:
+                source = "mentions"
+                extra = len(targets) > MAX_USERS
+                resolved = await _resolve_argument_tokens(
+                    [_token_for(t) for t in targets[:MAX_USERS]], message
+                )
+        if not resolved:
+            return ToolResult(text=NO_USERS, fence=False, for_model=True, outcome="declined", status="no_users")
         lines = [NOTES_HEADER]
         read_ids: set[int] = set()
-        for token in tokens:
+        for token, member, reason in resolved:
             shown = _safe_label(_MENTION.sub("", token) or token)
-            try:
-                member, reason = await resolve_token(token, message)
-            except Exception as exc:
-                dprint(f"[mem_search] resolve failed: {type(exc).__name__}")
-                member, reason = None, NOT_FOUND
             if member is None:
                 lines.append(f"- {shown}: {reason}")
                 continue
@@ -311,21 +484,13 @@ async def mem_search(ctx: ToolContext, arguments: dict) -> ToolResult:
             if uid in read_ids:
                 continue
             read_ids.add(uid)
-            try:
-                content, ok = await read_stored_memory(ctx.bot, uid)
-            except Exception as exc:
-                dprint(f"[mem_search] memory read failed: {type(exc).__name__}")
-                content, ok = None, False
-            if not ok:
-                lines.append(f"- {label}: {UNREADABLE}")
-                continue
-            lines.append(f"- {label}: {summarize_pin(content)}")
+            lines.append(f"- {label}: {await _lookup_one(ctx.bot, member)}")
         if extra:
             lines.append(CAPPED)
         text = "\n".join(lines)
         if len(text) > TOTAL_CHARS:
             text = text[: TOTAL_CHARS - 1].rstrip() + "\u2026"
-        return ToolResult(text=text, fence=False, for_model=True, detail=text)
+        return ToolResult(text=text, fence=False, for_model=True, detail=f"users from: {source}\n{text}")
     except Exception as exc:
         dprint(f"[mem_search] failed: {type(exc).__name__}")
         return ToolResult(text=FAILED, fence=False, for_model=True, outcome="error", status="error")
@@ -364,7 +529,7 @@ def register_mem_search_tool() -> None:
                         ),
                     },
                 },
-                "required": ["users"],
+                "required": [],
             },
             access=ACCESS_ANYONE,
         )
