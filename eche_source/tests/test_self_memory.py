@@ -201,8 +201,10 @@ class PromptLabels(unittest.TestCase):
         )
         self.assertIn("Your own past outputs with this person", out)
         self.assertIn("stay consistent", out)
+        self.assertIn("=== RECENT CONVERSATION (live, in order) ===", out)
         self.assertIn("Your own recent replies to them, as you posted them:", out)
         self.assertIn("About this person:", out)
+        self.assertIn("=== BACKGROUND MEMORY", out)
 
     def test_fit_still_finds_recent_block(self):
         out = builder.fit_memory_prompt(
@@ -210,6 +212,7 @@ class PromptLabels(unittest.TestCase):
             limit=1000,
         )
         self.assertLessEqual(len(out), 1000)
+        self.assertIn("=== RECENT CONVERSATION (live, in order) ===", out)
         self.assertIn("Your own recent replies to them", out)
         self.assertIn("=== MOST RECENT MESSAGE ===", out)
 

@@ -290,18 +290,53 @@ def users_waiting() -> list[int]:
 
 def prompt_lines(user_id: int, side: str) -> list[str]:
     """Pin lines waiting on a fold, then the newest messages that fit."""
+    return [text for _at, text in prompt_timed_lines(user_id, side)]
+
+
+def prompt_timed_lines(user_id: int, side: str) -> list[tuple[float, str]]:
+    """Same rows as prompt_lines, each with the stored time. Stash lines are time 0.
+
+    Storage is unchanged: times already live beside the messages. Older files
+    with no times come back as time 0.
+    """
     try:
         state = _load(int(user_id), side)
     except (TypeError, ValueError):
         return []
     from core.ctx_budget import recent_rows
 
-    lines: list[str] = []
-    for line in list(state["stash"]) + list(state["messages"]):
+    pairs: list[tuple[float, str]] = []
+    seen: set[str] = set()
+    for line in list(state["stash"]):
         text = str(line).strip()
-        if text and text not in lines:
-            lines.append(text)
-    return recent_rows(lines)
+        if text and text not in seen:
+            pairs.append((0.0, text))
+            seen.add(text)
+    times = list(state["times"])
+    messages = list(state["messages"])
+    for index, line in enumerate(messages):
+        text = str(line).strip()
+        if not text or text in seen:
+            continue
+        at = 0.0
+        if index < len(times):
+            try:
+                at = float(times[index] or 0.0)
+            except (TypeError, ValueError):
+                at = 0.0
+        pairs.append((at, text))
+        seen.add(text)
+    kept = recent_rows([text for _at, text in pairs])
+    by_text = {text: at for at, text in pairs}
+    out: list[tuple[float, str]] = []
+    for text in kept:
+        if text in by_text:
+            out.append((by_text[text], text))
+            continue
+        # recent_rows may clip the one oversized newest row.
+        at = pairs[-1][0] if pairs else 0.0
+        out.append((at, text))
+    return out
 
 
 def has_stash(user_id: int, side: str) -> bool:

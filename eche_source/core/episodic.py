@@ -11,7 +11,9 @@
 # week are consolidated nightly into weekly summaries (level 1), and those
 # into monthly ones (level 2); low-salience originals are then deleted.
 # A reply sees the few episodes that score best on salience, recency, topic
-# overlap with the message, and whether the speaker took part.
+# overlap with the message, and whether the speaker took part. An episode
+# with no topic overlap is left out unless its score clears a floor, so a
+# reply is not stuffed with unrelated past talk.
 #
 # The old "Episodic {server id}:" pin is now a readable copy of the most
 # important recent episodes. Its old prose is migrated once into a level-2
@@ -48,6 +50,11 @@ _KEEP_SALIENCE = 0.5
 _RECENCY_DAYS = 10.0
 _MAX_RECORDS = 500
 _CLOSE_TRIES = 3
+# Recall floor. Shared topic terms keep an episode. With no overlap, the
+# score must clear this. 1.45 is above a fresh, high-salience episode that
+# shares no words with the message (salience 1 + speaker 0.3 + channel 0.1).
+RECALL_MIN_SCORE = 1.45
+RECALL_CAP = 3
 _RECENT_NAME = "recent.txt"
 _RECORDS_NAME = "episodes.jsonl"
 _OPEN_NAME = "open_episodes.json"
@@ -1117,6 +1124,44 @@ def _keep_score(record: dict, now: float) -> float:
 # ------------------------------------------------------------------ retrieval
 
 
+def recall_min_score() -> float:
+    """Score a no-overlap episode must clear. Blank uses RECALL_MIN_SCORE."""
+    raw = (os.environ.get("ECHE_EPISODE_RECALL_MIN_SCORE") or "").strip()
+    if not raw:
+        return float(RECALL_MIN_SCORE)
+    try:
+        value = float(raw)
+    except ValueError:
+        return float(RECALL_MIN_SCORE)
+    return max(0.0, min(3.0, value))
+
+
+def recall_cap() -> int:
+    """How many recalled episodes the prompt may carry. Blank uses RECALL_CAP."""
+    raw = (os.environ.get("ECHE_EPISODE_RECALL_CAP") or "").strip()
+    if not raw:
+        return int(RECALL_CAP)
+    try:
+        value = int(float(raw))
+    except ValueError:
+        return int(RECALL_CAP)
+    return max(1, min(8, value))
+
+
+def topic_overlap(record: dict, message_terms: set[str]) -> int:
+    """How many of the message's terms also appear in this episode."""
+    if not message_terms:
+        return 0
+    return len(message_terms & _record_terms(record))
+
+
+def recall_keeps(record: dict, message_terms: set[str], speaker_id, channel_id, now: float) -> bool:
+    """True when this episode may be injected: topic overlap, or score at the floor."""
+    if topic_overlap(record, message_terms) > 0:
+        return True
+    return score(record, message_terms, speaker_id, channel_id, now) >= recall_min_score()
+
+
 def score(record: dict, message_terms: set[str], speaker_id, channel_id, now: float) -> float:
     """salience × recency + topic overlap + took part + same channel."""
     age = max(0.0, now - _ts(record.get("end"))) / _DAY
@@ -1160,8 +1205,12 @@ def render_line(record: dict, speaker_id=None, channel_id=None, limit: int = 300
     return f"- {when}{where}: {body}{tail}".strip()
 
 
-def recall(guild_id, speaker_id=None, channel_id=None, message: str = "", *, limit: int | None = None, now: float | None = None, top: int = 3) -> str:
-    """The best-matching past episodes, one line each, inside the prompt room."""
+def recall(guild_id, speaker_id=None, channel_id=None, message: str = "", *, limit: int | None = None, now: float | None = None, top: int | None = None) -> str:
+    """The best-matching past episodes, one line each, inside the prompt room.
+
+    An episode is kept only when it shares a topic term with the message, or
+    its score clears the recall floor. Nothing is returned when none pass.
+    """
     from core.content_filter import clean_memory_text
 
     if not guild_id:
@@ -1172,12 +1221,17 @@ def recall(guild_id, speaker_id=None, channel_id=None, message: str = "", *, lim
     if not records:
         return ""
     wanted = terms(message)
+    cap = recall_cap() if top is None else max(0, int(top))
+    if cap < 1:
+        return ""
     ranked = sorted(records, key=lambda r: score(r, wanted, speaker_id, channel_id, now), reverse=True)
     lines: list[str] = []
     used = 0
     for record in ranked:
-        if len(lines) >= top:
+        if len(lines) >= cap:
             break
+        if not recall_keeps(record, wanted, speaker_id, channel_id, now):
+            continue
         line = clean_memory_text(render_line(record, speaker_id, channel_id))
         extra = len(line) + (1 if lines else 0)
         if used + extra > room:
