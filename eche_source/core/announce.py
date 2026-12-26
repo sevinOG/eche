@@ -22,6 +22,7 @@ _DISPLAY = {
     "web_search": "search",
     "duckduckgo": "search",
     "context_raw": "context",
+    "mem_search": "mem search",
 }
 
 # "Making that!" was removed (owner 2026-11-18 22:06 ET): the separate
@@ -36,7 +37,11 @@ def display_name(name: str) -> str:
     key = (name or "").strip()
     shown = _DISPLAY.get(key, key) or "a tool"
     # Registered names are short identifiers; keep it that way.
-    return "".join(ch for ch in shown if ch.isalnum() or ch in "_-")[:32] or "a tool"
+    # A mapped display name may hold one space ("mem search").
+    keep_space = key in _DISPLAY
+    return "".join(
+        ch for ch in shown if ch.isalnum() or ch in "_-" or (keep_space and ch == " ")
+    ).strip()[:32] or "a tool"
 
 
 def tool_line(name: str) -> str:

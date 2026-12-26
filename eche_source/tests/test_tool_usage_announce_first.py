@@ -14,6 +14,7 @@ import pytest
 import core.tools_admin  # noqa: F401
 import core.tools_asset  # noqa: F401
 import core.tools_context  # noqa: F401
+import core.tools_mem_search  # noqa: F401
 import core.tools_thread  # noqa: F401
 import core.tools_watch  # noqa: F401
 import core.tools_web_search  # noqa: F401
