@@ -26,6 +26,7 @@ from core.client import (
 
 # --- CHAT TOOLS ---
 import core.tools_context  # noqa: F401  registers context_raw
+import core.tools_mem_search  # noqa: F401  registers mem_search
 import core.tools_web_search  # noqa: F401  registers web_search (Grok or Gemini, Settings)
 import core.tools_thread  # noqa: F401  registers thread
 import core.tools_admin  # noqa: F401  registers mute, timeout, kick, ban
@@ -533,8 +534,15 @@ class OnMessage(commands.Cog):
             lookup_prompt,
         )
         watched = (tool or "").casefold() == "watch_video"
+        memory_notes = (tool or "").casefold() == "mem_search"
         reply_tokens = channel_completion_tokens()
-        if watched:
+        if memory_notes:
+            # mem_search notes are what Eche remembers about the people asked
+            # about; the answer is the speaker's question about them.
+            from core.tools_mem_search import follow_prompt
+
+            follow = follow_prompt(prompt, notes)
+        elif watched:
             from core.watch_auto import grounded_reply, watch_prompt, watch_reply_tokens
 
             follow = watch_prompt(prompt, notes)
