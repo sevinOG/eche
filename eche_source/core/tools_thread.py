@@ -1041,9 +1041,28 @@ async def open_thread(ctx: ToolContext, arguments: dict) -> ToolResult:
                 fence=False,
             )
 
-    # Usage line already went out at execute() start. A failed send must
-    # not stop the thread or change its result.
-    body = await _execute(ctx, thread, plan, searches, source)
+    # Nested announces and every job outcome go to the thread, not the parent.
+    from core.thread_worker import bind_thread_destination
+
+    bind_thread_destination(ctx, thread)
+    try:
+        from core.announce import announce_tool_use
+
+        await announce_tool_use(ctx=ctx, name="thread")
+    except Exception as exc:
+        dprint(f"[tools] thread announce failed: {type(exc).__name__}")
+
+    # A failed send must not stop the thread or change its result.
+    try:
+        body = await _execute(ctx, thread, plan, searches, source)
+    except Exception as exc:
+        dprint(f"[tools] thread job failed: {type(exc).__name__}")
+        note = "I couldn't finish that."
+        try:
+            await thread.send(note)
+        except Exception as send_exc:
+            dprint(f"[tools] thread error note failed: {send_exc}")
+        return ToolResult(text=note, fence=False, quiet=True)
     detail = thread_log_detail(title, plan, body)
     if not body:
         note = "I opened the thread, but I had nothing more to add." if opened else "I had nothing more to add."

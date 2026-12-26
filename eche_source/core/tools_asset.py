@@ -103,6 +103,21 @@ def _ids(message) -> dict:
     )
 
 
+def _post_channel(ctx, message):
+    """Where user-facing asset lines go. Safety checks stay on the message channel."""
+    dest = getattr(ctx, "channel", None)
+    if dest is not None:
+        return dest
+    return getattr(message, "channel", None)
+
+
+def _nested_result(result: ToolResult, nested: bool) -> ToolResult:
+    """A thread segment already reports in the thread. Do not reply in the parent."""
+    if nested and result is not None:
+        result.quiet = True
+    return result
+
+
 async def _allowed(ctx) -> tuple[bool, str]:
     # A message with a registered ?command line belongs to that command only.
     # The chat path already skips it; this keeps the tool from ever running
@@ -316,6 +331,16 @@ async def make_asset(ctx, arguments: dict) -> ToolResult:
 
     nested = bool(isinstance(arguments, dict) and arguments.get("from_thread"))
     hold = nested and bool((arguments or {}).get("hold"))
+    if not nested:
+        # A thread ask is done by the thread tool. A sibling asset call must
+        # not reply in the parent channel.
+        try:
+            from core.tools_thread import thread_requested
+
+            if thread_requested(message):
+                return ToolResult(text="", fence=False, declined=True, outcome="declined")
+        except Exception:
+            pass
     if nested:
         # Nested thread segments skip the chat-intent decline. The same
         # argument checks a channel asset call gets still run, fail closed.
@@ -326,16 +351,16 @@ async def make_asset(ctx, arguments: dict) -> ToolResult:
 
         ids_now = _ids(message)
         if asks_to_bypass_filter(raw_prompt) or asks_to_bypass_filter(user_text):
-            return ToolResult(
+            return _nested_result(ToolResult(
                 text=BYPASS_REFUSAL, fence=False, status="safety_block", outcome="refusal",
-            )
+            ), nested)
         if is_blocked(
             raw_prompt, user_text,
             user_id=ids_now.get("user_id"), channel_id=ids_now.get("channel_id"),
         ):
-            return ToolResult(
+            return _nested_result(ToolResult(
                 text=BLOCK_REFUSAL, fence=False, status="safety_block", outcome="refusal",
-            )
+            ), nested)
         if raw_prompt:
             arguments = {**arguments, "prompt": rewrite_adult_girls(raw_prompt)[0]}
             raw_prompt = " ".join(str(arguments.get("prompt") or "").split())
@@ -377,10 +402,13 @@ async def make_asset(ctx, arguments: dict) -> ToolResult:
     ok, why = await _allowed(ctx)
     if not ok:
         if why == COMMAND_MESSAGE_SKIPPED:
-            return ToolResult(text=why, fence=False, status="not_allowed", outcome="refusal")
+            return _nested_result(
+                ToolResult(text=why, fence=False, status="not_allowed", outcome="refusal"),
+                nested,
+            )
         from core.imagine import ImagineError as _IE
 
-        return _status_result(_IE(why))
+        return _nested_result(_status_result(_IE(why)), nested)
     prompt = asset_prompt(arguments, user_text)
     from core.guardrails import softened_prompt
 
@@ -393,7 +421,9 @@ async def make_asset(ctx, arguments: dict) -> ToolResult:
     if kind not in ("image", "video"):
         kind = ""
     ids = _ids(message)
+    # NSFW / age-restriction stays on the channel the user wrote in.
     channel = getattr(message, "channel", None)
+    post_channel = _post_channel(ctx, message)
     mode = getattr(ctx, "_asset_mode", None)
     try:
         # A reply to a picture or video edits it, exactly like ?asset sent
@@ -409,13 +439,13 @@ async def make_asset(ctx, arguments: dict) -> ToolResult:
         plan.user_text = user_text
         plan.model_prompt = model_prompt
         ctx._asset_announced = True
-        await announce_start(channel, getattr(plan, "mode", ""), ctx=ctx)
+        await announce_start(post_channel, getattr(plan, "mode", ""), ctx=ctx)
         result = await run_asset(
             plan,
             api_key(),
             asset_mode=mode,
             is_owner=bool(getattr(ctx, "_asset_owner", False)),
-            notify=retry_notifier(channel, getattr(plan, "mode", "")),
+            notify=retry_notifier(post_channel, getattr(plan, "mode", "")),
             **ids,
         )
         if not isinstance(result, AssetFile):
@@ -432,12 +462,15 @@ async def make_asset(ctx, arguments: dict) -> ToolResult:
         confirm_asset_delivery(mode, channel, **ids)
         require_enabled(mode, **ids)
     except ImagineError as exc:
-        return _status_result(exc)
+        return _nested_result(_status_result(exc), nested)
     except Exception as exc:
         dprint(f"[asset] failed: {type(exc).__name__}")
         from core.imagine import ImagineError as _IE
 
-        return _status_result(_IE("Something went wrong on my end, so nothing was made.", status="error"))
+        return _nested_result(
+            _status_result(_IE("Something went wrong on my end, so nothing was made.", status="error")),
+            nested,
+        )
     caption = plan.prompt
     if len(caption) > 120:
         caption = caption[:119].rstrip() + "…"
@@ -448,25 +481,25 @@ async def make_asset(ctx, arguments: dict) -> ToolResult:
             try:
                 ctx._thread_held_asset = result
             except Exception:
-                return ToolResult(
+                return _nested_result(ToolResult(
                     text="I made it, but I couldn't keep the file for the thread.",
                     fence=False,
                     status="error",
                     outcome="error",
-                )
+                ), nested)
         else:
             await _post(ctx.message, result, caption)
             from core.asset_review import audit_posted
             audit_posted(**ids)
     except Exception as exc:
         dprint(f"[asset] send failed: {type(exc).__name__}")
-        return ToolResult(
+        return _nested_result(ToolResult(
             text="I made it, but Discord would not take the file.",
             fence=False,
             detail=type(exc).__name__,
             status="error",
             outcome="error",
-        )
+        ), nested)
     mode = result.mode if isinstance(result, AssetFile) else plan.mode
     size = len(result.data) if isinstance(result, AssetFile) else 0
     return ToolResult(

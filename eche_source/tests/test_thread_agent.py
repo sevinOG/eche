@@ -420,3 +420,299 @@ def test_nested_asset_hold_skips_chat_decline_and_keeps_safety_gate():
     }))
     assert blocked.status == "safety_block"
     assert blocked.text == "Nope. Not going there."
+    assert blocked.quiet
+
+
+_FOUR_STEP_PLAN = (
+    "Kind: video\n"
+    "Goal: a red paper boat\n"
+    "Done when: joined\n"
+    "Style: dusk boat\n"
+    "Steps:\n"
+    "1. video: fold\n"
+    "2. video: pond\n"
+    "3. video: drift\n"
+    "4. video: sunset\n"
+    "5. stitch: join\n"
+)
+
+
+def test_explicit_segment_count_honors_the_users_number():
+    assert W.segment_count("create a 3 part video series") == 3
+    assert W.segment_count("make a three parts video") == 3
+    assert W.segment_count("a 3 segments film") == 3
+    assert W.segment_count("a 5-part series about a boat") == 5
+    assert W.segment_count("make a long video of a red paper boat") == W.VIDEO_SEGMENT_DEFAULT
+    assert W.explicit_segment_count("make a long video of a red paper boat") is None
+
+
+def test_three_part_ask_makes_three_segments_even_if_the_plan_has_four():
+    ctx = _ctx("make a thread and create a 3 part video series of a red paper boat")
+    thread = FakeThread()
+    made = {"n": 0}
+
+    async def fake_tool(inner, name, arguments):
+        made["n"] += 1
+        inner._thread_held_asset = SimpleNamespace(
+            data=PLACEHOLDER + bytes([made["n"]]),
+            filename=f"seg{made['n']}.mp4",
+            mime="video/mp4",
+            mode="video",
+        )
+        return ToolResult(text="ok", fence=False, quiet=True, ran=True, name="asset")
+
+    async def fake_stitch(blobs, suffix=".mp4"):
+        return b"joined-placeholder"
+
+    with mock.patch.object(W, "call_tool", fake_tool), \
+            mock.patch.object(W, "stitch_segments", fake_stitch):
+        _run(W.run_worker(
+            ctx, thread, _FOUR_STEP_PLAN, [],
+            "create a 3 part video series of a red paper boat",
+        ))
+
+    assert made["n"] == 3
+    assert "Segment 1 of 3 ready." in thread.posts
+    assert "Segment 3 of 3 ready." in thread.posts
+    assert not any("of 4" in (post or "") for post in thread.posts)
+
+
+def test_blocked_segment_is_never_reported_ready_and_stops_the_job():
+    from core.asset_safety import AGE_CHECK_REFUSAL
+
+    ctx = _ctx("make a thread and create a 3 part video series")
+    thread = FakeThread()
+    made = {"n": 0}
+    stitches = []
+
+    async def fake_tool(inner, name, arguments):
+        made["n"] += 1
+        # A leftover file must not turn a failed check into "ready".
+        inner._thread_held_asset = SimpleNamespace(
+            data=PLACEHOLDER, filename="seg.mp4", mime="video/mp4", mode="video",
+        )
+        return ToolResult(
+            text=AGE_CHECK_REFUSAL,
+            fence=False,
+            quiet=True,
+            ran=True,
+            name="asset",
+            status="safety_block",
+            outcome="refusal",
+        )
+
+    async def fake_stitch(blobs, suffix=".mp4"):
+        stitches.append(blobs)
+        return b"joined"
+
+    with mock.patch.object(W, "call_tool", fake_tool), \
+            mock.patch.object(W, "stitch_segments", fake_stitch):
+        body = _run(W.run_worker(
+            ctx, thread, _FOUR_STEP_PLAN, [],
+            "create a 3 part video series of a red paper boat",
+        ))
+
+    assert made["n"] == 1
+    assert stitches == []
+    assert thread.files == []
+    assert body == AGE_CHECK_REFUSAL
+    assert thread.posts == [AGE_CHECK_REFUSAL]
+    assert not any("ready" in (post or "").casefold() for post in thread.posts)
+
+
+class _Channel:
+    def __init__(self, channel_id):
+        self.id = channel_id
+        self.guild = SimpleNamespace(id=2)
+        self.sent: list[str] = []
+
+    async def send(self, content=None, file=None, **_kw):
+        if content:
+            self.sent.append(content)
+        return SimpleNamespace(id=1)
+
+
+def test_thread_step_announces_stay_in_the_thread_once_per_call():
+    parent = _Channel(42)
+    thread = _Channel(99)
+    message = SimpleNamespace(
+        id=11,
+        content="open a thread and research parks",
+        author=SimpleNamespace(id=4, bot=False),
+        guild=SimpleNamespace(id=5),
+        channel=parent,
+        reference=None,
+    )
+    ctx = ToolContext(bot=SimpleNamespace(user=SimpleNamespace(id=1)), message=message)
+    order: list[str] = []
+    original_search = T._TOOLS["web_search"]
+    original_asset = T._TOOLS["asset"]
+
+    async def search_handler(_ctx, arguments):
+        order.append("search")
+        return ToolResult(
+            text=f"notes for {arguments.get('query')}\nSources:\n1. Parks — https://parks.example",
+            fence=False, ran=True,
+        )
+
+    async def asset_handler(inner, arguments):
+        order.append("asset")
+        from core.tools_asset import announce_start
+
+        # Real asset path announces again; dedupe must keep one line.
+        await announce_start(parent, "video", ctx=inner)
+        inner._thread_held_asset = SimpleNamespace(
+            data=PLACEHOLDER, filename="seg.mp4", mime="video/mp4", mode="video",
+        )
+        return ToolResult(text="ok", fence=False, quiet=True, ran=True, name="asset")
+
+    T._TOOLS["web_search"] = type(original_search)(
+        name=original_search.name,
+        description=original_search.description,
+        handler=search_handler,
+        parameters=original_search.parameters,
+        access=original_search.access,
+        available=original_search.available,
+    )
+    T._TOOLS["asset"] = type(original_asset)(
+        name=original_asset.name,
+        description=original_asset.description,
+        handler=asset_handler,
+        parameters=original_asset.parameters,
+        access=original_asset.access,
+        available=original_asset.available,
+    )
+    real_announce = A.announce_tool_use
+
+    async def watch_announce(*args, **kwargs):
+        order.append("announce")
+        return await real_announce(*args, **kwargs)
+
+    plan = (
+        "Kind: research\nGoal: parks\nDone when: summary\n"
+        "Steps:\n1. search: city parks\n2. search: park hours\n3. summarize: summary\n"
+    )
+    try:
+        with mock.patch.object(T, "default_tools_enabled", return_value=True), \
+                mock.patch.object(T, "tool_prompt_enabled", return_value=True), \
+                mock.patch.object(T, "_audit_tool"), \
+                mock.patch("core.announce.announce_tool_use", watch_announce), \
+                mock.patch("core.client.call_groq_turn", mock.AsyncMock(side_effect=[
+                    _turn("NEXT: park hours"),
+                    _turn("ENOUGH"),
+                    _turn("Parks notes. Sources: https://parks.example"),
+                ])):
+            _run(W.run_worker(ctx, thread, plan, [], "research parks"))
+            # One nested asset call, including the announce_start double path.
+            W.bind_thread_destination(ctx, thread)
+            _run(W.call_tool(ctx, "asset", {
+                "prompt": "a red paper boat", "kind": "video",
+                "from_thread": True, "hold": True,
+            }))
+    finally:
+        T._TOOLS["web_search"] = original_search
+        T._TOOLS["asset"] = original_asset
+
+    assert parent.sent == []
+    search_lines = [line for line in thread.sent if line == "Eche used *search*!"]
+    asset_lines = [line for line in thread.sent if line == "Eche used *asset*!"]
+    assert len(search_lines) >= 1
+    assert len(asset_lines) == 1
+    assert order.count("asset") == 1
+    for i, item in enumerate(order):
+        if item in ("search", "asset"):
+            assert i > 0 and order[i - 1] == "announce", order
+
+
+def test_normal_asset_call_still_announces_in_the_original_channel():
+    parent = _Channel(7)
+    message = SimpleNamespace(
+        id=3, content="draw a red paper boat",
+        author=SimpleNamespace(id=4, bot=False),
+        guild=SimpleNamespace(id=5), channel=parent, reference=None,
+    )
+    ctx = ToolContext(bot=SimpleNamespace(user=SimpleNamespace(id=1)), message=message)
+    original = T._TOOLS["asset"]
+
+    async def handler(_ctx, _arguments):
+        parent.sent.append("impl")
+        return ToolResult(text="", quiet=True, ran=True)
+
+    T._TOOLS["asset"] = type(original)(
+        name=original.name, description=original.description, handler=handler,
+        parameters=original.parameters, access=original.access,
+    )
+    try:
+        with mock.patch.object(T, "default_tools_enabled", return_value=True), \
+                mock.patch.object(T, "tool_prompt_enabled", return_value=True), \
+                mock.patch.object(T, "_audit_tool"):
+            _run(T.execute("asset", {"prompt": "a red paper boat"}, ctx))
+    finally:
+        T._TOOLS["asset"] = original
+
+    assert parent.sent[0] == "Eche used *asset*!"
+    assert "impl" in parent.sent
+
+
+def test_thread_job_errors_post_in_the_thread_not_the_parent():
+    from core.imagine import _FILTERED
+
+    parent = _Channel(42)
+    thread = _Channel(99)
+    message = SimpleNamespace(
+        id=11,
+        content="make a thread and create a 3 part video series",
+        author=SimpleNamespace(id=4, bot=False),
+        guild=SimpleNamespace(id=5),
+        channel=parent,
+        reference=None,
+        reply=mock.AsyncMock(),
+    )
+    ctx = ToolContext(bot=SimpleNamespace(user=SimpleNamespace(id=1)), message=message)
+    made = {"n": 0}
+
+    async def fake_tool(inner, name, arguments):
+        made["n"] += 1
+        return ToolResult(
+            text=_FILTERED,
+            fence=False,
+            quiet=True,
+            ran=True,
+            name="asset",
+            status="provider_filtered",
+            outcome="refusal",
+        )
+
+    with mock.patch.object(W, "call_tool", fake_tool), \
+            mock.patch.object(W, "stitch_segments", mock.AsyncMock(return_value=b"nope")) as stitch:
+        body = _run(W.run_worker(
+            ctx, thread, _FOUR_STEP_PLAN, [],
+            "create a 3 part video series of a red paper boat",
+        ))
+
+    assert made["n"] == 1
+    stitch.assert_not_called()
+    assert body == _FILTERED
+    assert thread.sent == [_FILTERED]
+    assert parent.sent == []
+    message.reply.assert_not_called()
+    assert not any("ready" in (line or "").casefold() for line in thread.sent)
+
+
+def test_sibling_asset_on_a_thread_ask_does_not_reply_in_the_parent():
+    from core import tools_asset as TA
+
+    parent = _Channel(42)
+    message = SimpleNamespace(
+        content="make a thread and create a 3 part video series",
+        author=SimpleNamespace(id=8),
+        guild=SimpleNamespace(id=9),
+        channel=parent,
+        reference=None,
+        reply=mock.AsyncMock(),
+    )
+    ctx = ToolContext(bot=SimpleNamespace(), message=message)
+    result = _run(TA.make_asset(ctx, {"prompt": "a red paper boat", "kind": "video"}))
+    assert result.declined
+    assert parent.sent == []
+    message.reply.assert_not_called()
