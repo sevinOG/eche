@@ -314,7 +314,34 @@ async def make_asset(ctx, arguments: dict) -> ToolResult:
         strip_added_youthful_styles,
     )
 
-    declined = decline_reason(raw_prompt, user_text)
+    nested = bool(isinstance(arguments, dict) and arguments.get("from_thread"))
+    hold = nested and bool((arguments or {}).get("hold"))
+    if nested:
+        # Nested thread segments skip the chat-intent decline. The same
+        # argument checks a channel asset call gets still run, fail closed.
+        from core.blocklist import REFUSAL as BLOCK_REFUSAL
+        from core.blocklist import is_blocked
+        from core.guardrails import BYPASS_REFUSAL, asks_to_bypass_filter
+        from core.asset_intent import rewrite_adult_girls
+
+        ids_now = _ids(message)
+        if asks_to_bypass_filter(raw_prompt) or asks_to_bypass_filter(user_text):
+            return ToolResult(
+                text=BYPASS_REFUSAL, fence=False, status="safety_block", outcome="refusal",
+            )
+        if is_blocked(
+            raw_prompt, user_text,
+            user_id=ids_now.get("user_id"), channel_id=ids_now.get("channel_id"),
+        ):
+            return ToolResult(
+                text=BLOCK_REFUSAL, fence=False, status="safety_block", outcome="refusal",
+            )
+        if raw_prompt:
+            arguments = {**arguments, "prompt": rewrite_adult_girls(raw_prompt)[0]}
+            raw_prompt = " ".join(str(arguments.get("prompt") or "").split())
+        declined = ""
+    else:
+        declined = decline_reason(raw_prompt, user_text)
     context_used = ""
     if declined == DECLINE_NO_OVERLAP:
         context = await _conversation_context(message, getattr(ctx, "bot", None))
@@ -417,9 +444,20 @@ async def make_asset(ctx, arguments: dict) -> ToolResult:
     try:
         confirm_asset_delivery(mode, channel, **ids)
         require_enabled(mode, **ids)
-        await _post(ctx.message, result, caption)
-        from core.asset_review import audit_posted
-        audit_posted(**ids)
+        if hold:
+            try:
+                ctx._thread_held_asset = result
+            except Exception:
+                return ToolResult(
+                    text="I made it, but I couldn't keep the file for the thread.",
+                    fence=False,
+                    status="error",
+                    outcome="error",
+                )
+        else:
+            await _post(ctx.message, result, caption)
+            from core.asset_review import audit_posted
+            audit_posted(**ids)
     except Exception as exc:
         dprint(f"[asset] send failed: {type(exc).__name__}")
         return ToolResult(
