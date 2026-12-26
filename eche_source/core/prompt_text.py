@@ -25,7 +25,7 @@ TOOL_LINES = {
     "mem_search": (
         "mem_search: they ask what you think of, know about, or remember about another person "
         "they tag or name, such as 'what do you think about @someone', or ask you to compare people. "
-        "users is up to 3 people separated by commas: mentions, ids, or names. "
+        "users is up to 3 people separated by commas: mentions, ids, or names; leave it empty to use the people tagged in their message. "
         "Showing the speaker their own memory is context_raw, not this."
     ),
     "kick": "kick: only when an owner explicitly asks to kick one member.",

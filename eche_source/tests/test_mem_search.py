@@ -137,7 +137,7 @@ def test_schema_is_one_comma_separated_string():
     props = tool.parameters["properties"]
     assert list(props) == ["users"]
     assert props["users"]["type"] == "string"
-    assert tool.parameters["required"] == ["users"]
+    assert tool.parameters["required"] == []
 
 
 def test_three_users_all_read(store):
