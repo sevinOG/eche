@@ -54,7 +54,10 @@ _DESCRIPTION = (
     "To show the speaker their own memory, use context_raw instead."
 )
 
-NOTES_HEADER = "Memory search notes (what you remember about the people they asked about):"
+NOTES_HEADER = (
+    "Memory search notes (what you remember about the people they asked about). "
+    "Use only what fits this question; do not list unrelated memories:"
+)
 NO_USERS = "Mem search: no users were given. Ask who they mean."
 FAILED = "Mem search could not read that memory right now."
 DM_ONLY_SELF = "not read: in a DM only the speaker's own memory can be read"
@@ -508,7 +511,8 @@ def follow_prompt(prompt: str, notes: str) -> str:
         "Answer the most recent message for the person who asked, using what these notes say "
         "you remember about the people they asked about. Give your own view when they asked "
         "what you think. If a note says nothing is stored or none was found, say so plainly "
-        "for that person. Do not invent facts about anyone, and do not paste the notes verbatim."
+        "for that person. Use a note only when it fits the question. Do not invent facts "
+        "about anyone, do not list unrelated memories, and do not paste the notes verbatim."
     )
 
 

@@ -95,11 +95,20 @@ def _structured(user_id, side: str) -> str | None:
     ) or "none"
 
 
-_BACKGROUND = "Background. Use this only when the message at the end needs it."
+_BACKGROUND = (
+    "=== BACKGROUND MEMORY (retrieved automatically; often not relevant — "
+    "use only if the latest message needs it, never recite it) ==="
+)
 _ABOUT_USER = "About this person:\n"
 # The bot pin is your own record of what you said and did with this person.
 _ABOUT_BOT = "Your own past outputs with this person (what you said and did; stay consistent):\n"
-_THIS_SERVER = "This server:\n"
+_PAST_EPISODES = "Past episodes on this server:\n"
+_RECENT_HEADER = "=== RECENT CONVERSATION (live, in order) ==="
+_RECENT_SPLIT_NOTE = (
+    "Timestamps were not available, so the two sides are listed separately. "
+    "Read them as one live exchange."
+)
+_BOT_SPEAKER = "Eche"
 
 
 def _episodic_in_prompt() -> bool:
@@ -145,6 +154,9 @@ async def build_prompt(
     bot_file = prompt_lines(user_id, "bot") if user_id else []
     user_recent = _merge_rows(user_pin, user_file)
     bot_recent = _merge_rows(bot_pin, bot_file)
+    recent_chrono = None
+    if user_id and not user_pin and not bot_pin:
+        recent_chrono = _chrono_recent(user_id, username)
     episode = ""
     if server_id and _episodic_in_prompt():
         from core.episodic import recall_for_prompt
@@ -171,6 +183,8 @@ async def build_prompt(
         episode = _clean(episode)
         user_recent = _clean(user_recent)
         bot_recent = _clean(bot_recent)
+        if recent_chrono is not None:
+            recent_chrono = _clean(recent_chrono)
     except Exception:
         pass
     return fit_memory_prompt(
@@ -182,6 +196,7 @@ async def build_prompt(
         episode,
         latest,
         standing=standing,
+        recent_chrono=recent_chrono,
     )
 
 
@@ -225,7 +240,7 @@ _RECORD_NOTE = (
     "(A bracketed [I used ...] line is the app's record of a tool that really ran. "
     "Never write one yourself.)"
 )
-_RECENT_LABELS = (_RECENT_THEM, _RECENT_YOU)
+_RECENT_LABELS = (_RECENT_HEADER, _RECENT_THEM, _RECENT_YOU)
 
 
 def _recent_at(prompt: str) -> int:
@@ -239,6 +254,42 @@ def _recent_at(prompt: str) -> int:
     if not spots:
         return -1
     return min(spots)
+
+
+def _named_row(name: str, text: str) -> str:
+    body = str(text or "").strip()
+    label = (name or "").strip() or "user"
+    prefix = f"{label}:"
+    if body.lower().startswith(prefix.lower()):
+        return body
+    return f"{label}: {body}"
+
+
+def _chrono_recent(user_id, username: str) -> list[str] | None:
+    """One time-ordered list when the local buffers have real timestamps.
+
+    None means the caller should keep the two separate lists. Stash lines
+    with time 0 stay, and sort before stamped messages.
+    """
+    from core.personal_recent import prompt_timed_lines
+
+    try:
+        user_rows = prompt_timed_lines(int(user_id), "user")
+        bot_rows = prompt_timed_lines(int(user_id), "bot")
+    except Exception:
+        return None
+    if not user_rows and not bot_rows:
+        return None
+    if not any(at > 0 for at, _text in (*user_rows, *bot_rows)):
+        return None
+    speaker = (username or "").strip() or "user"
+    merged: list[tuple[float, int, str]] = []
+    for at, text in user_rows:
+        merged.append((float(at or 0.0), 0, _named_row(speaker, text)))
+    for at, text in bot_rows:
+        merged.append((float(at or 0.0), 1, _named_row(_BOT_SPEAKER, text)))
+    merged.sort(key=lambda row: (row[0], row[1]))
+    return [text for _at, _side, text in merged]
 
 
 def _clip_end(text: str, limit: int) -> str:
@@ -304,8 +355,9 @@ def render_memory_prompt(
     episode: str,
     latest: str,
     standing: str = "",
+    recent_chrono: list[str] | None = None,
 ) -> str:
-    """Summaries first. The rolling messages sit with the turn being answered.
+    """Background memory first, then the live conversation, then this message.
 
     Memory text is filtered here: no mentions, ids, or slurs. The latest
     message is the person's own words and is left as written.
@@ -316,37 +368,47 @@ def render_memory_prompt(
     bot_summary = clean_memory_text(bot_summary or "") or "none"
     user_rows = clean_lines(user_rows)
     bot_rows = clean_lines(bot_rows)
+    chrono = clean_lines(recent_chrono) if recent_chrono is not None else None
     # Eche's own old "I don't have eyes" / "watching it now" lines and typed
     # "[Watched ...]" records are not repeated back to it (live 2026-11-25).
     from core.watch_auto import scrub_rows, scrub_text
 
     bot_rows = scrub_rows(bot_rows)
-    if any("[I used " in row for row in bot_rows):
-        bot_rows = [*bot_rows, _RECORD_NOTE]
+    if chrono is not None:
+        kept: list[str] = []
+        prefix = f"{_BOT_SPEAKER}:"
+        for row in chrono:
+            if row.lower().startswith(prefix.lower()):
+                cleaned = scrub_rows([row])
+                if cleaned:
+                    kept.append(cleaned[0])
+            else:
+                kept.append(row)
+        chrono = kept
+    record_rows = list(bot_rows)
+    if chrono:
+        record_rows.extend(chrono)
+    if any("[I used " in row for row in record_rows):
+        if chrono is not None:
+            chrono = [*chrono, _RECORD_NOTE]
+        else:
+            bot_rows = [*bot_rows, _RECORD_NOTE]
     bot_summary = scrub_text(bot_summary) or "none"
     episode = clean_memory_text(episode or "")
-    head = "\n\n".join(
-        [
-            f"Today: {today}",
-            _BACKGROUND,
-            _summary_block(_ABOUT_USER, user_summary),
-            _summary_block(_ABOUT_BOT, bot_summary),
-        ]
-    )
-    tail_parts = []
-    recent_bits = [
-        bit
-        for bit in (
-            _recent_block(_RECENT_THEM, user_rows),
-            _recent_block(_RECENT_YOU, bot_rows),
-        )
-        if bit
+    background = [
+        f"Today: {today}",
+        _BACKGROUND,
+        _summary_block(_ABOUT_USER, user_summary),
+        _summary_block(_ABOUT_BOT, bot_summary),
     ]
-    if recent_bits:
-        tail_parts.append("\n\n".join(recent_bits))
     episode = (episode or "").strip()
     if episode:
-        tail_parts.append(_THIS_SERVER + episode)
+        background.append(_PAST_EPISODES + episode)
+    head = "\n\n".join(background)
+    tail_parts = []
+    recent = _recent_section(user_rows, bot_rows, chrono)
+    if recent:
+        tail_parts.append(recent)
     block = (standing or "").strip()
     if block:
         tail_parts.append(block)
@@ -355,6 +417,26 @@ def render_memory_prompt(
     if not tail:
         return head.strip()
     return f"{head}\n\n{tail}".strip()
+
+
+def _recent_section(user_rows: list[str], bot_rows: list[str], chrono: list[str] | None) -> str:
+    """The live rolling buffer. One timed list when timestamps exist."""
+    if chrono is not None:
+        rows = [row for row in chrono if str(row).strip()]
+        if not rows:
+            return ""
+        return _RECENT_HEADER + "\n" + "\n".join(rows)
+    bits = [
+        bit
+        for bit in (
+            _recent_block(_RECENT_THEM, user_rows),
+            _recent_block(_RECENT_YOU, bot_rows),
+        )
+        if bit
+    ]
+    if not bits:
+        return ""
+    return _RECENT_HEADER + "\n" + _RECENT_SPLIT_NOTE + "\n\n" + "\n\n".join(bits)
 
 
 def fit_memory_prompt(
@@ -367,11 +449,13 @@ def fit_memory_prompt(
     latest: str,
     limit: int | None = None,
     standing: str = "",
+    recent_chrono: list[str] | None = None,
 ) -> str:
     """Keep the latest turn and the rolling messages. Shorten the clouds first.
 
     limit defaults to the chat-context room for the whole memory prompt.
     """
+    chrono_kept = None if recent_chrono is None else _filled(recent_chrono)
     if limit is None:
         from core.ctx_budget import clip_latest, episode_chars, memory_chars, recent_rows
         from core.episodic import _clip_prose
@@ -380,6 +464,8 @@ def fit_memory_prompt(
         latest = clip_latest(latest)
         user_kept = recent_rows(_filled(user_rows))
         bot_kept = recent_rows(_filled(bot_rows))
+        if chrono_kept is not None:
+            chrono_kept = recent_rows(chrono_kept)
         if episode:
             episode = _clip_prose(episode, episode_chars()) or ""
     else:
@@ -395,11 +481,15 @@ def fit_memory_prompt(
             episode,
             latest,
             standing=standing,
+            recent_chrono=chrono_kept,
         )
         if len(text) <= limit:
             return text
         at = _recent_at(text)
         tail = text[at:] if at >= 0 else ""
+        if len(tail) > limit and chrono_kept:
+            chrono_kept.pop(0)
+            continue
         if len(tail) > limit and user_kept:
             user_kept.pop(0)
             continue
@@ -410,11 +500,11 @@ def fit_memory_prompt(
 
 
 def _fit_prompt(prompt: str, limit: int = 3500) -> str:
-    """Stay under the cap. The latest message and server episode are kept first.
+    """Stay under the cap. The latest message and the live conversation stay first.
 
-    Older personal memory fills whatever room is left. A long attachment note
-    is shortened before the episode block is dropped. When the rolling buffer
-    is marked, that buffer stays and the long-term clouds are shortened.
+    Background memory, including past episodes, is shortened before the
+    rolling buffer. When the rolling buffer is marked, that buffer stays
+    and the long-term clouds are shortened.
     """
     if len(prompt) <= limit:
         return prompt
@@ -438,29 +528,13 @@ def _fit_prompt(prompt: str, limit: int = 3500) -> str:
         return prompt[:limit]
     tail = prompt[idx:]
     head = prompt[:idx].rstrip()
-    episode = ""
-    label = _THIS_SERVER
-    # Only the block this builder appended. The same words inside a memory
-    # pin stay part of that pin and can still be shortened.
-    at = head.rfind("\n\n" + label)
-    if at >= 0:
-        candidate = head[at + 2 + len(label) :].strip()
-        if candidate and "\n\n" not in candidate:
-            episode = candidate
-            head = head[:at].rstrip()
-    middle = f"{label}{episode}\n\n" if episode else ""
-    if len(middle) >= limit:
-        middle = middle[: limit - 1].rstrip() + "\n"
-        return middle
-    message_room = limit - len(middle)
-    if len(tail) > message_room:
-        tail = tail[:message_room]
-    gap = "\n\n" if head and middle else ("\n" if head else "")
-    budget = limit - len(middle) - len(tail) - len(gap)
-    if budget < 0:
-        budget = 0
+    if len(tail) >= limit:
+        return tail[-limit:]
+    budget = limit - len(tail) - 2
+    if budget < 1:
+        return tail
     if len(head) > budget:
-        head = head[:budget].rstrip()
+        head = _clip_end(head, budget)
     if not head:
-        return f"{middle}{tail}"
-    return f"{head}{gap}{middle}{tail}"
+        return tail
+    return f"{head}\n\n{tail}"
