@@ -27,6 +27,8 @@ THREAD_VIDEO_DEADLINE_S = 8 * 60 * 4
 RESEARCH_SEARCH_CAP = 4
 VIDEO_SEGMENT_CAP = 4
 VIDEO_SEGMENT_DEFAULT = 3
+# Explicit user counts are honored exactly, up to the step budget.
+VIDEO_SEGMENT_EXPLICIT_MAX = THREAD_STEPS
 
 # Sized for a 4096-token window: system + user stay well under the window
 # after reply tokens and the safety margin.
@@ -73,6 +75,16 @@ _CHAT_ONLY = re.compile(
 _SAFETY_STATUSES = frozenset({
     "safety_block", "provider_filtered", "capped", "not_allowed",
 })
+_STOP_STATUSES = _SAFETY_STATUSES | frozenset({"error"})
+_NUMBER_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+_EXPLICIT_COUNT = re.compile(
+    r"\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
+    r"\s*-?\s*(?:parts?|segments?)\b",
+    re.IGNORECASE,
+)
 
 
 def clip(text: str, cap: int) -> str:
@@ -114,18 +126,61 @@ def detect_kind(assignment: str, plan: str = "", searches: list[str] | None = No
     return "write"
 
 
-def segment_count(assignment: str, plan: str = "") -> int:
-    blob = f"{assignment or ''} {plan or ''}"
-    match = re.search(r"\b(\d+)\s*-?\s*parts?\b", blob, re.IGNORECASE)
-    if match:
+def _count_token(token: str) -> int | None:
+    raw = (token or "").strip().casefold()
+    if raw.isdigit():
         try:
-            n = int(match.group(1))
+            return int(raw)
         except ValueError:
-            n = VIDEO_SEGMENT_DEFAULT
-        return max(2, min(VIDEO_SEGMENT_CAP, n))
+            return None
+    return _NUMBER_WORDS.get(raw)
+
+
+def explicit_segment_count(assignment: str) -> int | None:
+    """User-named segment count, or None when the ask does not name one.
+
+    Digits and number words both count: "3 part", "three parts",
+    "3 segments", "5-part series". The plan text is not consulted, so a
+    model plan cannot replace the number the user asked for.
+    """
+    match = _EXPLICIT_COUNT.search(assignment or "")
+    if not match:
+        return None
+    n = _count_token(match.group(1))
+    if n is None or n < 1:
+        return None
+    return min(n, VIDEO_SEGMENT_EXPLICIT_MAX)
+
+
+def segment_count(assignment: str, plan: str = "") -> int:
+    named = explicit_segment_count(assignment)
+    if named is not None:
+        return named
+    blob = f"{assignment or ''} {plan or ''}"
     if _LONG_ASK.search(blob) or _VIDEO_ASK.search(assignment or ""):
         return VIDEO_SEGMENT_DEFAULT
     return 2
+
+
+def bind_thread_destination(ctx, thread) -> None:
+    """Route later announces and progress lines into this thread."""
+    if ctx is None or thread is None:
+        return
+    try:
+        ctx.channel = thread
+    except Exception:
+        pass
+
+
+def segment_passed(result, asset) -> bool:
+    """True only after generation returned a held file and every check passed."""
+    status = str(getattr(result, "status", "") or "")
+    if status:
+        return False
+    if not getattr(result, "quiet", False):
+        return False
+    data = getattr(asset, "data", None) if asset is not None else None
+    return bool(data)
 
 
 @dataclass
@@ -276,7 +331,22 @@ def parse_worker_plan(text: str, assignment: str, searches: list[str] | None = N
         done_when = base.done_when
     if not steps:
         steps = base.steps
-    if kind == "video" and not any(step.action == "stitch" for step in steps):
+    if kind in ("video", "image"):
+        named = explicit_segment_count(assignment)
+        if named is not None:
+            action = "video" if kind == "video" else "image"
+            kept = [step for step in steps if step.action not in ("video", "image", "stitch")]
+            shots = [step for step in steps if step.action == action]
+            rebuilt = []
+            for i in range(1, named + 1):
+                if i <= len(shots):
+                    rebuilt.append(shots[i - 1])
+                else:
+                    rebuilt.append(PlanStep(action, f"segment {i} of {named}", "segment checked"))
+            steps = kept + rebuilt
+            if kind == "video" and named >= 2:
+                steps.append(PlanStep("stitch", "join segments in order", "one file posted"))
+    elif kind == "video" and not any(step.action == "stitch" for step in steps):
         videos = [step for step in steps if step.action == "video"]
         if len(videos) >= 2:
             steps.append(PlanStep("stitch", "join segments in order", "one file posted"))
@@ -577,11 +647,18 @@ async def run_research(ctx, thread, state: ThreadState, late) -> str:
 async def run_media(ctx, thread, state: ThreadState, late) -> str:
     posted: list[str] = []
     kind = "video" if state.plan.kind == "video" else "image"
+    named = explicit_segment_count(state.assignment)
     shots = [step.detail for step in state.plan.steps if step.action in ("video", "image")]
-    if not shots:
+    if named is not None:
+        n = named
+        shots = (shots + [f"segment {i} of {n}" for i in range(1, n + 1)])[:n]
+        if len(shots) < n:
+            shots.extend(f"segment {i} of {n}" for i in range(len(shots) + 1, n + 1))
+    elif not shots:
         n = segment_count(state.assignment)
         shots = [f"segment {i} of {n}" for i in range(1, n + 1)]
-    shots = shots[:VIDEO_SEGMENT_CAP]
+    else:
+        shots = shots[:VIDEO_SEGMENT_CAP]
     total = len(shots)
     held: list[tuple[bytes, str]] = []
     for index, detail in enumerate(shots, 1):
@@ -604,25 +681,27 @@ async def run_media(ctx, thread, state: ThreadState, late) -> str:
         status = str(getattr(result, "status", "") or "")
         text = getattr(result, "text", "") or ""
         blocked_text = text.strip()
-        if (
-            status in _SAFETY_STATUSES
-            or blocked_text == "Nope. Not going there."
-            or blocked_text == "I can't help get around the filter."
-        ):
-            state.blocked = text or "Nope. Not going there."
-            await _post(thread, state.blocked)
-            return state.blocked
         asset = getattr(ctx, "_thread_held_asset", None)
-        data = getattr(asset, "data", None) if asset is not None else None
-        if not data:
-            # A normal block reports the same way a single asset does.
-            if text and not getattr(result, "quiet", False):
-                state.blocked = text
-                await _post(thread, text)
-                return text
+        # Ready only after a held file and a clean pass. A block, refusal,
+        # filter, or error stops here: no ready line, no later segments, no stitch.
+        if not segment_passed(result, asset):
+            note = text.strip() or "Nope. Not going there."
+            if (
+                status in _STOP_STATUSES
+                or blocked_text in (
+                    "Nope. Not going there.",
+                    "I can't help get around the filter.",
+                )
+                or (text and not getattr(result, "quiet", False))
+                or status
+            ):
+                state.blocked = note
+                await _post(thread, state.blocked)
+                return state.blocked
             state.no_progress += 1
             state.partial = True
             break
+        data = getattr(asset, "data", None)
         filename = getattr(asset, "filename", None) or ("segment.mp4" if kind == "video" else "segment.jpg")
         held.append((data, filename))
         state.segments_done = index
@@ -781,6 +860,7 @@ async def _model_raw(prompt: str, *, tokens: int):
 
 async def run_worker(ctx, thread, plan_text: str, searches: list[str], focus: str) -> str:
     reset_prompts()
+    bind_thread_destination(ctx, thread)
     assignment = focus or plan_text or ""
     plan = parse_worker_plan(plan_text, assignment, searches)
     # A planned search list, or a research assignment, takes the search loop.

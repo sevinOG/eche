@@ -113,6 +113,12 @@ def _announced_names(ctx) -> set[str] | None:
 
 
 def _channel_from(channel, ctx):
+    # A thread job binds ctx.channel to the thread. That destination wins
+    # over the parent message channel and over a caller that still passes
+    # the parent (asset announce_start). Normal calls leave ctx.channel unset.
+    dest = getattr(ctx, "channel", None) if ctx is not None else None
+    if dest is not None:
+        return dest
     if channel is not None:
         return channel
     if ctx is None:
@@ -121,7 +127,7 @@ def _channel_from(channel, ctx):
     found = getattr(message, "channel", None) if message is not None else None
     if found is not None:
         return found
-    return getattr(ctx, "channel", None)
+    return None
 
 
 async def announce_tool_use(channel=None, name: str = "", *, ctx=None) -> bool:
@@ -133,6 +139,10 @@ async def announce_tool_use(channel=None, name: str = "", *, ctx=None) -> bool:
     """
     try:
         label = (name or "").strip() or "a tool"
+        # The thread does not exist yet when execute() announces. The thread
+        # handler posts this line once, inside the thread, after it opens.
+        if label == "thread" and channel is None and getattr(ctx, "channel", None) is None:
+            return False
         seen = _announced_names(ctx)
         if seen is not None:
             if label in seen:

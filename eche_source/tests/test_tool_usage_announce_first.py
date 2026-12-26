@@ -115,6 +115,12 @@ def test_registered_tool_announces_before_handler_once(tool_name, tool_gates):
     usage = _usage_indexes(channel.events)
     impl = [i for i, event in enumerate(channel.events) if event[0] == "impl"]
     reactions = [i for i, event in enumerate(channel.events) if event[0] == "reaction"]
+    if tool_name == "thread":
+        # The thread does not exist until the handler opens it. The handler
+        # posts "Eche used *thread*!" inside the thread, not in the parent.
+        assert usage == [], f"thread announced in the parent: {channel.events}"
+        assert impl, f"{tool_name} never ran: {channel.events}"
+        return
     assert usage, f"{tool_name} never announced: {channel.events}"
     assert len(usage) == 1, f"{tool_name} announced {len(usage)} times: {channel.events}"
     assert impl and usage[0] < impl[0], f"{tool_name} announced after implementation: {channel.events}"
