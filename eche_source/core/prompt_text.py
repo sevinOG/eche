@@ -149,11 +149,13 @@ def tool_catalog(tools: list | None) -> str:
 
 def _plan_shape(room: int) -> str:
     return (
-        "Use Title:, Searches:, and Plan:. Searches may come after Plan. "
-        "Each Plan line is the point of one later post, not the post. "
+        "Use Title:, Kind:, Goal:, Done when:, Style:, and Steps:. "
+        "Kind is research, video, image, or write. "
+        "Each Steps line is one action: search, video, image, stitch, write, or summarize, "
+        "plus a short done condition. "
         f"A later post may use the thread room, up to {room} characters. "
-        "List a search only when a post needs a fact, score, date, news, or definition. "
-        "One query a line. A writing assignment that needs no facts uses Searches: none. "
+        "A research job lists search steps. A long video lists one video step per segment, then stitch. "
+        "A writing assignment that needs no facts uses Kind: write. "
         "Do not post. Do not search."
     )
 
@@ -161,7 +163,7 @@ def _plan_shape(room: int) -> str:
 def _execute_shape(room: int) -> str:
     return (
         "Write the post for the next plan line that is not in Already posted, and nothing else. "
-        "The post is the finished writing readers see (the story, the explanation), "
+        "The post is the finished writing readers see (the story, the explanation, the sourced summary), "
         "not the plan line: do not copy, number, or restate the plan. "
         "Do not put DONE in that post. "
         "If every planned point is already posted, the reply is only DONE. "

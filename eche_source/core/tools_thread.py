@@ -1,11 +1,13 @@
 # core/tools_thread.py
-# Opens a public thread and writes the longer version there.
+# Opens a public thread and runs the assignment there.
 #
 # The channel reply stays short. This runs when they ask for a thread, or
 # agree to one that was offered. The thread is started on that message.
-# Phase 1 names the thread and writes the plan. It does not search or post.
-# Phase 2 sees that plan only. Planned searches run first, one call a round.
-# Then each round is one post. A round that is only DONE ends it and is not posted.
+# Phase 1 names the thread and writes a short plan with done conditions.
+# Phase 2 is an agentic loop: each step calls a real tool through
+# core.tools.execute, records the result, and stops when the done condition
+# is met or a step/time budget is hit. Research is a search loop. A long
+# video is made segment by segment, then stitched. Chat-only padding stops.
 # At the start, a direct ask uses that message only. A more-room follow-up
 # ("about that", "yes", "I need more room to explain that") uses the previous message.
 
@@ -683,8 +685,9 @@ def parse_name_plan(text: str) -> tuple[str, str, list[str]]:
 
 def name_plan_prompt(brief: str) -> str:
     """Phase 1 user turn. The plan rules live in the system message."""
-    text = (brief or "").strip() or "(none)"
-    return f"Assignment:\n{text}"
+    from core.thread_worker import plan_prompt
+
+    return plan_prompt(brief)
 
 
 def _topic_scan() -> int:
@@ -934,7 +937,9 @@ async def _name_and_plan(brief: str, source: str) -> tuple[str, str, list[str]]:
         parsed_title, parsed_plan, parsed_searches = parse_name_plan(raw)
         title = resolve_title(parsed_title, source)
         plan, searches = _accept_plan(parsed_plan, parsed_searches, source)
-        if usable_plan(parsed_plan):
+        if usable_plan(parsed_plan) or (raw and "kind:" in raw.casefold()):
+            if not usable_plan(plan):
+                plan = raw
             return title, plan, searches
         if attempt < 2:
             dprint("[tools] thread plan was empty, trying again")
@@ -962,120 +967,11 @@ async def _execute(
 ) -> str:
     """Phase 2. Planned searches first, then one post a round. DONE is not posted.
 
-    `focus` only filters a planned query. It is not shown to the model.
+    `focus` is the assignment. Research and video jobs call tools.
     """
-    from core.client import (
-        call_groq_turn,
-        discord_chunks,
-        last_sentence,
-        thread_completion_tokens,
-    )
+    from core.thread_worker import run_worker
 
-    # No user id: the person's pin is not injected into the posts.
-    posted: list[str] = []
-    notes = ""
-    resume_after = ""
-    need_sentence = False
-    search_tools = _search_tools()
-    import asyncio as _asyncio
-
-    _loop = _asyncio.get_running_loop()
-    deadline = _loop.time() + _thread_deadline_s()
-
-    def _late(stage: str) -> bool:
-        if _loop.time() < deadline:
-            return False
-        dprint(f"[tools] thread deadline reached before {stage}; stopping")
-        return True
-
-
-    for query in searches or []:
-        if _late("a search"):
-            break
-        if not query_stays_on(query, focus):
-            dprint(f"[tools] thread lookup skipped: {query!r}")
-            continue
-        try:
-            turn = await call_groq_turn(
-                search_round_prompt(plan, query),
-                user_id=None,
-                max_completion_tokens=_SEARCH_ROUND_TOKENS,
-                tools=search_tools,
-                include_tool_note=False,
-                job="search",
-            )
-        except Exception as exc:
-            dprint(f"[tools] thread search round failed: {exc}")
-            turn = None
-        if turn is not None and (turn.quota or backend_error_text(turn.reply)):
-            dprint(f"[tools] thread search stopped: {(turn.reply or '')[:160]!r}")
-            break
-        found = await _run_planned_lookup(ctx, query)
-        if found:
-            notes = append_notes(notes, found)
-
-    echoes = 0
-    nudge = ""
-    for _ in range(THREAD_STEPS):
-        if _late("a post"):
-            break
-        already = posted_so_far(posted)
-        prompt = body_round_prompt(
-            plan,
-            notes,
-            already,
-            continue_after=resume_after,
-            unfinished=need_sentence and not resume_after,
-            nudge=nudge,
-        )
-        try:
-            turn = await call_groq_turn(
-                prompt,
-                user_id=None,
-                max_completion_tokens=thread_completion_tokens(),
-                tools=None,
-                include_tool_note=False,
-                job="execute",
-            )
-        except Exception as exc:
-            dprint(f"[tools] thread fill failed: {exc}")
-            break
-        if turn.quota or backend_error_text(turn.reply):
-            dprint(f"[tools] thread fill stopped: {(turn.reply or '')[:160]!r}")
-            break
-        reply = turn.reply or ""
-        if turn.tool_calls and not reply.strip():
-            continue
-        if _only_tool_reply(reply):
-            continue
-        body, done = finish_thread_part(_drop_tool_lines(reply), turn.cut)
-        if body and echoes_plan(body, plan):
-            echoes += 1
-            dprint(f"[tools] thread post copied the plan ({echoes}); not posted")
-            if echoes > _PLAN_ECHO_RETRIES:
-                break
-            nudge = _ECHO_NUDGE
-            continue
-        nudge = ""
-        if not body or _STATUS_LINE.match(body.strip()):
-            need_sentence = bool(turn.cut) and not body
-            if done:
-                break
-            continue
-        need_sentence = False
-        stopped = False
-        for chunk in discord_chunks(body):
-            try:
-                await thread.send(chunk)
-            except Exception as exc:
-                dprint(f"[tools] thread send failed: {exc}")
-                stopped = True
-                break
-            posted.append(chunk)
-        resume_after = last_sentence(body) if turn.cut else ""
-        if done or stopped:
-            break
-    return "\n\n".join(posted)
+    return await run_worker(ctx, thread, plan, searches, focus)
 
 
 # Live 2026-11-19 00:19 and 00:24 ET (GLM-4.6V): the model added a bare
