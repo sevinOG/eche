@@ -63,7 +63,7 @@ def test_grace_is_two_and_a_half_seconds():
 
 # --- plain queue (Ollama fakes) -------------------------------------------
 
-def test_loaded_model_idle_queue_shows_nothing_and_turn_is_not_delayed():
+def test_loaded_model_idle_queue_posts_no_message_shows_hourglass_and_turn_is_not_delayed():
     fake = FakeOllama(loaded={"m": 4})
     ch = Channel()
     msg = Message(ch)
@@ -82,7 +82,9 @@ def test_loaded_model_idle_queue_shows_nothing_and_turn_is_not_delayed():
 
     elapsed = run(main())
     assert ch.sent == []
-    assert msg.reactions == []
+    # Every message Eche works on gets the hourglass, loaded model or not,
+    # and it goes when the turn ends.
+    assert msg.reactions == [("add", "⏳"), ("remove", "⏳")]
     assert elapsed < 3.0
 
 
@@ -172,7 +174,7 @@ def _llama_turn(world, handle, *, delay=0.01, hold=0.15):
     return run(main())
 
 
-def test_llamacpp_already_loaded_including_cpu_moe_spillover_shows_nothing(tmp_path):
+def test_llamacpp_already_loaded_including_cpu_moe_spillover_posts_no_message(tmp_path):
     world = World(tmp_path)
     world.popen.add(stdout=b"load_tensors: offloaded 20/37 layers to GPU\nassigned to CPU (n-cpu-moe 17)\n", alive=True)
     handle = world.handle()
@@ -187,7 +189,7 @@ def test_llamacpp_already_loaded_including_cpu_moe_spillover_shows_nothing(tmp_p
     for _ in range(3):
         ch, msg, during = _llama_turn(world, handle)
         assert during == []
-        assert msg.reactions == []
+        assert msg.reactions == [("add", "⏳"), ("remove", "⏳")]
     assert len(world.popen.calls) == launches  # no reload between messages
     assert world.stops == []
 
@@ -238,8 +240,10 @@ def test_hourglass_emoji_and_gating():
     async def main():
         fast = Message(Channel())
         async with W.watching(fast, delay=0.01, me=object()):
-            await asyncio.sleep(0.05)  # slow reply, but model loaded and not queued
-        assert fast.reactions == []
+            # Shown as soon as Eche starts working, even with the model loaded.
+            assert fast.reactions == [("add", "⏳")]
+            await asyncio.sleep(0.05)
+        assert fast.reactions == [("add", "⏳"), ("remove", "⏳")]
 
         slow = Message(Channel())
         async with W.watching(slow, delay=0.01, me=object()) as clock:
@@ -252,16 +256,17 @@ def test_hourglass_emoji_and_gating():
     run(main())
 
 
-def test_hourglass_not_added_when_wait_ends_before_grace():
+def test_hourglass_shown_from_the_start_even_when_a_short_wait_ends_early():
     msg = Message(Channel())
 
     async def main():
         async with W.watching(msg, delay=0.1, me=object()):
             W.real_wait_began()
             await asyncio.sleep(0.02)
-            W.real_wait_ended()  # model call started before  the grace ran out
+            W.real_wait_ended()  # model call started: hourglass stays until the reply
             await asyncio.sleep(0.15)
-            assert msg.reactions == []
+            assert msg.reactions == [("add", "⏳")]
+        assert msg.reactions == [("add", "⏳"), ("remove", "⏳")]
 
     run(main())
 
