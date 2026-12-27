@@ -1,12 +1,17 @@
 # core/wait_clock.py
-"""A clock reaction on the user's Discord message while a reply is slow to start.
+"""An hourglass reaction on the user's Discord message while Eche works on it.
 
-Waiting in the GPU queue, a model load, or the summarizer condensing memory can
-take a while, and so can the generation itself. If nothing has been posted after
-``DELAY_S`` the bot reacts with a clock on the user's message. The clock stays
-until the reply is actually posted (the user asked for this 2026-11-30; it used
-to go as soon as the model started), and always goes when the turn ends: error,
-cancel, or the fallback line. Fast replies never get one.
+Owner rule (2026-12-26): every message Eche is working on or replying to gets
+the hourglass as soon as Eche starts working on it, whether or not the model is
+loaded and whether or not there is a queue or load wait. The hourglass stays
+until the reply is actually posted (the user asked for this 2026-11-30), and
+always goes when the turn ends: error, cancel, or the fallback line. No wait
+text message is ever posted.
+
+Before this rule the hourglass only appeared after a real queue or model-load
+wait of DELAY_S. That signal was also unreliable: the wait notes come from the
+local queue worker task, whose context was copied when the worker started, so a
+worker started by an earlier turn could not see the current turn's clock.
 
 One clock per message: two turns on the same message (a retry, a second
 handler) share a single reaction, and it goes when the last of them ends.
@@ -14,8 +19,6 @@ A remove that fails is tried once more, and an add that was interrupted is
 cleaned up too, so no clock is left behind (live 2026-11-30: duplicate
 clocks stayed on messages after the reply was posted).
 
-Only the reply request itself counts as "started". It is marked with
-``reply_call()``; summarizer, memory, and other calls in the same turn are not.
 Everything runs on the event loop; nothing here blocks or raises.
 """
 
@@ -26,7 +29,7 @@ import contextlib
 import contextvars
 
 EMOJI = "\u23f3"  # hourglass
-DELAY_S = 2.5  # a real wait must last this long before the hourglass shows
+DELAY_S = 2.5  # old real-wait grace; kept for callers, no longer delays the hourglass
 _REMOVE_TIMEOUT_S = 5.0
 _REMOVE_RETRY_S = 1.0
 # message id -> how many live clocks are showing on it.
@@ -70,6 +73,16 @@ class WaitClock:
         except RuntimeError:
             self._loop = None
         self._timer = None
+
+    async def show(self) -> None:
+        """Eche started working on this message: put the hourglass on it now."""
+        if self.started or self.closed or self._posting or self.added:
+            return
+        self._adding = True
+        try:
+            await self._add()
+        finally:
+            self._adding = False
 
     def allow(self) -> None:
         """A real wait began: start the delay, then react if still waiting."""
@@ -227,10 +240,11 @@ def current() -> WaitClock | None:
 
 @contextlib.asynccontextmanager
 async def watching(message, *, delay: float = DELAY_S, me=None, bot=None):
-    """Wrap one Discord turn. The clock is gone when this block ends."""
+    """Wrap one Discord turn. The hourglass goes on before the turn runs and is gone when this block ends."""
     clock = WaitClock(message, delay=delay, me=me)
     token = _current.set(clock)
     clock.start()
+    await clock.show()
     from core.turn_origin import bind_message
     from core.wait_notice import watching as watching_notice
 

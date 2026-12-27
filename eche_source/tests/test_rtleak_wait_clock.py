@@ -33,7 +33,7 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def test_fast_reply_gets_no_clock():
+def test_fast_reply_still_gets_the_hourglass_and_loses_it_when_posted():
     msg = FakeMessage()
 
     async def main():
@@ -46,7 +46,7 @@ def test_fast_reply_gets_no_clock():
             await asyncio.sleep(0.1)
 
     run(main())
-    assert msg.events == []
+    assert msg.events == [("add", W.EMOJI), ("remove", W.EMOJI, ME)]
 
 
 def test_clock_stays_through_generation_until_the_reply_is_posted():
