@@ -1,5 +1,6 @@
 # events/on_message.py
 
+import re
 import asyncio
 import discord
 from discord.ext import commands
@@ -201,10 +202,44 @@ async def _send_reply(message, content: str):
             pass
 
 
+
+_BROKEN_MENTION = re.compile(
+    r"(?:"
+    r"\\+(?=<\s*@)"
+    r"|[<\uFF1C]\s*[@\uFF20]\s*[!\uFF01]?\s*(\d{15,22})\s*[>\uFF1E]"
+    r"|<@[!]?[\u200b\u200c\u200d\u2060\uFEFF]+(\d{15,22})>"
+    r")"
+)
+_CODED_MENTION = re.compile(r"`+(<@!?\d{15,22}>)`+")
+
+
+def fix_mentions(text: str) -> str:
+    """Make user mentions in a reply render as mentions.
+
+    Models sometimes copy a mention escaped (\\<@id>), spaced (<@ id>),
+    with a zero-width space (<@\u200bid>, which memory labels use to stop
+    pings), in fullwidth characters, or wrapped in backticks. Discord shows
+    all of those as raw text. Plain, valid <@id> mentions are left alone.
+    """
+    raw = str(text or "")
+    if "@" not in raw and "\uFF20" not in raw:
+        return raw
+
+    def _fix(match):
+        uid = match.group(1) or match.group(2)
+        if uid:
+            return f"<@{uid}>"
+        return ""
+
+    raw = _BROKEN_MENTION.sub(_fix, raw)
+    raw = _CODED_MENTION.sub(r"\1", raw)
+    return raw
+
+
 async def _post_chunks(message, content: str):
     from core.client import discord_chunks
 
-    content = _public_reply(message, content)
+    content = fix_mentions(_public_reply(message, content))
     chunks = discord_chunks(content)
     if not chunks:
         return None

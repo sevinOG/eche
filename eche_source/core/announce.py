@@ -62,8 +62,12 @@ def _allowed(channel_id: str, line: str, now: float) -> bool:
     return True
 
 
-async def post_line(channel, line: str, *, kind: str = "tool", tool: str = "") -> bool:
-    """Send one fixed progress line to the channel. Returns True if sent."""
+async def post_line(channel, line: str, *, kind: str = "tool", tool: str = "", sent_out: list | None = None) -> bool:
+    """Send one fixed progress line to the channel. Returns True if sent.
+
+    sent_out, when given, receives the posted message so a caller can take
+    the line back (a tool call that then declined).
+    """
     if channel is None or not line:
         return False
     channel_id = str(getattr(channel, "id", "") or "")
@@ -78,9 +82,11 @@ async def post_line(channel, line: str, *, kind: str = "tool", tool: str = "") -
         except Exception:
             mentions = None
         if mentions is not None:
-            await channel.send(line, allowed_mentions=mentions)
+            posted = await channel.send(line, allowed_mentions=mentions)
         else:
-            await channel.send(line)
+            posted = await channel.send(line)
+        if sent_out is not None and posted is not None:
+            sent_out.append((channel_id, line, posted))
     except Exception as exc:
         _log(channel, "error", kind, tool, error_type=type(exc).__name__)
         return False
@@ -88,8 +94,10 @@ async def post_line(channel, line: str, *, kind: str = "tool", tool: str = "") -
     return True
 
 
-async def announce_tool(channel, name: str) -> bool:
-    return await post_line(channel, tool_line(name), kind="tool", tool=display_name(name))
+async def announce_tool(channel, name: str, *, sent_out: list | None = None) -> bool:
+    return await post_line(
+        channel, tool_line(name), kind="tool", tool=display_name(name), sent_out=sent_out
+    )
 
 
 def reset_for_tests() -> None:
@@ -130,7 +138,7 @@ def _channel_from(channel, ctx):
     return None
 
 
-async def announce_tool_use(channel=None, name: str = "", *, ctx=None) -> bool:
+async def announce_tool_use(channel=None, name: str = "", *, ctx=None, sent_out: list | None = None) -> bool:
     """Send "Eche used *tool*!" as the first step of a tool call.
 
     Exactly once per invocation (same ctx + tool name). A Discord send
@@ -154,7 +162,7 @@ async def announce_tool_use(channel=None, name: str = "", *, ctx=None) -> bool:
             except Exception:
                 pass
         target = _channel_from(channel, ctx)
-        return await announce_tool(target, name)
+        return await announce_tool(target, name, sent_out=sent_out)
     except Exception as exc:
         try:
             from core.debuglog import dprint
@@ -181,3 +189,49 @@ def _log(channel, outcome: str, kind: str, tool: str, **extra) -> None:
         )
     except Exception:
         pass
+
+
+def forget_line(channel_id: str, line: str) -> None:
+    """Undo the rate-limit record of a line that was taken back."""
+    _sent.pop((channel_id, line), None)
+    recent = _window.get(channel_id)
+    if recent:
+        recent.pop()
+
+
+async def retract_tool_use(ctx, name: str, sent: list) -> bool:
+    """Delete "Eche used *tool*!" for a call that declined or refused before doing anything.
+
+    The line goes out before the handler so a tool that runs is announced
+    first. When the handler then declines, the line is taken back so chat
+    never shows a tool use that did not happen. Also clears the once-per-call
+    mark, so a later real use of the same tool on this turn is announced.
+    Never raises.
+    """
+    removed = False
+    try:
+        label = (name or "").strip() or "a tool"
+        for channel_id, line, posted in list(sent or []):
+            delete = getattr(posted, "delete", None)
+            if delete is None:
+                continue
+            try:
+                await delete()
+            except Exception as exc:
+                _log(None, "error", "retract", display_name(name), error_type=type(exc).__name__)
+                continue
+            removed = True
+            forget_line(channel_id, line)
+            _log(None, "retracted", "tool", display_name(name))
+        if removed and ctx is not None:
+            seen = getattr(ctx, "_tool_use_announced_names", None)
+            if isinstance(seen, set):
+                seen.discard(label)
+    except Exception as exc:
+        try:
+            from core.debuglog import dprint
+
+            dprint(f"[announce] tool use retract failed: {type(exc).__name__}")
+        except Exception:
+            pass
+    return removed
