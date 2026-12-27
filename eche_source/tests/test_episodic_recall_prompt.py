@@ -21,6 +21,7 @@ BACKGROUND = (
     "use only if the latest message needs it, never recite it) ==="
 )
 RECENT = "=== RECENT CONVERSATION (live, in order) ==="
+UNTIMED = builder._UNTIMED_HEADER
 LATEST = "=== MOST RECENT MESSAGE ==="
 
 
@@ -71,7 +72,7 @@ def test_prompt_section_order_and_background_framing():
         f"{LATEST}\nsam:\nplay something",
     )
     assert BACKGROUND in out
-    assert RECENT in out
+    assert UNTIMED in out
     assert "never recite it" in out
     assert "often not relevant" in out
     assert "This server:" not in out
@@ -80,8 +81,8 @@ def test_prompt_section_order_and_background_framing():
     assert out.index("About this person:") < out.index("Your own past outputs")
     assert out.index("Your own past outputs") < out.index("Past episodes on this server:")
     assert out.index("Past episodes on this server:") < out.index(episode)
-    assert out.index(episode) < out.index(RECENT)
-    assert out.index(RECENT) < out.index("Recent messages from them:")
+    assert out.index(episode) < out.index(UNTIMED)
+    assert out.index(UNTIMED) < out.index("Recent messages from them:")
     assert out.index("Your own recent replies") < out.index(LATEST)
     assert "Timestamps were not available" in out
 
@@ -113,7 +114,7 @@ def test_standing_sits_between_recent_and_latest():
         f"{LATEST}\nsam:\nhey",
         standing=standing,
     )
-    assert out.index(RECENT) < out.index("=== STANDING INSTRUCTIONS ===")
+    assert out.index(UNTIMED) < out.index("=== STANDING INSTRUCTIONS ===")
     assert out.index("=== STANDING INSTRUCTIONS ===") < out.index(LATEST)
 
 
@@ -162,10 +163,10 @@ def test_recent_header_is_what_fit_keeps():
         limit=900,
     )
     assert len(out) <= 900
-    assert RECENT in out
+    assert UNTIMED in out
     assert LATEST in out
     assert "older user line" in out or "older bot line" in out
-    assert builder._recent_at(out) == out.index(RECENT)
+    assert builder._recent_at(out) == out.index(UNTIMED)
 
 
 def test_recall_requires_overlap_or_score_floor(isolated):

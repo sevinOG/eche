@@ -273,10 +273,11 @@ async def execute(name: str, arguments: dict | None, ctx: ToolContext) -> ToolRe
             return ToolResult(name=tool.name, ran=False)
 
     # Usage line first, before the handler. A failed send never stops the tool.
+    announced_posts: list = []
     try:
         from core.announce import announce_tool_use
 
-        await announce_tool_use(ctx=ctx, name=tool.name)
+        await announce_tool_use(ctx=ctx, name=tool.name, sent_out=announced_posts)
     except Exception as e:
         dprint(f"[tools] usage announce failed: {type(e).__name__}")
 
@@ -294,10 +295,37 @@ async def execute(name: str, arguments: dict | None, ctx: ToolContext) -> ToolRe
     if result.declined:
         _audit_tool(tool.name, "declined", ctx, **extra)
         result.ran = False
+        await _retract_unused(tool.name, ctx, announced_posts)
         return result
+    if (result.outcome or "") == "refusal" and _refused_before_start(tool.name, ctx):
+        # Refused before doing anything (asset blocked or not allowed, search
+        # with no key). No tool use happened, so take the usage line back.
+        await _retract_unused(tool.name, ctx, announced_posts)
     result.ran = True
     _audit_tool(tool.name, result.outcome or "success", ctx, **extra)
     return result
+
+
+def _refused_before_start(name: str, ctx) -> bool:
+    """A refusal that came before the tool did any work."""
+    if name == "asset":
+        # The asset handler marks this right before it announces and generates.
+        return not bool(getattr(ctx, "_asset_announced", False))
+    if name == "watch_video":
+        # A watch refusal can come after the clip was looked at.
+        return False
+    return True
+
+
+async def _retract_unused(name: str, ctx, posts: list) -> None:
+    if not posts:
+        return
+    try:
+        from core.announce import retract_tool_use
+
+        await retract_tool_use(ctx, name, posts)
+    except Exception as e:
+        dprint(f"[tools] usage retract failed: {type(e).__name__}")
 
 
 _LOG_CAP = 8000

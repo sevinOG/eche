@@ -104,6 +104,17 @@ _ABOUT_USER = "About this person:\n"
 _ABOUT_BOT = "Your own past outputs with this person (what you said and did; stay consistent):\n"
 _PAST_EPISODES = "Past episodes on this server:\n"
 _RECENT_HEADER = "=== RECENT CONVERSATION (live, in order) ==="
+# Saved messages older than LIVE_WINDOW_SECONDS are not the live exchange.
+_EARLIER_HEADER = (
+    "=== EARLIER SAVED MESSAGES (older, not live; each shows when it was sent) ==="
+)
+_EARLIER_NOTE = (
+    "These are older saved messages, not the messages just before the latest one. "
+    "Do not treat them as what the latest message is replying to or asking about."
+)
+_UNTIMED_HEADER = "=== SAVED RECENT MESSAGES (times not available; may be old, not necessarily live) ==="
+# A saved message this close to now still belongs to the live conversation.
+LIVE_WINDOW_SECONDS = 30 * 60.0
 _RECENT_SPLIT_NOTE = (
     "Timestamps were not available, so the two sides are listed separately. "
     "Read them as one live exchange."
@@ -155,8 +166,12 @@ async def build_prompt(
     user_recent = _merge_rows(user_pin, user_file)
     bot_recent = _merge_rows(bot_pin, bot_file)
     recent_chrono = None
+    chrono_times = None
     if user_id and not user_pin and not bot_pin:
-        recent_chrono = _chrono_recent(user_id, username)
+        timed = _chrono_recent(user_id, username)
+        if timed is not None:
+            recent_chrono = [text for _at, text in timed]
+            chrono_times = [at for at, _text in timed]
     episode = ""
     if server_id and _episodic_in_prompt():
         from core.episodic import recall_for_prompt
@@ -184,9 +199,19 @@ async def build_prompt(
         user_recent = _clean(user_recent)
         bot_recent = _clean(bot_recent)
         if recent_chrono is not None:
-            recent_chrono = _clean(recent_chrono)
+            if chrono_times is not None and len(chrono_times) == len(recent_chrono):
+                kept_pairs = []
+                for at, row in zip(chrono_times, recent_chrono):
+                    cleaned = strip_old_rule_text(row)
+                    if str(cleaned).strip():
+                        kept_pairs.append((at, cleaned))
+                chrono_times = [at for at, _row in kept_pairs]
+                recent_chrono = [row for _at, row in kept_pairs]
+            else:
+                recent_chrono = _clean(recent_chrono)
+                chrono_times = None
     except Exception:
-        pass
+        chrono_times = None
     return fit_memory_prompt(
         today_stamp(),
         user_context,
@@ -197,6 +222,7 @@ async def build_prompt(
         latest,
         standing=standing,
         recent_chrono=recent_chrono,
+        recent_chrono_at=chrono_times,
     )
 
 
@@ -240,7 +266,7 @@ _RECORD_NOTE = (
     "(A bracketed [I used ...] line is the app's record of a tool that really ran. "
     "Never write one yourself.)"
 )
-_RECENT_LABELS = (_RECENT_HEADER, _RECENT_THEM, _RECENT_YOU)
+_RECENT_LABELS = (_RECENT_HEADER, _EARLIER_HEADER, _UNTIMED_HEADER, _RECENT_THEM, _RECENT_YOU)
 
 
 def _recent_at(prompt: str) -> int:
@@ -265,7 +291,7 @@ def _named_row(name: str, text: str) -> str:
     return f"{label}: {body}"
 
 
-def _chrono_recent(user_id, username: str) -> list[str] | None:
+def _chrono_recent(user_id, username: str) -> list[tuple[float, str]] | None:
     """One time-ordered list when the local buffers have real timestamps.
 
     None means the caller should keep the two separate lists. Stash lines
@@ -289,7 +315,7 @@ def _chrono_recent(user_id, username: str) -> list[str] | None:
     for at, text in bot_rows:
         merged.append((float(at or 0.0), 1, _named_row(_BOT_SPEAKER, text)))
     merged.sort(key=lambda row: (row[0], row[1]))
-    return [text for _at, _side, text in merged]
+    return [(at, text) for at, _side, text in merged]
 
 
 def _clip_end(text: str, limit: int) -> str:
@@ -356,6 +382,8 @@ def render_memory_prompt(
     latest: str,
     standing: str = "",
     recent_chrono: list[str] | None = None,
+    recent_chrono_at: list[float] | None = None,
+    now: float | None = None,
 ) -> str:
     """Background memory first, then the live conversation, then this message.
 
@@ -369,6 +397,16 @@ def render_memory_prompt(
     user_rows = clean_lines(user_rows)
     bot_rows = clean_lines(bot_rows)
     chrono = clean_lines(recent_chrono) if recent_chrono is not None else None
+    chrono_at = None
+    if (
+        recent_chrono is not None
+        and recent_chrono_at is not None
+        and len(recent_chrono_at) == len(recent_chrono)
+    ):
+        chrono_at = []
+        for at, row in zip(recent_chrono_at, recent_chrono):
+            if clean_lines([row]):
+                chrono_at.append(at)
     # Eche's own old "I don't have eyes" / "watching it now" lines and typed
     # "[Watched ...]" records are not repeated back to it (live 2026-11-25).
     from core.watch_auto import scrub_rows, scrub_text
@@ -376,21 +414,29 @@ def render_memory_prompt(
     bot_rows = scrub_rows(bot_rows)
     if chrono is not None:
         kept: list[str] = []
+        kept_at: list[float] = []
         prefix = f"{_BOT_SPEAKER}:"
-        for row in chrono:
+        for index, row in enumerate(chrono):
+            at = chrono_at[index] if chrono_at is not None and index < len(chrono_at) else None
             if row.lower().startswith(prefix.lower()):
                 cleaned = scrub_rows([row])
                 if cleaned:
                     kept.append(cleaned[0])
+                    kept_at.append(at)
             else:
                 kept.append(row)
+                kept_at.append(at)
         chrono = kept
+        if chrono_at is not None:
+            chrono_at = kept_at
     record_rows = list(bot_rows)
     if chrono:
         record_rows.extend(chrono)
     if any("[I used " in row for row in record_rows):
         if chrono is not None:
             chrono = [*chrono, _RECORD_NOTE]
+            if chrono_at is not None:
+                chrono_at = [*chrono_at, None]
         else:
             bot_rows = [*bot_rows, _RECORD_NOTE]
     bot_summary = scrub_text(bot_summary) or "none"
@@ -406,7 +452,10 @@ def render_memory_prompt(
         background.append(_PAST_EPISODES + episode)
     head = "\n\n".join(background)
     tail_parts = []
-    recent = _recent_section(user_rows, bot_rows, chrono)
+    times = chrono_at if chrono is not None else None
+    if times is not None and len(times) != len(chrono or []):
+        times = None
+    recent = _recent_section(user_rows, bot_rows, chrono, times, now)
     if recent:
         tail_parts.append(recent)
     block = (standing or "").strip()
@@ -419,13 +468,84 @@ def render_memory_prompt(
     return f"{head}\n\n{tail}".strip()
 
 
-def _recent_section(user_rows: list[str], bot_rows: list[str], chrono: list[str] | None) -> str:
-    """The live rolling buffer. One timed list when timestamps exist."""
+def _ago(seconds: float) -> str:
+    seconds = max(0.0, float(seconds))
+    if seconds < 90:
+        return "just now"
+    minutes = seconds / 60.0
+    if minutes < 90:
+        n = int(round(minutes))
+        return f"{n} minute{'s' if n != 1 else ''} ago"
+    hours = seconds / 3600.0
+    if hours < 36:
+        n = int(round(hours))
+        return f"{n} hour{'s' if n != 1 else ''} ago"
+    n = int(round(seconds / 86400.0))
+    return f"{n} day{'s' if n != 1 else ''} ago"
+
+
+def _stamp(at, now: float) -> str:
+    """' [Sat Dec 26, 3:12 PM, 7 hours ago]' in local time."""
+    try:
+        at = float(at or 0.0)
+    except (TypeError, ValueError):
+        at = 0.0
+    if at <= 0:
+        return " [time unknown]"
+    from datetime import datetime
+
+    when = datetime.fromtimestamp(at)
+    clock = when.strftime("%I:%M %p").lstrip("0")
+    day = f"{when.strftime('%a %b')} {when.day}"
+    if when.year != datetime.fromtimestamp(now).year:
+        day += f", {when.year}"
+    return f" [{day}, {clock}, {_ago(now - at)}]"
+
+
+def _is_live(at, now: float) -> bool:
+    try:
+        at = float(at or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return at > 0 and (now - at) <= LIVE_WINDOW_SECONDS
+
+
+def _recent_section(
+    user_rows: list[str],
+    bot_rows: list[str],
+    chrono: list[str] | None,
+    times: list | None = None,
+    now: float | None = None,
+) -> str:
+    """The rolling buffer. With stored times, each row shows when it was sent,
+    and only rows from the last LIVE_WINDOW_SECONDS sit under the live header.
+    Older rows go under an 'earlier' header so they are not read as the turn
+    just before the latest message."""
     if chrono is not None:
         rows = [row for row in chrono if str(row).strip()]
         if not rows:
             return ""
-        return _RECENT_HEADER + "\n" + "\n".join(rows)
+        if times is None:
+            return _RECENT_HEADER + "\n" + "\n".join(rows)
+        import time as _time
+
+        now = float(now) if now is not None else _time.time()
+        earlier: list[str] = []
+        live: list[str] = []
+        for row, at in zip(chrono, times):
+            if not str(row).strip():
+                continue
+            if at is None and row == _RECORD_NOTE:
+                (live if live else earlier).append(row)
+                continue
+            stamped = f"{row}{_stamp(at, now)}"
+            (live if _is_live(at, now) else earlier).append(stamped)
+        parts = []
+        if earlier:
+            parts.append(_EARLIER_HEADER + "\n" + _EARLIER_NOTE + "\n" + "\n".join(earlier))
+        if live:
+            parts.append(_RECENT_HEADER + "\n" + "\n".join(live))
+        return "\n\n".join(parts)
     bits = [
         bit
         for bit in (
@@ -436,7 +556,9 @@ def _recent_section(user_rows: list[str], bot_rows: list[str], chrono: list[str]
     ]
     if not bits:
         return ""
-    return _RECENT_HEADER + "\n" + _RECENT_SPLIT_NOTE + "\n\n" + "\n\n".join(bits)
+    # No stored times on this path, so these rows cannot be shown to be live.
+    note = _RECENT_SPLIT_NOTE.replace("one live exchange", "one exchange")
+    return _UNTIMED_HEADER + "\n" + note + "\n\n" + "\n\n".join(bits)
 
 
 def fit_memory_prompt(
@@ -450,12 +572,20 @@ def fit_memory_prompt(
     limit: int | None = None,
     standing: str = "",
     recent_chrono: list[str] | None = None,
+    recent_chrono_at: list[float] | None = None,
+    now: float | None = None,
 ) -> str:
     """Keep the latest turn and the rolling messages. Shorten the clouds first.
 
     limit defaults to the chat-context room for the whole memory prompt.
     """
     chrono_kept = None if recent_chrono is None else _filled(recent_chrono)
+    times_kept = None
+    if chrono_kept is not None and recent_chrono_at is not None:
+        pairs = [(a, str(r).strip()) for a, r in zip(recent_chrono_at, recent_chrono) if str(r).strip()]
+        if len(recent_chrono_at) == len(recent_chrono):
+            chrono_kept = [r for _a, r in pairs]
+            times_kept = [a for a, _r in pairs]
     if limit is None:
         from core.ctx_budget import clip_latest, episode_chars, memory_chars, recent_rows
         from core.episodic import _clip_prose
@@ -465,7 +595,11 @@ def fit_memory_prompt(
         user_kept = recent_rows(_filled(user_rows))
         bot_kept = recent_rows(_filled(bot_rows))
         if chrono_kept is not None:
+            before = len(chrono_kept)
             chrono_kept = recent_rows(chrono_kept)
+            if times_kept is not None:
+                # recent_rows keeps the newest rows (a suffix of the list).
+                times_kept = times_kept[before - len(chrono_kept):] if chrono_kept else []
         if episode:
             episode = _clip_prose(episode, episode_chars()) or ""
     else:
@@ -482,6 +616,8 @@ def fit_memory_prompt(
             latest,
             standing=standing,
             recent_chrono=chrono_kept,
+            recent_chrono_at=times_kept,
+            now=now,
         )
         if len(text) <= limit:
             return text
@@ -489,6 +625,8 @@ def fit_memory_prompt(
         tail = text[at:] if at >= 0 else ""
         if len(tail) > limit and chrono_kept:
             chrono_kept.pop(0)
+            if times_kept:
+                times_kept.pop(0)
             continue
         if len(tail) > limit and user_kept:
             user_kept.pop(0)

@@ -201,7 +201,8 @@ class PromptLabels(unittest.TestCase):
         )
         self.assertIn("Your own past outputs with this person", out)
         self.assertIn("stay consistent", out)
-        self.assertIn("=== RECENT CONVERSATION (live, in order) ===", out)
+        self.assertIn(builder._UNTIMED_HEADER, out)
+        self.assertNotIn("=== RECENT CONVERSATION (live, in order) ===", out)
         self.assertIn("Your own recent replies to them, as you posted them:", out)
         self.assertIn("About this person:", out)
         self.assertIn("=== BACKGROUND MEMORY", out)
@@ -212,7 +213,8 @@ class PromptLabels(unittest.TestCase):
             limit=1000,
         )
         self.assertLessEqual(len(out), 1000)
-        self.assertIn("=== RECENT CONVERSATION (live, in order) ===", out)
+        self.assertIn(builder._UNTIMED_HEADER, out)
+        self.assertNotIn("=== RECENT CONVERSATION (live, in order) ===", out)
         self.assertIn("Your own recent replies to them", out)
         self.assertIn("=== MOST RECENT MESSAGE ===", out)
 

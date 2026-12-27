@@ -179,11 +179,32 @@ _ABOUT_CUES = re.compile(
 )
 
 
+# "Tell @x about ...", "say hi to @x", "talk to him": the speaker wants Eche
+# to address or pass something on to that person, not to hear about them.
+_ADDRESS_THEM = re.compile(
+    r"^(?:(?:please|pls|hey|yo|ok|okay|now|and|also|eche)[,\s]+)*"
+    r"(?:go\s+)?(?:tell|talk\s+to|speak\s+to|say\s+to|ask|message|dm|reply\s+to|respond\s+to|"
+    r"let|inform|remind|greet|welcome)\b(?!\s+me\b)",
+    re.IGNORECASE,
+)
+
+
 def asks_about_mentions(text: str) -> bool:
     """The message asks something or wants a view, so tagged people are the subject."""
     raw = _RAW_MENTION.sub(" ", text or "")
     raw = _AT_NAME.sub(" ", raw)
     return bool(_ABOUT_CUES.search(raw))
+
+
+def wants_mem_search(text: str) -> bool:
+    """Mem search is only for asks about a person ("what do you think about
+    @x", "what do you know about @x", "@x thoughts?"). A message that tells
+    someone something, or a reply that asks about nobody, is not one."""
+    raw = " ".join((text or "").split())
+    raw = re.sub(r"^(?:<@!?\d+>\s*)+", "", raw)
+    if _ADDRESS_THEM.search(raw):
+        return False
+    return asks_about_mentions(raw)
 
 
 def auto_call(message, bot, offered_names) -> dict | None:
@@ -200,7 +221,7 @@ def auto_call(message, bot, offered_names) -> dict | None:
             return None
         if not mentioned_targets(message, bot):
             return None
-        if not asks_about_mentions(getattr(message, "content", "") or ""):
+        if not wants_mem_search(getattr(message, "content", "") or ""):
             return None
         return {"name": TOOL_NAME, "arguments": {}}
     except Exception as exc:
@@ -460,6 +481,17 @@ async def mem_search(ctx: ToolContext, arguments: dict) -> ToolResult:
     """Look up each tagged user separately and return combined notes for the chat model."""
     try:
         message = ctx.message
+        # Only when this message asks about the person. The model sometimes
+        # calls mem_search on "Tell @x ..." or on a reply that asks about
+        # nobody (live 2026-12-26 23:05 ET). Decline, so the turn is answered
+        # normally and no usage line stays up.
+        if not wants_mem_search(getattr(message, "content", "") or ""):
+            return ToolResult(
+                text="They did not ask about that person. Answer their latest message normally.",
+                fence=False,
+                declined=True,
+                outcome="declined",
+            )
         tokens = split_users(_argument(arguments))
         resolved = await _resolve_argument_tokens(tokens[:MAX_USERS], message) if tokens else []
         extra = len(tokens) > MAX_USERS
