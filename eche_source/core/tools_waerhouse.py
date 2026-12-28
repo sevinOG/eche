@@ -495,9 +495,8 @@ async def _handle_send(ctx: ToolContext, arguments: dict) -> ToolResult:
             note = f'[Waerhouse room "{room_name}"]\nMessage posted as Eche.'
         return ToolResult(text=note, fence=False, for_model=True, status=send_status or "posted")
 
-    # Non-blocking send: mirror our sent message immediately, spawn background
-    # watcher to relay agent replies back to this Discord channel as they arrive,
-    # and confirm immediately that the message landed.
+    # Non-blocking send: mirror our sent message immediately, spawn the background
+    # 2 min / 10 min rundown check-ins, and confirm immediately that the message landed.
     room_agents = _room_agents(matched, [], eche_agent_id=eche_agent_id)
     prior_snippet = _agent_context_snippet(room_agents)
     await _invoke_mirror_hooks(ctx, sent_room, sent_msg, [])
@@ -518,6 +517,7 @@ async def _handle_send(ctx: ToolContext, arguments: dict) -> ToolResult:
             eche_agent_id=eche_agent_id,
             after_id=after_id,
             ctx=ctx,
+            sent_text=message_text,
             mirror_cb=_mirror_new_replies,
         )
     except Exception as exc:
@@ -529,7 +529,8 @@ async def _handle_send(ctx: ToolContext, arguments: dict) -> ToolResult:
     ]
     if watcher is not None:
         lines.append(
-            "Other agents in the room are waking up; their replies will be relayed back here automatically as they arrive."
+            "Other agents in the room are waking up; you'll post the owner a short rundown of what happened "
+            "there about 2 minutes and 10 minutes after this send."
         )
     else:
         lines.append(
