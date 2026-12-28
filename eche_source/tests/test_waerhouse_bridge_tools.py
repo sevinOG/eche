@@ -111,14 +111,14 @@ class TestWaerhouseBridgeTools(unittest.IsolatedAsyncioTestCase):
         permissions._reset_for_tests()
         announce.reset_for_tests()
         waerhouse_bridge.reset_for_tests()
-        tools_waerhouse.register_mirror_hook(None)
+        tools_waerhouse.reset_for_tests()
         tools_waerhouse.install()
 
     def tearDown(self):
         permissions._reset_for_tests()
         announce.reset_for_tests()
         waerhouse_bridge.reset_for_tests()
-        tools_waerhouse.register_mirror_hook(None)
+        tools_waerhouse.reset_for_tests()
         self._tmpdir.cleanup()
 
     def _hosted_bot(self, path: Path | None = None) -> _FakeBot:
@@ -426,6 +426,44 @@ class TestWaerhouseBridgeTools(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(mentions.everyone)
             self.assertFalse(mentions.users)
             self.assertFalse(mentions.roles)
+
+    async def test_lazy_mirror_hook_and_agent_context_snippet_injection(self):
+        from core import waerhouse_mirror as wm
+
+        with MockWaerhouseBridge(reply_delay_s=0.03) as srv:
+            waerhouse_bridge.configure(srv.base_url, srv.bridge_token)
+            bot = self._hosted_bot()
+            called = []
+
+            async def _fake_exchange(ctx, room, sent_msg, replies):
+                called.append((room.get("id"), len(replies)))
+
+            with patch("core.admin_tools.configured_owner_raw", return_value=str(OWNER_UID)), \
+                 patch.object(waerhouse_bridge, "INITIAL_POLL_DELAY", 0.01), \
+                 patch.object(waerhouse_bridge, "POLL_INTERVAL", 0.01), \
+                 patch.object(wm, "on_waerhouse_exchange", side_effect=_fake_exchange), \
+                 patch.object(wm, "waerhouse_agent_context_snippet", return_value="Waerhouse agent context:\n[Waerhouse agent Researcher] recent messages:\n- (Dev Chat) earlier note"):
+                # Empty when disabled
+                self.assertEqual(tools_waerhouse.waerhouse_injection(enabled=False), "")
+                # Explicit agent_ids includes snippet
+                inj_explicit = tools_waerhouse.waerhouse_injection(
+                    enabled=True, agent_ids=[("b99988877766", "Researcher")]
+                )
+                self.assertIn("earlier note", inj_explicit)
+
+                # Send triggers lazy on_waerhouse_exchange and remembers room agents
+                res = await tools.execute(
+                    "waerhouse_send",
+                    {"room": "Dev Chat", "message": "status check"},
+                    ToolContext(bot=bot, message=_make_message(OWNER_UID)),
+                )
+                self.assertTrue(res.ran)
+                self.assertEqual(called, [("r11122233344", 2)])
+                self.assertIn("earlier note", res.text)
+
+                # Subsequent waerhouse_injection(enabled=True) automatically includes snippet
+                inj_auto = tools_waerhouse.waerhouse_injection(enabled=True)
+                self.assertIn("earlier note", inj_auto)
 
     def test_derive_bridge_token_domain(self):
         # Verify Contract v1 domain matches mock_waerhouse_bridge
