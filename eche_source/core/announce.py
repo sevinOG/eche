@@ -23,6 +23,9 @@ _DISPLAY = {
     "duckduckgo": "search",
     "context_raw": "context",
     "mem_search": "mem search",
+    "waerhouse_channels": "waerhouse",
+    "waerhouse_send": "waerhouse",
+    "waerhouse_read": "waerhouse",
 }
 
 # "Making that!" was removed (owner 2026-11-18 22:06 ET): the separate

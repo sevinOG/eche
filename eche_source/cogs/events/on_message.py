@@ -33,7 +33,9 @@ import core.tools_thread  # noqa: F401  registers thread
 import core.tools_admin  # noqa: F401  registers mute, timeout, kick, ban
 import core.tools_asset  # noqa: F401  registers asset
 import core.tools_watch  # noqa: F401  registers watch_video
+import core.tools_waerhouse  # noqa: F401  registers waerhouse bridge tools
 from core.tools_asset import declined_turn_system
+from core.tools_waerhouse import WAERHOUSE_TOOLS, waerhouse_injection
 from core.admin_tools import admin_injection, admin_tools_enabled, author_is_owner
 from core.tools import (
     ToolContext,
@@ -180,7 +182,7 @@ def _public_reply(message, content: str) -> str:
     return backend_error_reply(detail, code=code)
 
 
-async def _send_reply(message, content: str):
+async def _send_reply(message, content: str, *, allowed_mentions=None):
     """Reply to the Discord message. Longer text continues in following messages."""
     from core.wait_clock import current as _wait_clock
 
@@ -188,7 +190,7 @@ async def _send_reply(message, content: str):
     if clock is not None:
         clock.posting()  # no new clock; one already there stays until the reply is up
     try:
-        return await _post_chunks(message, content)
+        return await _post_chunks(message, content, allowed_mentions=allowed_mentions)
     finally:
         if clock is not None:
             # Posted, or the send failed: the clock goes either way. The end of
@@ -236,18 +238,21 @@ def fix_mentions(text: str) -> str:
     return raw
 
 
-async def _post_chunks(message, content: str):
+async def _post_chunks(message, content: str, *, allowed_mentions=None):
     from core.client import discord_chunks
 
     content = fix_mentions(_public_reply(message, content))
     chunks = discord_chunks(content)
     if not chunks:
         return None
-    try:
-        from core.standing import reply_allowed_mentions
-        mentions = reply_allowed_mentions()
-    except Exception:
-        mentions = discord.AllowedMentions(everyone=False, users=True, roles=False, replied_user=False)
+    if allowed_mentions is not None:
+        mentions = allowed_mentions
+    else:
+        try:
+            from core.standing import reply_allowed_mentions
+            mentions = reply_allowed_mentions()
+        except Exception:
+            mentions = discord.AllowedMentions(everyone=False, users=True, roles=False, replied_user=False)
     sent = None
     for index, chunk in enumerate(chunks):
         if index == 0:
@@ -570,6 +575,7 @@ class OnMessage(commands.Cog):
         )
         watched = (tool or "").casefold() == "watch_video"
         memory_notes = (tool or "").casefold() == "mem_search"
+        waerhouse_notes = (tool or "").casefold() in WAERHOUSE_TOOLS
         reply_tokens = channel_completion_tokens()
         if memory_notes:
             # mem_search notes are what Eche remembers about the people asked
@@ -577,6 +583,10 @@ class OnMessage(commands.Cog):
             from core.tools_mem_search import follow_prompt
 
             follow = follow_prompt(prompt, notes)
+        elif waerhouse_notes:
+            from core.tools_waerhouse import follow_prompt as wh_follow_prompt
+
+            follow = wh_follow_prompt(prompt, notes)
         elif watched:
             from core.watch_auto import grounded_reply, watch_prompt, watch_reply_tokens
 
@@ -719,12 +729,23 @@ class OnMessage(commands.Cog):
             )
             sent = bool(result.quiet or not chunks)
             if not result.quiet:
+                relay_mentions = (
+                    discord.AllowedMentions.none()
+                    if (result.name or "").casefold() in WAERHOUSE_TOOLS
+                    else None
+                )
                 for index, chunk in enumerate(chunks):
                     try:
                         if index == 0:
-                            await _send_reply(message, chunk)
+                            if relay_mentions is not None:
+                                await _send_reply(message, chunk, allowed_mentions=relay_mentions)
+                            else:
+                                await _send_reply(message, chunk)
                         else:
-                            await message.channel.send(chunk)
+                            if relay_mentions is not None:
+                                await message.channel.send(chunk, allowed_mentions=relay_mentions)
+                            else:
+                                await message.channel.send(chunk)
                         sent = True
                     except Exception as e:
                         dprint(f"[on_message] tool message failed: {e}")
@@ -974,14 +995,39 @@ class OnMessage(commands.Cog):
             speaker_is_owner = await author_is_owner(self.bot, message.author)
         except Exception:
             speaker_is_owner = False
+        try:
+            from core import permissions as _perms, waerhouse_bridge as _wh_bridge
+
+            speaker_is_hosted_owner = bool(
+                _perms.hosted(self.bot)
+                and not getattr(message.author, "bot", False)
+                and not getattr(message, "webhook_id", None)
+                and await _perms.is_owner(self.bot, message.author)
+            )
+            waerhouse_visible = bool(speaker_is_hosted_owner and _wh_bridge.is_configured())
+        except Exception:
+            speaker_is_hosted_owner = False
+            waerhouse_visible = False
         # Off: admin markdown is not loaded into the prompt, and those tools
         # are left out of the list the model receives.
         admin_on = admin_tools_enabled()
         admin_visible = bool(speaker_is_owner and admin_on)
+        turn_extra_system = "\n\n".join(
+            part
+            for part in (
+                admin_injection(enabled=admin_visible),
+                waerhouse_injection(enabled=waerhouse_visible),
+            )
+            if part
+        )
         # Every offered tool, context_raw included. A plain "show me my
         # context/memory" runs the dump directly (_auto_memory_call); any
         # other memory question is left to the model.
-        offered = specs_for(speaker_is_owner=speaker_is_owner, admin_enabled=admin_on)
+        offered = specs_for(
+            speaker_is_owner=speaker_is_owner,
+            admin_enabled=admin_on,
+            speaker_is_hosted_owner=speaker_is_hosted_owner,
+        )
         # A video or audio clip on this message, or on the message it
         # replies to, is watched first; the model does not get to skip it
         # (live 2026-11-25 15:42 ET). Same gates as a model call: the
@@ -989,7 +1035,11 @@ class OnMessage(commands.Cog):
         from core.watch_auto import TOOL as WATCH_TOOL, plan as plan_watch
 
         try:
-            watch_on = WATCH_TOOL in visible_names(speaker_is_owner=speaker_is_owner, admin_enabled=admin_on)
+            watch_on = WATCH_TOOL in visible_names(
+                speaker_is_owner=speaker_is_owner,
+                admin_enabled=admin_on,
+                speaker_is_hosted_owner=speaker_is_hosted_owner,
+            )
         except Exception:
             watch_on = False
         auto_call = None
@@ -1021,7 +1071,7 @@ class OnMessage(commands.Cog):
                 user_id=message.author.id,
                 max_completion_tokens=completion_tokens,
                 tools=offered,
-                extra_system=admin_injection(enabled=admin_visible),
+                extra_system=turn_extra_system,
                 images=all_images or None,
             )
 
@@ -1030,7 +1080,11 @@ class OnMessage(commands.Cog):
             "sorry, i'm being rate limited"
         )
         calls = [] if quota_reply else list(turn.tool_calls or [])
-        names = visible_names(speaker_is_owner=speaker_is_owner, admin_enabled=admin_on)
+        names = visible_names(
+            speaker_is_owner=speaker_is_owner,
+            admin_enabled=admin_on,
+            speaker_is_hosted_owner=speaker_is_hosted_owner,
+        )
         if not calls and not quota_reply:
             # The model typed a tool call instead of using the API.
             calls = calls_from_model_text(turn.reply, names)
@@ -1047,7 +1101,7 @@ class OnMessage(commands.Cog):
                     user_id=message.author.id,
                     max_completion_tokens=max(TOOL_RETRY_TOKENS, completion_tokens),
                     tools=offered,
-                    extra_system=admin_injection(enabled=admin_visible),
+                    extra_system=turn_extra_system,
                     images=all_images or None,
                 )
                 retry_calls = list(retry.tool_calls or []) or calls_from_model_text(retry.reply, names)
@@ -1122,7 +1176,7 @@ class OnMessage(commands.Cog):
                     user_id=message.author.id,
                     max_completion_tokens=completion_tokens,
                     tools=offered,
-                    extra_system=admin_injection(enabled=admin_visible),
+                    extra_system=turn_extra_system,
                     images=all_images or None,
                 )
                 reply = turn.reply or ""
@@ -1145,7 +1199,7 @@ class OnMessage(commands.Cog):
                         if str(((spec or {}).get("function") or {}).get("name") or "") != "watch_video"
                     ] or None,
                     extra_system="\n\n".join(
-                        part for part in (admin_injection(enabled=admin_visible), AUTO_WATCH_FAILED_SYSTEM) if part
+                        part for part in (turn_extra_system, AUTO_WATCH_FAILED_SYSTEM) if part
                     ),
                     images=all_images or None,
                 )
@@ -1179,7 +1233,7 @@ class OnMessage(commands.Cog):
                         and str(((spec or {}).get("function") or {}).get("name") or "").casefold()
                         != "context_raw"
                     ] or None,
-                    extra_system=declined_turn_system(admin_injection(enabled=admin_visible)),
+                    extra_system=declined_turn_system(turn_extra_system),
                     images=all_images or None,
                 )
                 if not list(retry_turn.tool_calls or []):

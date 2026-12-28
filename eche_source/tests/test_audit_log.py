@@ -595,7 +595,10 @@ class AuditLogTests(unittest.TestCase):
             with mock.patch.object(tools_mod, "default_tools_enabled", return_value=True), \
                     mock.patch.object(tools_mod, "tool_prompt_enabled", return_value=True), \
                     mock.patch("core.admin_tools.admin_tools_enabled", return_value=True), \
-                    mock.patch("core.admin_tools.author_is_owner", new=mock.AsyncMock(return_value=True)):
+                    mock.patch("core.admin_tools.author_is_owner", new=mock.AsyncMock(return_value=True)), \
+                    mock.patch("core.permissions.hosted", return_value=True), \
+                    mock.patch("core.permissions.is_owner", new=mock.AsyncMock(return_value=True)), \
+                    mock.patch("core.waerhouse_bridge.is_configured", return_value=True):
                 original = dict(tools_mod._TOOLS)
                 try:
                     for name, tool in list(tools_mod._TOOLS.items()):
@@ -1101,7 +1104,10 @@ class AuditCompletenessTests(AuditLogTests):
             with mock.patch.object(tools_mod, "default_tools_enabled", return_value=True), \
                     mock.patch.object(tools_mod, "tool_prompt_enabled", return_value=True), \
                     mock.patch("core.admin_tools.admin_tools_enabled", return_value=True), \
-                    mock.patch("core.admin_tools.author_is_owner", new=mock.AsyncMock(return_value=True)):
+                    mock.patch("core.admin_tools.author_is_owner", new=mock.AsyncMock(return_value=True)), \
+                    mock.patch("core.permissions.hosted", return_value=True), \
+                    mock.patch("core.permissions.is_owner", new=mock.AsyncMock(return_value=True)), \
+                    mock.patch("core.waerhouse_bridge.is_configured", return_value=True):
                 original = dict(tools_mod._TOOLS)
                 try:
                     for name, tool in list(tools_mod._TOOLS.items()):

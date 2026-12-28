@@ -16,6 +16,7 @@ import core.tools_asset  # noqa: F401
 import core.tools_context  # noqa: F401
 import core.tools_mem_search  # noqa: F401
 import core.tools_thread  # noqa: F401
+import core.tools_waerhouse  # noqa: F401
 import core.tools_watch  # noqa: F401
 import core.tools_web_search  # noqa: F401
 from core import announce as A
@@ -82,6 +83,9 @@ def tool_gates():
             mock.patch.object(T, "tool_prompt_enabled", return_value=True), \
             mock.patch("core.admin_tools.admin_tools_enabled", return_value=True), \
             mock.patch("core.admin_tools.author_is_owner", new=mock.AsyncMock(return_value=True)), \
+            mock.patch("core.permissions.hosted", return_value=True), \
+            mock.patch("core.permissions.is_owner", new=mock.AsyncMock(return_value=True)), \
+            mock.patch("core.waerhouse_bridge.is_configured", return_value=True), \
             mock.patch.object(T, "_audit_tool"):
         yield
 
