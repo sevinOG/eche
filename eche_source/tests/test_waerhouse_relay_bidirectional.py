@@ -88,10 +88,34 @@ class TestWaerhouseRelayBidirectional(unittest.IsolatedAsyncioTestCase):
         waerhouse_bridge.reset_for_tests()
         announce.reset_for_tests()
 
-    # --- Item 2: Non-blocking send + async background relay ---
+    # --- Item 2: Non-blocking send + 2 min / 10 min model rundowns ---
 
-    async def test_send_returns_immediately_and_relays_replies_asynchronously(self):
-        with MockWaerhouseBridge(reply_delay_s=0.12) as srv:
+    def _rundown_patches(self, model, checkpoints=(0.05, 0.15)):
+        return (
+            patch("core.admin_tools.configured_owner_raw", return_value=str(OWNER_UID)),
+            patch("core.permissions.hosted", return_value=True),
+            patch("core.permissions.owner_uid", return_value=OWNER_UID),
+            patch.object(waerhouse_relay, "RUNDOWN_CHECKPOINTS_S", tuple(checkpoints)),
+            patch("core.client._call_groq_turn", side_effect=model),
+        )
+
+    async def _wait_watchers_done(self, timeout=5.0):
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        while loop.time() < end and waerhouse_relay.active_watcher_count() > 0:
+            await asyncio.sleep(0.01)
+        self.assertEqual(waerhouse_relay.active_watcher_count(), 0)
+
+    async def test_send_returns_immediately_and_posts_two_model_rundowns(self):
+        from core.client import ModelTurn
+
+        calls = []
+
+        async def _model(prompt, **kwargs):
+            calls.append((prompt, kwargs))
+            return ModelTurn("quick rundown: Researcher and Coder both chimed in.", "")
+
+        with MockWaerhouseBridge(reply_delay_s=0.01) as srv:
             waerhouse_bridge.configure(srv.base_url, srv.bridge_token)
             bot = _FakeBot(hosted=True)
             ch = _FakeChannel()
@@ -102,8 +126,8 @@ class TestWaerhouseRelayBidirectional(unittest.IsolatedAsyncioTestCase):
                 mirrored.append((room.get("id"), sent_msg is not None, len(replies)))
 
             tools_waerhouse.register_mirror_hook(_hook)
-
-            with patch("core.admin_tools.configured_owner_raw", return_value=str(OWNER_UID)),                  patch("core.permissions.hosted", return_value=True), patch("core.permissions.owner_uid", return_value=OWNER_UID),                  patch.object(waerhouse_relay, "RELAY_INITIAL_DELAY", 0.02),                  patch.object(waerhouse_relay, "RELAY_POLL_INTERVAL", 0.02):
+            p = self._rundown_patches(_model)
+            with p[0], p[1], p[2], p[3], p[4]:
                 t0 = asyncio.get_running_loop().time()
                 res = await tools.execute(
                     "waerhouse_send",
@@ -111,52 +135,239 @@ class TestWaerhouseRelayBidirectional(unittest.IsolatedAsyncioTestCase):
                     ToolContext(bot=bot, message=msg),
                 )
                 elapsed = asyncio.get_running_loop().time() - t0
-                # Non-blocking: returns before reply_delay_s=0.12 completes
                 self.assertTrue(res.ran)
                 self.assertEqual(res.status, "run_started")
                 self.assertIn('Message landed in "Dev Chat"', res.text)
-                self.assertLess(elapsed, 0.11)
+                self.assertNotIn("relayed", res.text)
+                self.assertLess(elapsed, 0.5)
                 self.assertEqual(waerhouse_relay.active_watcher_count(), 1)
+                # Nothing is posted between the send and the first check-in
+                await asyncio.sleep(0.03)
+                self.assertEqual([c for c, _ in ch.sent if "rundown" in c], [])
+                await self._wait_watchers_done()
 
-                # Wait for background watcher to relay replies
-                for _ in range(40):
-                    if waerhouse_relay.active_watcher_count() == 0:
-                        break
-                    await asyncio.sleep(0.02)
+            rundowns = [c for c, _ in ch.sent if "quick rundown" in c]
+            # Replies all arrived before the first check-in, so the final one is a short "nothing new".
+            self.assertEqual(len(rundowns), 1)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(any("Nothing new" in c for c, _ in ch.sent))
+            posted = [c for c, _ in ch.sent if c != "Eche used *waerhouse*!"]
+            self.assertEqual(len(posted), 2)
+            # No per-reply relay posts
+            self.assertFalse(any("[Waerhouse ·" in c for c, _ in ch.sent))
+            for content, am in ch.sent:
+                if "quick rundown" in content:
+                    self.assertIsInstance(am, discord.AllowedMentions)
+                    self.assertFalse(am.everyone)
+                    self.assertFalse(am.users)
+                    self.assertFalse(am.roles)
+            # Model call has no tools offered; prompt carries the room replies
+            for prompt, kwargs in calls:
+                self.assertIsNone(kwargs.get("tools"))
+                self.assertIn("Researcher", prompt)
+                self.assertIn("Coder", prompt)
+                self.assertIn("hey team", prompt)
+            # Mirror received sent message + replies at the check-ins
+            self.assertTrue(any(is_sent for _, is_sent, _ in mirrored))
+            self.assertEqual(sum(rc for _, is_sent, rc in mirrored if not is_sent), 2)
 
-                self.assertEqual(waerhouse_relay.active_watcher_count(), 0)
-                # Announcement + 2 relayed replies (Researcher & Coder)
-                relayed = [c for c, _ in ch.sent if "[Waerhouse · Dev Chat]" in c]
-                self.assertEqual(len(relayed), 2)
-                self.assertTrue(any("Researcher" in r for r in relayed))
-                self.assertTrue(any("Coder" in r for r in relayed))
-                # Every relayed message uses AllowedMentions.none()
-                for content, am in ch.sent:
-                    if "[Waerhouse · Dev Chat]" in content:
-                        self.assertIsInstance(am, discord.AllowedMentions)
-                        self.assertFalse(am.everyone)
-                        self.assertFalse(am.users)
-                        self.assertFalse(am.roles)
-                # Mirror received sent message + relayed replies
-                self.assertTrue(any(is_sent for _, is_sent, _ in mirrored))
-                self.assertTrue(any(rc > 0 for _, _, rc in mirrored))
+    async def test_default_checkpoints_are_two_and_ten_minutes(self):
+        self.assertEqual(tuple(waerhouse_relay.RUNDOWN_CHECKPOINTS_S), (120, 600))
 
-    async def test_watcher_survives_deleted_channel_without_crash(self):
+    async def test_empty_early_checkpoint_is_silent_and_final_says_nothing_came_back(self):
+        calls = []
+
+        async def _model(prompt, **kwargs):
+            calls.append(prompt)
+            raise AssertionError("model should not be called when nothing came back")
+
+        bot = _FakeBot(hosted=True)
+        ch = _FakeChannel()
+        msg = _make_message(OWNER_UID, channel=ch)
+
+        async def _empty_room(room_id, *, after="", limit=25):
+            return {"room": {"id": room_id, "name": "Dev Chat"}, "messages": []}
+
+        async def _no_run(run_id, *, after=""):
+            return {"status": "completed", "finished": True, "messages": []}
+
+        p = self._rundown_patches(_model, checkpoints=(0.03, 0.08))
+        with p[0], p[1], p[2], p[3], p[4], patch.object(waerhouse_bridge, "read_messages", side_effect=_empty_room), patch.object(waerhouse_bridge, "get_run", side_effect=_no_run):
+            task = waerhouse_relay.start_run_watcher(
+                run_id="run-empty",
+                room={"id": "r11122233344", "name": "Dev Chat"},
+                eche_agent_id="a11122233344",
+                after_id="m-sent",
+                ctx=ToolContext(bot=bot, message=msg),
+            )
+            self.assertIsNotNone(task)
+            await asyncio.sleep(0.05)
+            self.assertEqual(ch.sent, [])
+            await asyncio.wait_for(task, timeout=2.0)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(ch.sent), 1)
+        self.assertIn("Nothing came back", ch.sent[0][0])
+        self.assertIn("Dev Chat", ch.sent[0][0])
+
+    async def test_final_checkpoint_without_new_messages_posts_short_nothing_new(self):
+        from core.client import ModelTurn
+
+        calls = []
+
+        async def _model(prompt, **kwargs):
+            calls.append(prompt)
+            return ModelTurn("Researcher answered.", "")
+
+        rows = [{"id": "m2", "role": "agent", "speaker_id": "b1", "speaker_name": "Researcher", "text": "done", "kind": "chat"}]
+
+        async def _room(room_id, *, after="", limit=25):
+            return {"messages": list(rows)}
+
+        async def _run(run_id, *, after=""):
+            return {"status": "completed", "finished": True, "messages": []}
+
+        ch = _FakeChannel()
+        msg = _make_message(OWNER_UID, channel=ch)
+        p = self._rundown_patches(_model, checkpoints=(0.02, 0.06))
+        with p[0], p[1], p[2], p[3], p[4], patch.object(waerhouse_bridge, "read_messages", side_effect=_room), patch.object(waerhouse_bridge, "get_run", side_effect=_run):
+            task = waerhouse_relay.start_run_watcher(
+                run_id="run-nonew",
+                room={"id": "r1", "name": "Dev Chat"},
+                eche_agent_id="a-eche",
+                after_id="m1",
+                ctx=ToolContext(bot=_FakeBot(hosted=True), message=msg),
+            )
+            await asyncio.wait_for(task, timeout=2.0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([c for c, _ in ch.sent], ["Researcher answered.", 'Nothing new in "Dev Chat" since the earlier rundown.'])
+
+    async def test_model_failure_falls_back_to_deterministic_summary(self):
+        async def _model(prompt, **kwargs):
+            raise RuntimeError("model down")
+
+        rows = [
+            {"id": "m1", "role": "agent", "speaker_id": "a-eche", "speaker_name": "Eche", "text": "hey team", "kind": "chat"},
+            {"id": "m2", "role": "agent", "speaker_id": "b1", "speaker_name": "Researcher", "text": "build is green @everyone", "kind": "chat"},
+        ]
+
+        async def _room(room_id, *, after="", limit=25):
+            # Simulate a room read whose cursor was unknown: it returns the last messages.
+            return {"messages": list(rows)}
+
+        async def _run(run_id, *, after=""):
+            return {"status": "running", "finished": False, "messages": []}
+
+        ch = _FakeChannel()
+        msg = _make_message(OWNER_UID, channel=ch)
+        p = self._rundown_patches(_model, checkpoints=(0.02, 0.05))
+        with p[0], p[1], p[2], p[3], p[4], patch.object(waerhouse_bridge, "read_messages", side_effect=_room), patch.object(waerhouse_bridge, "get_run", side_effect=_run):
+            task = waerhouse_relay.start_run_watcher(
+                run_id="run-fallback",
+                room={"id": "r1", "name": "Dev Chat"},
+                eche_agent_id="a-eche",
+                after_id="m1",
+                ctx=ToolContext(bot=_FakeBot(hosted=True), message=msg),
+            )
+            await asyncio.wait_for(task, timeout=2.0)
+        texts = [c for c, _ in ch.sent]
+        self.assertEqual(len(texts), 2)
+        self.assertIn("Researcher", texts[0])
+        self.assertIn("rundown", texts[0])
+        self.assertNotIn("hey team", texts[0])
+        self.assertNotIn("@everyone", texts[0])
+        self.assertIn("still looks like it's running", texts[0])
+        self.assertIn("Nothing new", texts[1])
+
+    async def test_model_safety_refusal_posts_nothing(self):
+        from core.blocklist import REFUSAL
+        from core.client import ModelTurn
+
+        async def _model(prompt, **kwargs):
+            return ModelTurn(REFUSAL, "")
+
+        rows = [{"id": "m2", "role": "agent", "speaker_id": "b1", "speaker_name": "Researcher", "text": "hello", "kind": "chat"}]
+
+        async def _room(room_id, *, after="", limit=25):
+            return {"messages": list(rows)}
+
+        async def _run(run_id, *, after=""):
+            return {"status": "completed", "finished": True, "messages": []}
+
+        ch = _FakeChannel()
+        msg = _make_message(OWNER_UID, channel=ch)
+        p = self._rundown_patches(_model, checkpoints=(0.02, 0.04))
+        with p[0], p[1], p[2], p[3], p[4], patch.object(waerhouse_bridge, "read_messages", side_effect=_room), patch.object(waerhouse_bridge, "get_run", side_effect=_run):
+            task = waerhouse_relay.start_run_watcher(
+                run_id="run-refusal",
+                room={"id": "r1", "name": "Dev Chat"},
+                eche_agent_id="a-eche",
+                after_id="m1",
+                ctx=ToolContext(bot=_FakeBot(hosted=True), message=msg),
+            )
+            await asyncio.wait_for(task, timeout=2.0)
+        self.assertEqual(ch.sent, [])
+
+    async def test_model_rundown_goes_through_outbound_safety_filter(self):
+        from core.client import ModelTurn
+
+        async def _model(prompt, **kwargs):
+            return ModelTurn("sure, here is a 12 year old child", "")
+
+        rows = [{"id": "m2", "role": "agent", "speaker_id": "b1", "speaker_name": "Researcher", "text": "hello", "kind": "chat"}]
+
+        async def _room(room_id, *, after="", limit=25):
+            return {"messages": list(rows)}
+
+        async def _run(run_id, *, after=""):
+            return {"status": "completed", "finished": True, "messages": []}
+
+        ch = _FakeChannel()
+        msg = _make_message(OWNER_UID, channel=ch)
+        p = self._rundown_patches(_model, checkpoints=(0.02, 0.04))
+        with p[0], p[1], p[2], p[3], p[4], patch.object(waerhouse_bridge, "read_messages", side_effect=_room), patch.object(waerhouse_bridge, "get_run", side_effect=_run):
+            task = waerhouse_relay.start_run_watcher(
+                run_id="run-unsafe",
+                room={"id": "r1", "name": "Dev Chat"},
+                eche_agent_id="a-eche",
+                after_id="m1",
+                ctx=ToolContext(bot=_FakeBot(hosted=True), message=msg),
+            )
+            await asyncio.wait_for(task, timeout=2.0)
+        self.assertFalse(any("12 year old" in c for c, _ in ch.sent))
+
+    async def test_rundown_task_is_cancelled_cleanly(self):
+        ch = _FakeChannel(fail_send=True)
+        msg = _make_message(OWNER_UID, channel=ch)
+        with patch("core.admin_tools.configured_owner_raw", return_value=str(OWNER_UID)), patch("core.permissions.hosted", return_value=True):
+            task = waerhouse_relay.start_run_watcher(
+                run_id="run-cancel",
+                room={"id": "r11122233344", "name": "Dev Chat"},
+                eche_agent_id="a11122233344",
+                after_id="",
+                ctx=ToolContext(bot=_FakeBot(hosted=True), message=msg),
+            )
+            self.assertIsNotNone(task)
+            self.assertEqual(waerhouse_relay.active_watcher_count(), 1)
+            waerhouse_relay.cancel_all_watchers()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2.0)
+            self.assertTrue(task.cancelled())
+            self.assertEqual(waerhouse_relay.active_watcher_count(), 0)
+        self.assertEqual(ch.sent, [])
+
+    async def test_rundown_survives_deleted_channel_without_crash(self):
         with MockWaerhouseBridge(reply_delay_s=0.02) as srv:
             waerhouse_bridge.configure(srv.base_url, srv.bridge_token)
             bot = _FakeBot(hosted=True)
             bad_ch = _FakeChannel(fail_send=True)
             msg = _make_message(OWNER_UID, channel=bad_ch)
-            with patch("core.admin_tools.configured_owner_raw", return_value=str(OWNER_UID)),                  patch("core.permissions.hosted", return_value=True):
+            with patch("core.admin_tools.configured_owner_raw", return_value=str(OWNER_UID)), patch("core.permissions.hosted", return_value=True), patch.object(waerhouse_relay, "RUNDOWN_CHECKPOINTS_S", (0.02, 0.04)):
                 task = waerhouse_relay.start_run_watcher(
                     run_id="run-missing",
                     room={"id": "r11122233344", "name": "Dev Chat"},
                     eche_agent_id="a11122233344",
                     after_id="",
                     ctx=ToolContext(bot=bot, message=msg),
-                    max_wait_s=0.5,
-                    poll_interval_s=0.02,
-                    initial_delay_s=0.01,
                 )
                 self.assertIsNotNone(task)
                 await asyncio.wait_for(task, timeout=2.0)
@@ -165,7 +376,7 @@ class TestWaerhouseRelayBidirectional(unittest.IsolatedAsyncioTestCase):
     async def test_watcher_refuses_non_owner(self):
         bot = _FakeBot(hosted=True)
         msg = _make_message(OTHER_UID)
-        with patch("core.admin_tools.configured_owner_raw", return_value=str(OWNER_UID)),              patch("core.permissions.hosted", return_value=True):
+        with patch("core.admin_tools.configured_owner_raw", return_value=str(OWNER_UID)), patch("core.permissions.hosted", return_value=True):
             task = waerhouse_relay.start_run_watcher(
                 run_id="run-123",
                 room={"id": "r1", "name": "Room"},

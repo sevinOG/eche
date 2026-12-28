@@ -340,6 +340,12 @@ class Eche(commands.Bot):
 
     async def close(self):
         try:
+            import core.waerhouse_relay as _wh_relay
+
+            _wh_relay.cancel_all_watchers()
+        except Exception:
+            pass
+        try:
             from core.audit import safe_activity, close as close_audit
             safe_activity("shutdown", outcome="success")
             close_audit()
