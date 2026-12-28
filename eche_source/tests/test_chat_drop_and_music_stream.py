@@ -221,7 +221,16 @@ class EmptyTurnTests(unittest.TestCase):
         self.assertEqual(empty[0]["reason"], reason)
         self.assertEqual(empty[0]["user_id"], 186263638472916992)
         self.assertTrue(any(line.startswith("No reply to Danetta: " + reason) for line in gui), gui)
-        remember_bot.assert_not_awaited()  # the fallback is not remembered as Eche's words
+        # The canned fallback wording is never remembered as Eche's words;
+        # non-safety failures record a factual bracketed failure note instead.
+        expected_note = om.EMPTY_HISTORY_NOTES.get(reason, "")
+        if expected_note:
+            remember_bot.assert_awaited_once()
+            stored = remember_bot.await_args.args[-1]
+            self.assertEqual(stored, expected_note)
+            self.assertNotIn(om.empty_reply_text(reason), stored)
+        else:
+            remember_bot.assert_not_awaited()
 
     def test_cut_and_unrepaired(self):
         out = self._turn([ModelTurn("", "", [], False, True)], settle=ModelTurn("", "", [], False, False))
