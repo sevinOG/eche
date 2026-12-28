@@ -382,6 +382,22 @@ EMPTY_REPLY_TEXTS = {
     EMPTY_DECLINED_TOOLCALL: "I tried to use a tool for that but couldn't finish the reply. Try asking again?",
 }
 
+# Factual history records for non-safety failures so the next turn knows the
+# previous reply failed (and answers the user's question from history) instead
+# of inventing a story. Safety withholdings (rules quote, reasoning leak) are
+# intentionally omitted and never remembered.
+EMPTY_HISTORY_NOTES = {
+    EMPTY_CUT_UNREPAIRED: "[my previous reply got cut off and failed; I sent an error fallback instead of answering]",
+    EMPTY_TRACE: "[my previous reply came back empty; I sent an error fallback instead of answering]",
+    EMPTY_DECLINED_EMPTY: "[my previous reply failed after a tool was declined; I sent an error fallback instead of answering]",
+    EMPTY_DECLINED_TOOLCALL: "[my previous reply failed because a tool call did not finish; I sent an error fallback instead of answering]",
+}
+
+NO_TOOLS_FINAL_SYSTEM = (
+    "Answer the user's message directly in plain chat from the conversation "
+    "and what you know. Do not call any tools."
+)
+
 
 def backend_error_reply(detail: str, code: str = "") -> str:
     """A specific, fixed sentence for a backend error. Never repeats provider text.
@@ -522,11 +538,19 @@ AUTO_WATCH_FAILED_SYSTEM = (
 AUTO_WATCH_FAILED_REPLY = "I couldn't watch that clip this time."
 
 
+REPLIED_TO_MAX_CHARS = 2400
+REPLIED_TO_EDGE_CHARS = 1150
+
+
 def _replied_to_block(message, bot) -> str:
     """The earlier message this Discord reply points at, as a prompt block."""
     try:
         ref = getattr(message, "reference", None)
-        resolved = getattr(ref, "resolved", None) if ref is not None else None
+        resolved = (
+            getattr(ref, "resolved", None) or getattr(ref, "cached_message", None)
+            if ref is not None
+            else None
+        )
         if resolved is None or not hasattr(resolved, "attachments"):
             return ""
         if getattr(resolved, "id", None) == getattr(message, "id", None):
@@ -540,8 +564,12 @@ def _replied_to_block(message, bot) -> str:
             who = "your earlier message (Eche)"
         else:
             who = f"{getattr(author, 'name', None) or 'someone'}'s earlier message"
-        if len(text) > 1500:
-            text = text[:700].rstrip() + " […] " + text[-700:].lstrip()
+        if len(text) > REPLIED_TO_MAX_CHARS:
+            text = (
+                text[:REPLIED_TO_EDGE_CHARS].rstrip()
+                + " […] "
+                + text[-REPLIED_TO_EDGE_CHARS:].lstrip()
+            )
         return (
             f"The message they are replying to, {who}:\n{text}\n"
             "(Their latest message below answers or refers to that message.)"
@@ -1346,7 +1374,10 @@ class OnMessage(commands.Cog):
                     extra_system=declined_turn_system(turn_extra_system),
                     images=all_images or None,
                 )
-                if not list(retry_turn.tool_calls or []):
+                if retry_turn.quota:
+                    quota_reply = True
+                    reply = retry_turn.reply or ""
+                elif not list(retry_turn.tool_calls or []):
                     reply = retry_turn.reply or ""
                     if placeholder_reply(reply):
                         reply = ""
@@ -1354,11 +1385,78 @@ class OnMessage(commands.Cog):
                         empty_reason = EMPTY_DECLINED_EMPTY
                 else:
                     # The retry was offered no gated tool but still asked for
-                    # one; there is no text to post.
+                    # one; fall back to a final no-tools call below.
                     empty_reason = EMPTY_DECLINED_TOOLCALL
             except Exception as e:
                 dprint(f"[on_message] declined-tool reply failed: {type(e).__name__}")
                 empty_reason = EMPTY_DECLINED_EMPTY
+            if not reply.strip() and not quota_reply:
+                # One final no-tools call: drops all tool schemas (freeing
+                # context budget too) so the model answers directly in chat
+                # instead of hitting the canned fallback.
+                try:
+                    final_turn = await call_groq_turn(
+                        prompt,
+                        user_id=message.author.id,
+                        max_completion_tokens=completion_tokens,
+                        tools=None,
+                        include_tool_note=False,
+                        extra_system="\n\n".join(
+                            part
+                            for part in (
+                                declined_turn_system(turn_extra_system),
+                                NO_TOOLS_FINAL_SYSTEM,
+                            )
+                            if part
+                        ),
+                        images=all_images or None,
+                    )
+                    if final_turn.quota:
+                        quota_reply = True
+                        reply = final_turn.reply or ""
+                        empty_reason = ""
+                    elif not list(final_turn.tool_calls or []):
+                        final_reply = final_turn.reply or ""
+                        if placeholder_reply(final_reply):
+                            final_reply = ""
+                        if final_reply.strip():
+                            reply = final_reply
+                            empty_reason = ""
+                except Exception as e:
+                    dprint(f"[on_message] declined-tool final no-tools reply failed: {type(e).__name__}")
+        elif (
+            calls
+            and not ran_tools
+            and not reply.strip()
+            and not quota_reply
+            and not auto_call
+            and not memory_call
+        ):
+            # A tool call errored or finished without posting a reply. Make one
+            # final no-tools call to answer directly from what we have.
+            try:
+                final_turn = await call_groq_turn(
+                    prompt,
+                    user_id=message.author.id,
+                    max_completion_tokens=completion_tokens,
+                    tools=None,
+                    include_tool_note=False,
+                    extra_system="\n\n".join(
+                        part for part in (turn_extra_system, NO_TOOLS_FINAL_SYSTEM) if part
+                    ),
+                    images=all_images or None,
+                )
+                if final_turn.quota:
+                    quota_reply = True
+                    reply = final_turn.reply or ""
+                elif not list(final_turn.tool_calls or []):
+                    final_reply = final_turn.reply or ""
+                    if placeholder_reply(final_reply):
+                        final_reply = ""
+                    if final_reply.strip():
+                        reply = final_reply
+            except Exception as e:
+                dprint(f"[on_message] tool-error final no-tools reply failed: {type(e).__name__}")
 
         if not ran_tools and reply.strip() and not quota_reply:
             # No typed "[Watched ...]" records, no "watching it now" when
@@ -1436,6 +1534,11 @@ class OnMessage(commands.Cog):
         if asked in ("(no text)", "(no content)") and note not in ("", "(no text)", "(no content)"):
             asked = note
         said_all = tool_said if ran_tools else ([reply] if reply.strip() else [])
+        failed_note = (
+            EMPTY_HISTORY_NOTES.get(empty_reason, "")
+            if (not ran_tools and not reply.strip() and not quota_reply)
+            else ""
+        )
         refused_turn = bool(said_all) and all(is_refusal_text(s) for s in said_all)
         key = key_from_message(message)
         said_join = "\n".join(s for s in said_all if s)
@@ -1464,15 +1567,20 @@ class OnMessage(commands.Cog):
                     )
                 except Exception as e:
                     dprint(f"[on_message] user memory store failed: {e}")
-                if tools_used or (not ran_tools and reply.strip()):
+                if tools_used or (not ran_tools and reply.strip()) or failed_note:
                     # Eche's own record of this turn: what it did and what it
                     # posted. A tool turn keeps both the action and the words.
+                    # A non-safety empty fallback records a factual failure note
+                    # (never the canned fallback wording) so the next turn does
+                    # not invent an explanation.
                     from core.memory_lines import bot_memory_line, bot_output_record
 
                     if ran_tools:
                         said = bot_output_record("", tool_said, tool_actions)
-                    else:
+                    elif reply.strip():
                         said = reply
+                    else:
+                        said = failed_note
                     if not str(said or "").strip():
                         said = bot_memory_line("", tools_used)
                     try:
@@ -1486,7 +1594,7 @@ class OnMessage(commands.Cog):
                         dprint(f"[on_message] bot memory store failed: {e}")
             if not refused_turn:
                 await self._record_server_line(
-                    message, asked, episode_lines, reply=said_join
+                    message, asked, episode_lines, reply=said_join or failed_note
                 )
 
         if not refused_turn:

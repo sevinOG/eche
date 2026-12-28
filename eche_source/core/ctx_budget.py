@@ -574,6 +574,26 @@ def fit_user_turn(
     return out
 
 
+_MIN_PROMPT_TOKENS = 512
+_REPLIED_TO_MARKER = "The message they are replying to, "
+
+
+def _clip_middle(text: str, room: int) -> str:
+    """Keep the start and end of text within room chars."""
+    body = str(text or "").strip()
+    if room <= 0 or not body:
+        return ""
+    if len(body) <= room:
+        return body
+    mark = " […] "
+    if room < len(mark) + 16:
+        return body[: max(1, room - 1)].rstrip() + _ELLIPSIS
+    avail = room - len(mark)
+    tail_n = avail // 2
+    head_n = avail - tail_n
+    return body[:head_n].rstrip() + mark + body[-tail_n:].lstrip()
+
+
 def _fit_user_turn(
     prompt: str,
     *,
@@ -584,23 +604,39 @@ def _fit_user_turn(
     text = str(prompt or "")
     room = budget.available_chars
     # A reserved reply (the llama.cpp thinking budget is often a quarter of
-    # the window) must not evict the latest message. Shrink that reservation
-    # first. An empty user turn is how a fluent reply ignored the channel
-    # (live 2026-11-30).
-    if room <= 0 and text:
-        bound = budget.fixed_tokens
-        for candidate in (DEFAULT_REPLY_TOKENS, 0):
-            if candidate >= budget.reply_tokens:
-                continue
-            retry = current_budget(fixed_tokens=bound, reply_tokens=candidate)
-            if retry.available_chars > 0:
+    # the window) must not evict the latest message or starve recent history
+    # and a replied-to message down to ~200 chars (live 2026-11-30 and
+    # 2026-12-28). Shrink that reservation first when the prompt does not fit.
+    if text:
+        need = min(est_tokens(text), _MIN_PROMPT_TOKENS)
+        starved = (
+            (len(text) > room or est_tokens(text) > budget.available_tokens)
+            and budget.available_tokens < need
+            and budget.reply_tokens > DEFAULT_REPLY_TOKENS
+        )
+        if room <= 0 or starved:
+            orig_reply = budget.reply_tokens
+            bound = budget.fixed_tokens
+            best = budget
+            for candidate in (512, 256, 128, DEFAULT_REPLY_TOKENS):
+                if candidate >= orig_reply:
+                    continue
+                retry = current_budget(fixed_tokens=bound, reply_tokens=candidate)
+                if retry.available_chars > best.available_chars:
+                    best = retry
+                if retry.available_tokens >= need:
+                    break
+            if best.available_chars <= 0 and orig_reply > 0:
+                retry0 = current_budget(fixed_tokens=bound, reply_tokens=0)
+                if retry0.available_chars > 0:
+                    best = retry0
+            if best.reply_tokens < orig_reply and best.available_chars > room:
                 _note_clip(
                     "reply",
-                    f"Reserved reply cut from {budget.reply_tokens} to {candidate} tokens",
+                    f"Reserved reply cut from {orig_reply} to {best.reply_tokens} tokens",
                 )
-                budget = retry
+                budget = best
                 room = budget.available_chars
-                break
     if room <= 0:
         header = "=== MOST RECENT MESSAGE ==="
         idx = text.rfind(header)
@@ -624,10 +660,14 @@ def _fit_user_turn(
         # The newest conversation (recent messages, Eche's own last replies,
         # the message being replied to) sits at the END of the head, right
         # before the latest message. Older summaries sit at the start. Keep
-        # the end and drop the oldest lines (live 2026-12-21: keeping the
-        # start cut Eche's own last question off, and "Yeah do a specific
-        # one" got "A specific what?").
-        head = _keep_newest(head, head_room)
+        # the end and drop the oldest lines (live 2026-12-21). If the
+        # replied-to block itself is larger than head_room, keep both its
+        # start (names/topic) and its end instead of chopping off its start.
+        rpos = head.rfind(_REPLIED_TO_MARKER)
+        if rpos >= 0 and len(head) - rpos > head_room:
+            head = _clip_middle(head[rpos:], head_room)
+        else:
+            head = _keep_newest(head, head_room)
     if not head:
         return tail
     joined = f"{head}\n\n{tail}"
