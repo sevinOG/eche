@@ -633,6 +633,95 @@ class OnMessage(commands.Cog):
 
         return strip_action_markers(spoken) or spoken, False
 
+    async def _waerhouse_continue(self, message, prompt: str, notes: str, tool: str, status: str):
+        """One more model step, with the Waerhouse tools, after a listing-only result.
+
+        Live 2026-12-28: the owner asked Eche to send into the "waerhouse test
+        channel". The model listed rooms with waerhouse_channels, and the reply
+        written from those notes had no tools, so it said it had no send tool.
+        Returns (spoken, quota) when this step handled the turn, else None so
+        the caller writes the reply from the notes as before.
+        Only for the hosted owner with the bridge configured; every tool call
+        still goes through execute(), which re-checks the owner tier.
+        """
+        from core.tools_waerhouse import continuation_prompt, listing_only
+
+        if not listing_only(tool, status):
+            return None
+        try:
+            from core import permissions as _perms, waerhouse_bridge as _wh_bridge
+            from core.tools import specs_for
+
+            author = getattr(message, "author", None)
+            if (
+                author is None
+                or getattr(author, "bot", False)
+                or getattr(message, "webhook_id", None)
+                or not _perms.hosted(self.bot)
+                or not await _perms.is_owner(self.bot, author)
+                or not _wh_bridge.is_configured()
+            ):
+                return None
+            offered = [
+                spec for spec in specs_for(
+                    speaker_is_owner=False,
+                    admin_enabled=False,
+                    speaker_is_hosted_owner=True,
+                )
+                if str(((spec or {}).get("function") or {}).get("name") or "").casefold() in WAERHOUSE_TOOLS
+            ]
+            if not offered:
+                return None
+        except Exception as exc:
+            dprint(f"[on_message] waerhouse continue gate failed: {type(exc).__name__}")
+            return None
+
+        from core.client import call_groq_turn, channel_completion_tokens
+
+        follow = continuation_prompt(prompt, notes)
+        try:
+            turn = await call_groq_turn(
+                follow,
+                user_id=getattr(author, "id", None),
+                max_completion_tokens=max(TOOL_RETRY_TOKENS, channel_completion_tokens()),
+                tools=offered,
+                include_tool_note=True,
+                job="lookup",
+            )
+        except Exception as exc:
+            dprint(f"[on_message] waerhouse continue failed: {type(exc).__name__}")
+            return None
+        if turn.quota:
+            return None
+        names = {
+            str(((spec or {}).get("function") or {}).get("name") or "") for spec in offered
+        }
+        calls = list(turn.tool_calls or []) or calls_from_model_text(turn.reply, names)
+        chosen = None
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            cname = str(call.get("name") or "")
+            if cname.casefold() in WAERHOUSE_TOOLS and cname.casefold() in {n.casefold() for n in names}:
+                chosen = call
+                break
+        if chosen is None:
+            spoken = (turn.reply or "").strip()
+            if not spoken or calls:
+                return None
+            from core.watch_auto import strip_action_markers
+
+            return strip_action_markers(spoken) or spoken, False
+
+        ctx = ToolContext(bot=self.bot, message=message)
+        result = await execute(str(chosen.get("name") or ""), chosen.get("arguments") or {}, ctx)
+        if not result.ran:
+            return None
+        if not result.for_model:
+            return (result.text or "").strip(), False
+        # Second listing in a row: stop here and answer from those notes.
+        return await self._speak_lookup(prompt, result.text, tool=result.name)
+
     async def _deliver_tool_calls(self, message: discord.Message, calls: list, prompt: str):
         """
         Run the model's tool calls. The visible line is the announcement,
@@ -651,7 +740,8 @@ class OnMessage(commands.Cog):
         seen: set[str] = set()
         lookup_quota = False
         declined = False
-        for call in calls[:3]:
+        batch = calls[:3]
+        for call_index, call in enumerate(batch):
             if not isinstance(call, dict):
                 continue
             name = str(call.get("name") or "")
@@ -704,7 +794,27 @@ class OnMessage(commands.Cog):
             tools_used.append(name)
             spoken = result.text
             if result.for_model:
-                spoken, this_quota = await self._speak_lookup(prompt, result.text, tool=result.name)
+                continued = None
+                if (result.name or "").casefold() in WAERHOUSE_TOOLS and not any(
+                    isinstance(later, dict)
+                    and str(later.get("name") or "").casefold() in WAERHOUSE_TOOLS
+                    for later in batch[call_index + 1:]
+                ):
+                    try:
+                        continued = await self._waerhouse_continue(
+                            message,
+                            prompt,
+                            result.text,
+                            result.name,
+                            getattr(result, "status", "") or "",
+                        )
+                    except Exception as exc:
+                        dprint(f"[on_message] waerhouse continue error: {type(exc).__name__}")
+                        continued = None
+                if continued is not None:
+                    spoken, this_quota = continued
+                else:
+                    spoken, this_quota = await self._speak_lookup(prompt, result.text, tool=result.name)
                 if this_quota or (spoken or "").strip().lower().startswith(
                     "sorry, i'm being rate limited"
                 ):
