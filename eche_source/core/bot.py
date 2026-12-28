@@ -193,6 +193,13 @@ class Eche(commands.Bot):
         except Exception as exc:
             print(f"[owner-tier] register failed: {type(exc).__name__}")
 
+        # WAERHOUSE BRIDGE TOOLS: owner-only tools (inactive unless hosted + configured)
+        try:
+            from core.tools_waerhouse import install as install_waerhouse_tools
+            install_waerhouse_tools()
+        except Exception as exc:
+            dprint(f"[waerhouse-bridge] tool install failed: {type(exc).__name__}")
+
         # LOAD OPT-IN STATE
         from core.opt_in_manager import load_opted_in
         self.context_opted_in = load_opted_in()

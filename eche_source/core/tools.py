@@ -23,6 +23,7 @@ from core.debuglog import dprint
 
 ACCESS_ANYONE = "anyone"
 ACCESS_OWNER = "owner"
+ACCESS_HOSTED_OWNER = "hosted_owner"
 
 _FENCE_OVERHEAD = 8  # ```\n + \n```
 
@@ -153,7 +154,24 @@ def tool_prompt_enabled(name: str) -> bool:
     return prompt_choice(stored, default=True)
 
 
-def _offered(tool: Tool, *, public_on: bool, speaker_is_owner: bool, admin_enabled: bool) -> bool:
+def _offered(
+    tool: Tool,
+    *,
+    public_on: bool,
+    speaker_is_owner: bool,
+    admin_enabled: bool,
+    speaker_is_hosted_owner: bool = False,
+) -> bool:
+    if tool.access == ACCESS_HOSTED_OWNER:
+        if not speaker_is_hosted_owner:
+            return False
+        if tool.available is not None:
+            try:
+                if not tool.available():
+                    return False
+            except Exception:
+                return False
+        return True
     if tool.access != ACCESS_OWNER and not public_on:
         return False
     if tool.name != "asset" and tool.access != ACCESS_OWNER and not tool_prompt_enabled(tool.name):
@@ -174,7 +192,12 @@ def _offered(tool: Tool, *, public_on: bool, speaker_is_owner: bool, admin_enabl
     return _admin_visible(tool, speaker_is_owner=speaker_is_owner, admin_enabled=admin_enabled)
 
 
-def visible_names(*, speaker_is_owner: bool, admin_enabled: bool) -> set[str]:
+def visible_names(
+    *,
+    speaker_is_owner: bool,
+    admin_enabled: bool,
+    speaker_is_hosted_owner: bool = False,
+) -> set[str]:
     """Tool names the model is allowed to see on this turn."""
     public_on = default_tools_enabled()
     return {
@@ -185,6 +208,7 @@ def visible_names(*, speaker_is_owner: bool, admin_enabled: bool) -> set[str]:
             public_on=public_on,
             speaker_is_owner=speaker_is_owner,
             admin_enabled=admin_enabled,
+            speaker_is_hosted_owner=speaker_is_hosted_owner,
         )
     }
 
@@ -202,7 +226,12 @@ def _resolve(name: str) -> Tool | None:
     return None
 
 
-def specs_for(*, speaker_is_owner: bool, admin_enabled: bool = False) -> list[dict]:
+def specs_for(
+    *,
+    speaker_is_owner: bool,
+    admin_enabled: bool = False,
+    speaker_is_hosted_owner: bool = False,
+) -> list[dict]:
     """OpenAI-style tool list. Admin tools are omitted unless the toggle is on."""
     public_on = default_tools_enabled()
     specs = []
@@ -212,6 +241,7 @@ def specs_for(*, speaker_is_owner: bool, admin_enabled: bool = False) -> list[di
             public_on=public_on,
             speaker_is_owner=speaker_is_owner,
             admin_enabled=admin_enabled,
+            speaker_is_hosted_owner=speaker_is_hosted_owner,
         ):
             continue
         specs.append(
@@ -244,12 +274,37 @@ async def execute(name: str, arguments: dict | None, ctx: ToolContext) -> ToolRe
         _audit_tool(name or "", "error", ctx)
         return ToolResult(name=name or "", ran=False)
 
-    if tool.access != ACCESS_OWNER and not default_tools_enabled():
+    if tool.access == ACCESS_ANYONE and not default_tools_enabled():
         _audit_tool(tool.name, "refusal", ctx)
         return ToolResult(name=tool.name, ran=False)
-    if tool.access != ACCESS_OWNER and not tool_prompt_enabled(tool.name):
+    if tool.access == ACCESS_ANYONE and not tool_prompt_enabled(tool.name):
         _audit_tool(tool.name, "refusal", ctx)
         return ToolResult(name=tool.name, ran=False)
+
+    if tool.access == ACCESS_HOSTED_OWNER:
+        allowed = False
+        try:
+            from core import permissions as _perms
+
+            bot_obj = getattr(ctx, "bot", None) if ctx is not None else None
+            msg_obj = getattr(ctx, "message", None) if ctx is not None else None
+            author = getattr(msg_obj, "author", None) if msg_obj is not None else None
+            if (
+                bot_obj is not None
+                and msg_obj is not None
+                and author is not None
+                and not getattr(author, "bot", False)
+                and not getattr(msg_obj, "webhook_id", None)
+                and _perms.hosted(bot_obj)
+                and await _perms.is_owner(bot_obj, author)
+            ):
+                allowed = True if tool.available is None else bool(tool.available())
+        except Exception as e:
+            dprint(f"[tools] hosted owner check failed for {tool.name}: {type(e).__name__}")
+            allowed = False
+        if not allowed:
+            _audit_tool(tool.name, "refusal", ctx)
+            return ToolResult(name=tool.name, ran=False)
 
     if tool.access == ACCESS_OWNER:
         try:
