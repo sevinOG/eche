@@ -292,3 +292,45 @@ async def read_messages(
         f"/api/v1/eche-bridge/rooms/{rid}/messages",
         params=params,
     )
+
+
+async def sync_discord_catalog(guilds: list[dict]) -> dict:
+    """PUT /api/v1/eche-bridge/discord/catalog."""
+    return await asyncio.to_thread(
+        _request_json,
+        "PUT",
+        "/api/v1/eche-bridge/discord/catalog",
+        json_body={"guilds": list(guilds or [])},
+    )
+
+
+async def poll_discord_outbox() -> dict:
+    """GET /api/v1/eche-bridge/discord/outbox."""
+    return await asyncio.to_thread(
+        _request_json,
+        "GET",
+        "/api/v1/eche-bridge/discord/outbox",
+    )
+
+
+async def ack_discord_outbox(
+    item_id: str,
+    *,
+    status: str,
+    detail: str = "",
+    discord_message_id: str = "",
+) -> dict:
+    """POST /api/v1/eche-bridge/discord/outbox/{item_id}/ack."""
+    iid = quote(str(item_id or "").strip(), safe="")
+    if not iid:
+        raise BridgeError("bad_request", "Missing outbox item_id.", 400)
+    return await asyncio.to_thread(
+        _request_json,
+        "POST",
+        f"/api/v1/eche-bridge/discord/outbox/{iid}/ack",
+        json_body={
+            "status": str(status or "failed"),
+            "detail": str(detail or ""),
+            "discord_message_id": str(discord_message_id or ""),
+        },
+    )

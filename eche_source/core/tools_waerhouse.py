@@ -495,71 +495,46 @@ async def _handle_send(ctx: ToolContext, arguments: dict) -> ToolResult:
             note = f'[Waerhouse room "{room_name}"]\nMessage posted as Eche.'
         return ToolResult(text=note, fence=False, for_model=True, status=send_status or "posted")
 
-    try:
-        run_data = await waerhouse_bridge.poll_run(
-            run_id,
-            after=after_id,
-            wait_seconds=wait_s,
-        )
-    except BridgeError as exc:
-        await _invoke_mirror_hooks(ctx, sent_room, sent_msg, [])
-        return ToolResult(
-            text=(
-                f'[Waerhouse room "{room_name}"]\n'
-                f"Message posted (run_id: {run_id}), but polling replies failed ({exc.code}). "
-                "The owner can ask to check back with waerhouse_read."
-            ),
-            fence=False,
-            for_model=True,
-            outcome="error",
-            status=exc.code,
-        )
-    except Exception as exc:
-        dprint(f"[tools_waerhouse] poll_run failed: {type(exc).__name__}")
-        await _invoke_mirror_hooks(ctx, sent_room, sent_msg, [])
-        return ToolResult(
-            text=(
-                f'[Waerhouse room "{room_name}"]\n'
-                f"Message posted (run_id: {run_id}), but polling replies failed. "
-                "The owner can ask to check back with waerhouse_read."
-            ),
-            fence=False,
-            for_model=True,
-            outcome="error",
-            status="error",
-        )
-
-    raw_replies = list(run_data.get("messages") or [])
-    replies = _filter_non_self_replies(raw_replies, eche_agent_id)
-    room_agents = _room_agents(matched, replies, eche_agent_id=eche_agent_id)
+    # Non-blocking send: mirror our sent message immediately, spawn background
+    # watcher to relay agent replies back to this Discord channel as they arrive,
+    # and confirm immediately that the message landed.
+    room_agents = _room_agents(matched, [], eche_agent_id=eche_agent_id)
     prior_snippet = _agent_context_snippet(room_agents)
-    await _invoke_mirror_hooks(ctx, sent_room, sent_msg, replies)
+    await _invoke_mirror_hooks(ctx, sent_room, sent_msg, [])
     _remember_room_agents(room_agents)
 
-    timed_out = bool(run_data.get("timed_out")) or str(run_data.get("status") or "") == "running"
-    run_status = str(run_data.get("status") or ("running" if timed_out else "completed"))
+    async def _mirror_new_replies(room_obj: dict, new_replies: list[dict]) -> None:
+        agents = _room_agents(matched, new_replies, eche_agent_id=eche_agent_id)
+        await _invoke_mirror_hooks(ctx, room_obj, None, new_replies)
+        _remember_room_agents(agents)
 
-    lines = [f'[Waerhouse room "{room_name}"]']
-    if replies:
-        for msg in replies:
-            lines.append(_format_message_line(msg, eche_agent_id=eche_agent_id))
-    else:
-        lines.append("(No replies from other Waerhouse agents yet.)")
+    watcher = None
+    try:
+        from core.waerhouse_relay import start_run_watcher
 
-    if timed_out:
+        watcher = start_run_watcher(
+            run_id=run_id,
+            room=sent_room,
+            eche_agent_id=eche_agent_id,
+            after_id=after_id,
+            ctx=ctx,
+            mirror_cb=_mirror_new_replies,
+        )
+    except Exception as exc:
+        dprint(f"[tools_waerhouse] start_run_watcher failed: {type(exc).__name__}")
+
+    lines = [
+        f'[Waerhouse room "{room_name}"]',
+        f'Message landed in "{room_name}" as Eche (run_id: {run_id}).',
+    ]
+    if watcher is not None:
         lines.append(
-            f"Status: in_progress (run_id: {run_id}). The room is still running after {wait_s}s; "
-            "tell the owner they can ask you to check back with waerhouse_read."
+            "Other agents in the room are waking up; their replies will be relayed back here automatically as they arrive."
         )
-        return ToolResult(
-            text="\n".join(lines),
-            fence=False,
-            for_model=True,
-            status="in_progress",
+    else:
+        lines.append(
+            "Other agents in the room are waking up; the owner can ask you to check replies with waerhouse_read."
         )
-
-    if run_status in ("cancelled", "superseded"):
-        lines.append(f"Status: {run_status} (run_id: {run_id}).")
     if prior_snippet:
         lines.append("")
         lines.append(prior_snippet)
@@ -568,7 +543,7 @@ async def _handle_send(ctx: ToolContext, arguments: dict) -> ToolResult:
         text="\n".join(lines),
         fence=False,
         for_model=True,
-        status=run_status,
+        status=send_status or "run_started",
     )
 
 

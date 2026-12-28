@@ -426,6 +426,8 @@ REVIEWED_ENTRYPOINTS = {
     "write_pinned": "memory/pin write",
     "fold_person": "summarizer (long-term memory update)",
     "memory_maintenance_loop": "memory maintenance background loop",
+    "_watch_run_replies": "Waerhouse async reply relay watcher",
+    "waerhouse_discord_bridge_loop": "Waerhouse reverse Discord bridge loop",
     "audit_after_playback": "music after_playback",
     "clear_secrets": "settings clear secrets",
     "on_run_clicked": "GUI Run",
@@ -1622,6 +1624,34 @@ class AuditCompletenessTests(AuditLogTests):
                 pass
             if len(_records(self.audit)) <= before:
                 gaps.append("memory_maintenance_loop")
+
+            before = len(_records(self.audit))
+            import core.waerhouse_relay as _wh_relay
+            try:
+                await _wh_relay._watch_run_replies(
+                    run_id="audit-run",
+                    room={"id": "r1", "name": "Audit"},
+                    eche_agent_id="a-eche",
+                    after_id="",
+                    bot=None,
+                    channel=None,
+                    channel_id=None,
+                    max_wait_s=0.01,
+                    poll_interval_s=0.01,
+                    initial_delay_s=0.0,
+                )
+            except Exception:
+                pass
+            if len(_records(self.audit)) <= before:
+                gaps.append("_watch_run_replies")
+
+            before = len(_records(self.audit))
+            try:
+                await _wh_relay.waerhouse_discord_bridge_loop(loop_bot)
+            except Exception:
+                pass
+            if len(_records(self.audit)) <= before:
+                gaps.append("waerhouse_discord_bridge_loop")
 
             before = len(_records(self.audit))
             from core.secrets import clear_secrets
