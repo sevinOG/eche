@@ -647,6 +647,16 @@ class Eche(commands.Bot):
 
         self.loop.create_task(memory_maintenance_loop(self))
 
+        # Hosted Waerhouse <-> Eche reverse bridge (Discord catalog sync + agent outbox).
+        try:
+            from core.permissions import hosted as is_hosted_by_waerhouse
+            import core.waerhouse_relay as _wh_relay
+
+            if is_hosted_by_waerhouse(self):
+                self.loop.create_task(_wh_relay.waerhouse_discord_bridge_loop(self))
+        except Exception as exc:
+            dprint(f"[waerhouse-bridge] relay loop skipped: {type(exc).__name__}")
+
         try:
             from core.audit_hooks import instrument_bot
             instrument_bot(self)

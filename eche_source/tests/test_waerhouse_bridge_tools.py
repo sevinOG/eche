@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from core import waerhouse_relay
+
 import asyncio
 import json
 import os
@@ -304,11 +306,11 @@ class TestWaerhouseBridgeTools(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertTrue(res.ran)
                 self.assertTrue(res.for_model)
-                self.assertEqual(res.status, "completed")
-                self.assertIn("[Waerhouse agent Researcher]", res.text)
-                self.assertIn("[Waerhouse agent Coder]", res.text)
+                self.assertEqual(res.status, "run_started")
+                self.assertIn('Message landed in "Dev Chat"', res.text)
                 self.assertEqual(msg.channel.sent[0][0], "Eche used *waerhouse*!")
-                self.assertEqual(mirrored, [("r11122233344", "check latest build", 2)])
+                self.assertEqual(mirrored[0], ("r11122233344", "check latest build", 0))
+                waerhouse_relay.cancel_all_watchers()
 
     async def test_mirror_hook_error_never_breaks_tool_reply(self):
         with MockWaerhouseBridge(reply_delay_s=0.03) as srv:
@@ -327,8 +329,9 @@ class TestWaerhouseBridgeTools(unittest.IsolatedAsyncioTestCase):
                     ToolContext(bot=bot, message=_make_message(OWNER_UID)),
                 )
                 self.assertTrue(res.ran)
-                self.assertEqual(res.status, "completed")
-                self.assertIn("Researcher", res.text)
+                self.assertEqual(res.status, "run_started")
+                self.assertIn("Message landed", res.text)
+                waerhouse_relay.cancel_all_watchers()
 
     async def test_send_sole_member_dm_returns_posted_no_other_members(self):
         with MockWaerhouseBridge() as srv:
@@ -355,9 +358,9 @@ class TestWaerhouseBridgeTools(unittest.IsolatedAsyncioTestCase):
                     ToolContext(bot=bot, message=_make_message(OWNER_UID)),
                 )
                 self.assertTrue(res.ran)
-                self.assertEqual(res.status, "in_progress")
-                self.assertIn("waerhouse_read", res.text)
+                self.assertEqual(res.status, "run_started")
                 self.assertIn("run_id:", res.text)
+                waerhouse_relay.cancel_all_watchers()
 
                 # Extract run_id and check back after completion
                 run_id = res.text.split("run_id: ")[1].split(")")[0].strip()
@@ -458,7 +461,8 @@ class TestWaerhouseBridgeTools(unittest.IsolatedAsyncioTestCase):
                     ToolContext(bot=bot, message=_make_message(OWNER_UID)),
                 )
                 self.assertTrue(res.ran)
-                self.assertEqual(called, [("r11122233344", 2)])
+                self.assertEqual(called, [("r11122233344", 0)])
+                waerhouse_relay.cancel_all_watchers()
                 self.assertIn("earlier note", res.text)
 
                 # Subsequent waerhouse_injection(enabled=True) automatically includes snippet
