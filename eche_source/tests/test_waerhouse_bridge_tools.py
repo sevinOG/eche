@@ -305,9 +305,13 @@ class TestWaerhouseBridgeTools(unittest.IsolatedAsyncioTestCase):
                     ToolContext(bot=bot, message=msg),
                 )
                 self.assertTrue(res.ran)
-                self.assertTrue(res.for_model)
+                self.assertFalse(res.for_model)
                 self.assertEqual(res.status, "run_started")
-                self.assertIn('Message landed in "Dev Chat"', res.text)
+                self.assertEqual(res.text, "Sent to Dev Chat.")
+                self.assertNotIn("run_id", res.text.lower())
+                self.assertNotIn("rundown", res.text.lower())
+                self.assertNotIn("waking up", res.text.lower())
+                self.assertIn("run_id=", res.detail)
                 self.assertEqual(msg.channel.sent[0][0], "Eche used *waerhouse*!")
                 self.assertEqual(mirrored[0], ("r11122233344", "check latest build", 0))
                 waerhouse_relay.cancel_all_watchers()
@@ -330,7 +334,7 @@ class TestWaerhouseBridgeTools(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertTrue(res.ran)
                 self.assertEqual(res.status, "run_started")
-                self.assertIn("Message landed", res.text)
+                self.assertEqual(res.text, "Sent to Dev Chat.")
                 waerhouse_relay.cancel_all_watchers()
 
     async def test_send_sole_member_dm_returns_posted_no_other_members(self):
@@ -344,8 +348,9 @@ class TestWaerhouseBridgeTools(unittest.IsolatedAsyncioTestCase):
                     ToolContext(bot=bot, message=_make_message(OWNER_UID)),
                 )
                 self.assertTrue(res.ran)
+                self.assertFalse(res.for_model)
                 self.assertEqual(res.status, "posted_no_other_members")
-                self.assertIn("No other enabled agents", res.text)
+                self.assertEqual(res.text, "Sent to Eche.")
 
     async def test_send_timeout_returns_in_progress_and_read_checks_run(self):
         with MockWaerhouseBridge(reply_delay_s=0.35) as srv:
@@ -358,12 +363,14 @@ class TestWaerhouseBridgeTools(unittest.IsolatedAsyncioTestCase):
                     ToolContext(bot=bot, message=_make_message(OWNER_UID)),
                 )
                 self.assertTrue(res.ran)
+                self.assertFalse(res.for_model)
                 self.assertEqual(res.status, "run_started")
-                self.assertIn("run_id:", res.text)
+                self.assertEqual(res.text, "Sent to Dev Chat.")
+                self.assertIn("run_id=", res.detail)
                 waerhouse_relay.cancel_all_watchers()
 
-                # Extract run_id and check back after completion
-                run_id = res.text.split("run_id: ")[1].split(")")[0].strip()
+                # Extract run_id from debug detail and check back after completion
+                run_id = res.detail.split("run_id=")[1].split()[0].strip()
                 await asyncio.sleep(0.4)
                 announce.reset_for_tests()
                 res_read = await tools.execute(
@@ -463,7 +470,10 @@ class TestWaerhouseBridgeTools(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(res.ran)
                 self.assertEqual(called, [("r11122233344", 0)])
                 waerhouse_relay.cancel_all_watchers()
-                self.assertIn("earlier note", res.text)
+                self.assertEqual(res.text, "Sent to Dev Chat.")
+                self.assertFalse(res.for_model)
+                # Room agents are still remembered for waerhouse_injection on subsequent turns
+                self.assertIn("earlier note", tools_waerhouse.waerhouse_injection(enabled=True))
 
                 # Subsequent waerhouse_injection(enabled=True) automatically includes snippet
                 inj_auto = tools_waerhouse.waerhouse_injection(enabled=True)

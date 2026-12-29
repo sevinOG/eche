@@ -208,8 +208,31 @@ class SendFollowUpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(srv.state["messages"]["388224f62d8e"], [])
             joined = "\n".join(msg.channel.sent)
             self.assertIn("Eche used *waerhouse*!", joined)
+            self.assertIn("Sent to Testing.", msg.channel.sent)
             self.assertNotIn("No send tool", joined)
-            self.assertGreaterEqual(model.await_count, 3)
+            # Direct short confirmation skips any post-send LLM call.
+            self.assertEqual(model.await_count, 2)
+
+    async def test_direct_waerhouse_send_posts_one_short_line_with_single_model_call(self):
+        with MockWaerhouseBridge(reply_delay_s=0.05, state=_live_state()) as srv:
+            waerhouse_bridge.configure(srv.base_url, srv.bridge_token)
+            bot = self._bot()
+            msg = _message(OWNER_UID, "Go to testing and tell muse to say hi")
+            turns = [
+                ModelTurn(reply="", thoughts="", tool_calls=[{
+                    "name": "waerhouse_send",
+                    "arguments": {"room": "testing", "message": "Muse, say hi."},
+                }]),
+            ]
+            model = mock.AsyncMock(side_effect=turns)
+            try:
+                await self._turn(bot, msg, model)
+            finally:
+                from core import waerhouse_relay
+                waerhouse_relay.cancel_all_watchers()
+
+            self.assertEqual(model.await_count, 1)
+            self.assertEqual(msg.channel.sent, ["Eche used *waerhouse*!", "Sent to Testing."])
 
     async def test_send_with_loose_room_name_posts_directly(self):
         with MockWaerhouseBridge(reply_delay_s=0.03, state=_live_state()) as srv:
