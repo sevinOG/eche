@@ -136,9 +136,12 @@ class TestWaerhouseRelayBidirectional(unittest.IsolatedAsyncioTestCase):
                 )
                 elapsed = asyncio.get_running_loop().time() - t0
                 self.assertTrue(res.ran)
+                self.assertFalse(res.for_model)
                 self.assertEqual(res.status, "run_started")
-                self.assertIn('Message landed in "Dev Chat"', res.text)
+                self.assertEqual(res.text, "Sent to Dev Chat.")
                 self.assertNotIn("relayed", res.text)
+                self.assertNotIn("run_id", res.text.lower())
+                self.assertNotIn("rundown", res.text.lower())
                 self.assertLess(elapsed, 0.5)
                 self.assertEqual(waerhouse_relay.active_watcher_count(), 1)
                 # Nothing is posted between the send and the first check-in
