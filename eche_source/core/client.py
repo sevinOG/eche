@@ -2979,6 +2979,50 @@ def tool_schema_tokens(tools: list | None) -> int:
     return est_tokens(text)
 
 
+_VISION_PATCH_PX = 32
+_MIN_IMAGE_TOKENS = 256
+_DEFAULT_IMAGE_TOKENS = 512
+_IMAGE_OVERHEAD_TOKENS = 32
+
+
+def _single_image_tokens(part) -> int:
+    """Estimated vision tokens for one OpenAI-style image_url content part."""
+    import base64
+    import io
+    import math
+
+    url = part.get("image_url") if isinstance(part, dict) else None
+    if isinstance(url, dict):
+        url = url.get("url")
+    url_s = str(url or "")
+    if url_s.startswith("data:") and "," in url_s:
+        try:
+            raw = base64.b64decode(url_s.split(",", 1)[1])
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw)) as img:
+                w, h = img.size
+            if w > 0 and h > 0:
+                patches = math.ceil(w / _VISION_PATCH_PX) * math.ceil(h / _VISION_PATCH_PX)
+                return max(_MIN_IMAGE_TOKENS, patches) + _IMAGE_OVERHEAD_TOKENS
+        except Exception:
+            pass
+    return _DEFAULT_IMAGE_TOKENS
+
+
+def image_parts_tokens(images: list | None) -> int:
+    """Estimated vision tokens for attached image_url parts.
+
+    Vision models (e.g. Qwen-VL / llama.cpp --mmproj) encode each image into
+    hundreds of tokens inside the same context window. Not counting them let
+    a 4096-token budget fill up with text and overflow on image turns
+    (live 2026-12-28).
+    """
+    if not images:
+        return 0
+    return sum(_single_image_tokens(part) for part in images)
+
+
 def turn_room_tokens(
     *,
     tools: list | None = None,
@@ -2987,6 +3031,7 @@ def turn_room_tokens(
     concise: bool = True,
     job: str | None = None,
     reply_tokens: int | None = None,
+    images: list | None = None,
 ) -> int:
     """Tokens left for the user turn, the same way chat_messages counts them."""
     from core.ctx_budget import current_budget, overhead_tokens
@@ -2998,7 +3043,11 @@ def turn_room_tokens(
         extra=extra_system or "",
         voice=None,
     )
-    fixed = overhead_tokens(system_prompt) + tool_schema_tokens(tools)
+    fixed = (
+        overhead_tokens(system_prompt)
+        + tool_schema_tokens(tools)
+        + image_parts_tokens(images)
+    )
     return current_budget(fixed_tokens=fixed, reply_tokens=reply_tokens).available_tokens
 
 
@@ -3044,7 +3093,11 @@ def chat_messages(
     )
     from core.ctx_budget import bind_fixed, fit_user_turn, overhead_tokens, reset_fixed
 
-    fixed = overhead_tokens(system_prompt) + tool_schema_tokens(tools)
+    fixed = (
+        overhead_tokens(system_prompt)
+        + tool_schema_tokens(tools)
+        + image_parts_tokens(images)
+    )
     token = bind_fixed(fixed)
     try:
         user = fit_user_turn(prompt, reply_tokens=reply_tokens)
@@ -3390,6 +3443,20 @@ async def _call_groq_turn(
             _flatten_image_messages(payload.get("messages"))
         data = await _ollama_post(url, payload, _headers(), 90)
 
+        if isinstance(data, dict) and "error" in data and _is_overflow_reply(data["error"]):
+            # The estimate was short (tokens are guessed from characters, or
+            # vision patches took more room than estimated). Ask once more as
+            # if the window were a quarter smaller while keeping attached
+            # images, before ever dropping images. The server and Settings
+            # stay as they are.
+            retry = await _overflow_retry(
+                prompt, model, url, max_completion_tokens,
+                tools=tools, extra_system=extra_system, images=images,
+                include_tool_note=include_tool_note, concise=concise, job=job,
+            )
+            if retry is not None:
+                payload, data = retry
+
         if (
             isinstance(data, dict)
             and "error" in data
@@ -3403,19 +3470,6 @@ async def _call_groq_turn(
             payload.pop("tools", None)
             payload.pop("tool_choice", None)
             data = await _ollama_post(url, payload, _headers(), 90)
-
-        if isinstance(data, dict) and "error" in data and _is_overflow_reply(data["error"]):
-            # The estimate was short (tokens are guessed from characters). Ask
-            # once more as if the window were a quarter smaller: memory is
-            # condensed again under that cap. The server and Settings stay as
-            # they are.
-            retry = await _overflow_retry(
-                prompt, model, url, max_completion_tokens,
-                tools=tools, extra_system=extra_system, images=images,
-                include_tool_note=include_tool_note, concise=concise, job=job,
-            )
-            if retry is not None:
-                payload, data = retry
 
         if isinstance(data, dict) and "error" in data:
             error_msg = _error_text(data["error"])
@@ -3520,7 +3574,13 @@ def _is_overflow_reply(error) -> bool:
     from core.ctx_budget import is_overflow_error
 
     text = _error_text(error) if not isinstance(error, str) else error
-    return is_overflow_error(text) or "chat context too small" in (text or "").lower()
+    low = (text or "").lower()
+    return (
+        is_overflow_error(text)
+        or "chat context too small" in low
+        or "prompt too long" in low
+        or "exceeded model limit" in low
+    )
 
 
 async def _overflow_retry(
@@ -3549,7 +3609,7 @@ async def _overflow_retry(
         reply = ctx_budget.clamp_reply_tokens(visible)
         smaller = await condense_turn_prompt(
             prompt, tools=tools, extra_system=extra_system, include_tool_note=include_tool_note,
-            concise=concise, job=job, reply_tokens=reply,
+            concise=concise, job=job, reply_tokens=reply, images=images,
         )
         messages = chat_messages(
             smaller, memory_block="", tools=tools, extra_system=extra_system,
