@@ -38,12 +38,17 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+
+_monotonic = time.monotonic
 from collections import OrderedDict
 
 from core.debuglog import dprint
@@ -51,16 +56,33 @@ from core.tools import ACCESS_ANYONE, Tool, ToolContext, ToolResult, register
 
 TOOL_NAME = "watch_video"
 
-MAX_FRAMES = 6            # Eche's per-turn frame count (core/chat_media.FRAME_COUNT)
-MIN_FRAMES = 3
-MAX_SECONDS = 600.0       # longer clips are watched over their first ten minutes
-FRAME_EDGE = 448          # longest side of a frame; 6 x 448 px stays near the vision budget
+# Adaptive frame sampling curve: short clips get dense coverage, longer clips
+# progressively frame-skip up to MAX_FRAMES while keeping scene-change picks.
+MAX_FRAMES = 64               # hard cap on total sampled frames
+MIN_FRAMES = 3                # floor for very short clips (< 1.5 s)
+SHORT_CLIP_SECONDS = 12.0     # clips up to 12 s are sampled densely at SHORT_CLIP_FPS
+SHORT_CLIP_FPS = 2.0          # ~1 frame every 0.5 s for short clips (12 s -> 24 frames)
+MEDIUM_CLIP_SECONDS = 60.0    # 12 s .. 60 s tapers at +1 frame per MEDIUM_CLIP_STEP_S
+MEDIUM_CLIP_STEP_S = 2.0      # 60 s -> 48 frames
+LONG_CLIP_STEP_S = 15.0       # > 60 s tapers at +1 frame per 15 s up to MAX_FRAMES (300 s -> 64)
+MIN_FRAME_GAP_S = 0.4         # minimum spacing between frames on medium/long clips
+MAX_SECONDS = 600.0           # longer clips are watched over their first ten minutes
+FRAME_EDGE = 448              # longest side of an untiled frame
+TILE_GRID = 2                 # 2x2 contact sheet (4 frames per image) when tiling
+TILE_EDGE = 384               # longest side per tile inside a contact sheet (max 768 px sheet)
+TILE_MIN_FRAMES = 4           # <= 4 frames stay individual images (no tiling needed)
+MAX_SHEETS_PER_BATCH = 4      # at most 4 contact sheets (16 frames) per vision call
+MAX_VISION_BATCHES = 6        # hard cap on vision batches per watch
+BATCH_DESCRIBE_TOKENS = 350   # completion budget per batch vision call
+BATCH_TOKEN_MARGIN = 256      # headroom reserved below chat_ctx() to prevent overflow
+VISION_TIME_BUDGET_S = 150.0  # stop starting new vision batches past this elapsed time
+EXTRACT_TIMEOUT_S = 60.0      # cap total ffmpeg frame-extraction time
 SCENE_THRESHOLD = 0.3
 SCENE_TIMEOUT_S = 45
 FRAME_TIMEOUT_S = 15
 PROBE_TIMEOUT_S = 20
 DESCRIBE_TOKENS = 450
-WATCH_TIMEOUT_S = 240     # frames + (local vision | chat fallback) alongside the transcript
+WATCH_TIMEOUT_S = 240         # frames + (local vision | chat fallback) alongside the transcript
 LOCAL_VISION_MODEL = "qwen3-vl:4b-instruct"   # Waerhouse's DEFAULT_LOCAL_CHECK_MODEL / vision helper
 LOCAL_VISION_TIMEOUT_S = 90                   # includes loading a 4B model onto the card
 LOCAL_UNLOAD_TIMEOUT_S = 5
@@ -139,29 +161,50 @@ def even_times(duration: float, count: int) -> list[float]:
     return [round((index + 0.5) * duration / count, 2) for index in range(count)]
 
 
-def pick_times(duration: float, scenes: list[float], max_frames: int = MAX_FRAMES) -> list[float]:
-    """The first moment, scene changes (thinned to fit), topped up evenly to MIN_FRAMES.
+def target_frame_count(duration: float, max_frames: int = MAX_FRAMES) -> int:
+    """Adaptive frame count: dense on short clips, progressively sparser on longer clips."""
+    cap = max(1, min(int(max_frames), MAX_FRAMES))
+    dur = min(max(0.0, float(duration)), MAX_SECONDS)
+    if dur <= 0:
+        return 1
+    short_frames = int(round(SHORT_CLIP_SECONDS * SHORT_CLIP_FPS))
+    medium_frames = short_frames + int(round((MEDIUM_CLIP_SECONDS - SHORT_CLIP_SECONDS) / MEDIUM_CLIP_STEP_S))
+    if dur <= SHORT_CLIP_SECONDS:
+        want = int(round(dur * SHORT_CLIP_FPS))
+    elif dur <= MEDIUM_CLIP_SECONDS:
+        want = short_frames + int(round((dur - SHORT_CLIP_SECONDS) / MEDIUM_CLIP_STEP_S))
+    else:
+        want = medium_frames + int(round((dur - MEDIUM_CLIP_SECONDS) / LONG_CLIP_STEP_S))
+    return max(min(MIN_FRAMES, cap), min(cap, want))
 
-    Sorted, capped at MAX_FRAMES, no two frames within 0.4 s."""
-    max_frames = max(1, min(int(max_frames), MAX_FRAMES))
-    duration = min(float(duration), MAX_SECONDS)
-    if duration <= 0:
+
+def pick_times(duration: float, scenes: list[float], max_frames: int = MAX_FRAMES) -> list[float]:
+    """The first moment, scene changes (thinned to fit), topped up evenly to the duration target.
+
+    Short clips get dense coverage; longer clips progressively frame-skip up to MAX_FRAMES."""
+    target = target_frame_count(duration, max_frames=max_frames)
+    dur = min(float(duration), MAX_SECONDS)
+    if dur <= 0:
         return [0.0]
+    min_gap = min(MIN_FRAME_GAP_S, dur / max(1.0, target * 1.5))
     if not scenes:
-        return even_times(duration, min(max_frames, max(MIN_FRAMES, int(duration // 2) or 1)))
-    chosen = [0.0] + [t for t in scenes if 0.4 < t < duration]
-    if len(chosen) > max_frames:
-        step = (len(chosen) - 1) / (max_frames - 1) if max_frames > 1 else 1
-        chosen = [chosen[int(round(i * step))] for i in range(max_frames)]
-    if len(chosen) < MIN_FRAMES:
-        for t in even_times(duration, MIN_FRAMES):
-            if all(abs(t - c) > 0.5 for c in chosen):
-                chosen.append(t)
-    out: list[float] = []
+        return even_times(dur, target)
+    chosen = [0.0] + [t for t in sorted(scenes) if min_gap < t < dur]
+    if len(chosen) > target:
+        step = (len(chosen) - 1) / (target - 1) if target > 1 else 1
+        chosen = [chosen[int(round(i * step))] for i in range(target)]
+    dedup: list[float] = []
     for t in sorted(chosen):
-        if not out or t - out[-1] >= 0.4:
-            out.append(t)
-    return out[:max_frames]
+        if not dedup or t - dedup[-1] >= min_gap:
+            dedup.append(t)
+    if len(dedup) < target:
+        for t in even_times(dur, target):
+            if len(dedup) >= target:
+                break
+            if all(abs(t - c) >= min_gap for c in dedup):
+                dedup.append(t)
+    dedup.sort()
+    return dedup[:target]
 
 
 # --- ffmpeg ----------------------------------------------------------------------------------
@@ -172,7 +215,7 @@ _ffmpeg_seen: list = []  # [(monotonic time, path)]: looked up at most once a mi
 def find_ffmpeg() -> str:
     import time
 
-    now = time.monotonic()
+    now = _monotonic()
     if _ffmpeg_seen and now - _ffmpeg_seen[0][0] < 60:
         return _ffmpeg_seen[0][1]
     found = ""
@@ -251,7 +294,10 @@ def sample_frames(video: bytes, mime: str = "video/mp4") -> tuple[list[tuple[flo
             raise ValueError(NO_FRAMES)
         scenes = scene_times(ffmpeg, path, min(duration, MAX_SECONDS))
         frames: list[tuple[float, bytes]] = []
+        extract_start = _monotonic()
         for t in pick_times(duration, scenes):
+            if frames and (_monotonic() - extract_start) >= EXTRACT_TIMEOUT_S:
+                break
             blob = frame_at(ffmpeg, path, t)
             if blob:
                 frames.append((t, blob))
@@ -518,6 +564,163 @@ PROMPT = (
     "Say what you see, not what you guess. No preamble."
 )
 
+TILED_PROMPT = (
+    "You are watching a video, given as {sheets} contact-sheet image(s) in order "
+    "(read each grid left-to-right, top-to-bottom), covering {n} frames at timestamps: {stamps}. "
+    "Describe what happens over time: concise lines in the form "
+    "\"[m:ss] what is visible or happening\", then one line starting \"Overall:\" summarising it. "
+    "Say what you see, not what you guess. No preamble."
+)
+
+BATCH_PROMPT = (
+    "You are watching part {part} of {total} of a video, given as {images} image(s) in order"
+    "{grid_note}, covering timestamps: {stamps}. "
+    "Describe what happens in this part as concise timestamped lines in the form "
+    "\"[m:ss] what is visible or happening\". "
+    "Say what you see, not what you guess. No preamble."
+)
+
+COMBINE_PROMPT = (
+    "Below are timestamped visual notes from {parts} sequential parts of one video{early_note}.\n"
+    "Combine them into one clean, concise chronological timeline using \"[m:ss] ...\" lines "
+    "(merge redundant moments, keep all key visual changes and actions), "
+    "then end with one line starting \"Overall:\" summarising the whole clip. "
+    "Keep the entire response under {max_chars} characters. No preamble.\n\n{notes}"
+)
+
+
+def _tile_chunk(chunk: list[tuple[float, bytes]]) -> list[tuple[list[float], bytes]]:
+    """Tile 2..TILE_GRID*TILE_GRID JPEG frames into one contact sheet, or fall back untiled."""
+    if len(chunk) <= 1:
+        return [([t], blob) for t, blob in chunk]
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:
+        return [([t], blob) for t, blob in chunk]
+    decoded: list[tuple[float, object]] = []
+    try:
+        for t, blob in chunk:
+            with Image.open(io.BytesIO(blob)) as im:
+                rgb = im.convert("RGB")
+                rgb.thumbnail((TILE_EDGE, TILE_EDGE))
+                decoded.append((t, rgb))
+    except Exception:
+        return [([t], blob) for t, blob in chunk]
+    cols = min(TILE_GRID, len(decoded))
+    rows = math.ceil(len(decoded) / cols)
+    cell_w = max(im.width for _t, im in decoded)
+    cell_h = max(im.height for _t, im in decoded)
+    canvas = Image.new("RGB", (cols * cell_w, rows * cell_h), (0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    for idx, (t, im) in enumerate(decoded):
+        r, c = divmod(idx, cols)
+        x = c * cell_w + (cell_w - im.width) // 2
+        y = r * cell_h + (cell_h - im.height) // 2
+        canvas.paste(im, (x, y))
+        label = f"[{stamp(t)}]"
+        tx, ty = c * cell_w + 4, r * cell_h + 4
+        draw.rectangle((tx - 2, ty - 1, tx + len(label) * 6 + 3, ty + 12), fill=(0, 0, 0))
+        draw.text((tx, ty), label, fill=(255, 255, 255))
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=82)
+    return [([t for t, _b in chunk], buf.getvalue())]
+
+
+def tile_frames(frames: list[tuple[float, bytes]]) -> list[tuple[list[float], bytes]]:
+    """Pack frames into 2x2 contact sheets when there are more than TILE_MIN_FRAMES.
+
+    Caller must have already written the safety audit row on every individual frame."""
+    if len(frames) <= TILE_MIN_FRAMES:
+        return [([t], blob) for t, blob in frames]
+    per_sheet = max(1, TILE_GRID * TILE_GRID)
+    sheets: list[tuple[list[float], bytes]] = []
+    for i in range(0, len(frames), per_sheet):
+        sheets.extend(_tile_chunk(frames[i : i + per_sheet]))
+    return sheets
+
+
+def _sheet_tokens(blob: bytes) -> int:
+    from core.client import image_parts_tokens
+    from core.message_media import image_part
+
+    return image_parts_tokens([image_part(blob, "image/jpeg")])
+
+
+def _batch_prompt(
+    batch: list[tuple[list[float], bytes]],
+    *,
+    part: int,
+    total: int,
+) -> str:
+    all_ts = [t for ts, _b in batch for t in ts]
+    tiled = any(len(ts) > 1 for ts, _b in batch)
+    stamps = ", ".join(f"{i}. [{stamp(t)}]" for i, t in enumerate(all_ts, 1))
+    if total == 1:
+        if tiled:
+            return TILED_PROMPT.format(sheets=len(batch), n=len(all_ts), stamps=stamps)
+        return PROMPT.format(n=len(all_ts), stamps=stamps)
+    grid_note = " (each contact sheet reads left-to-right, top-to-bottom)" if tiled else ""
+    return BATCH_PROMPT.format(
+        part=part,
+        total=total,
+        images=len(batch),
+        grid_note=grid_note,
+        stamps=stamps,
+    )
+
+
+def _chat_watch_overhead() -> tuple[int, int]:
+    """(chat_ctx, system_overhead_tokens) for a job='watch' call."""
+    from core import client as C
+    from core.ctx_budget import chat_ctx, overhead_tokens
+
+    system_prompt = C._format_system_prompt(
+        "", job=C._job_name("watch", True), tools=None, extra="", voice=None
+    )
+    return chat_ctx(), overhead_tokens(system_prompt)
+
+
+def pack_batches(
+    sheets: list[tuple[list[float], bytes]],
+    *,
+    ctx_tokens: int,
+    system_tokens: int,
+    reply_tokens: int,
+    max_sheets_per_batch: int = MAX_SHEETS_PER_BATCH,
+    max_batches: int = MAX_VISION_BATCHES,
+    margin: int = BATCH_TOKEN_MARGIN,
+) -> tuple[list[list[tuple[list[float], bytes]]], bool]:
+    """Pack sheets into vision batches that each fit inside ctx_tokens.
+
+    Uses core.client.image_parts_tokens and core.ctx_budget.est_tokens for exact accounting.
+    Returns (batches, truncated)."""
+    from core.ctx_budget import est_tokens
+
+    if not sheets:
+        return [], False
+    costs = [_sheet_tokens(blob) for _ts, blob in sheets]
+    avail = max(1, int(ctx_tokens) - int(system_tokens) - int(reply_tokens) - int(margin))
+    batches: list[list[tuple[list[float], bytes]]] = []
+    cur: list[tuple[list[float], bytes]] = []
+    cur_img_tokens = 0
+    for item, cost in zip(sheets, costs):
+        candidate = cur + [item]
+        prompt_tok = est_tokens(_batch_prompt(candidate, part=1, total=2))
+        if cur and (
+            len(cur) >= max_sheets_per_batch
+            or (cur_img_tokens + cost + prompt_tok) > avail
+        ):
+            batches.append(cur)
+            cur = [item]
+            cur_img_tokens = cost
+        else:
+            cur = candidate
+            cur_img_tokens += cost
+    if cur:
+        batches.append(cur)
+    truncated = len(batches) > max_batches
+    return batches[:max_batches], truncated
+
 
 def render(duration: float, described: str, has_audio: bool, heard_line: str = "") -> str:
     """Length, what was seen, what was heard. The heard line is kept whole; the description is clipped."""
@@ -597,7 +800,12 @@ async def _unload_local(base: str, model: str) -> None:
 _THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
 
 
-async def describe_local(frames: list[tuple[float, bytes]], prompt: str) -> tuple[str, str]:
+async def describe_local(
+    frames: list,
+    prompt: str,
+    *,
+    max_tokens: int = DESCRIBE_TOKENS,
+) -> tuple[str, str]:
     """(text, reason). reason is "" on success, else off / missing / unreachable / busy / timeout /
     http_N / error / no_stamps. Never raises."""
     import base64
@@ -606,16 +814,15 @@ async def describe_local(frames: list[tuple[float, bytes]], prompt: str) -> tupl
     if not model:
         return "", "off"
     base = ollama_base()
+    msg_body: dict = {"role": "user", "content": prompt}
+    if frames:
+        msg_body["images"] = [base64.b64encode(blob).decode("ascii") for _t, blob in frames]
     body = {
         "model": model,
-        "messages": [{
-            "role": "user",
-            "content": prompt,
-            "images": [base64.b64encode(blob).decode("ascii") for _t, blob in frames],
-        }],
+        "messages": [msg_body],
         "stream": False,
         "keep_alive": LOCAL_KEEP_ALIVE,
-        "options": {"temperature": 0.2, "num_predict": DESCRIBE_TOKENS, "num_ctx": LOCAL_NUM_CTX},
+        "options": {"temperature": 0.2, "num_predict": max_tokens, "num_ctx": LOCAL_NUM_CTX},
     }
     from core import local_queue
 
@@ -659,7 +866,13 @@ async def _blocked(text: str) -> bool:
         C._request_images.reset(token)
 
 
-async def describe_chat(frames: list[tuple[float, bytes]], prompt: str, ids: dict) -> str:
+async def describe_chat(
+    frames: list,
+    prompt: str,
+    ids: dict,
+    *,
+    max_tokens: int = DESCRIBE_TOKENS,
+) -> str:
     """The frames through the chat model. "" when it can't see them."""
     from core.client import call_groq_turn, reset_precleared_images, set_precleared_images
     from core.message_media import image_part
@@ -670,7 +883,7 @@ async def describe_chat(frames: list[tuple[float, bytes]], prompt: str, ids: dic
         turn = await call_groq_turn(
             prompt,
             user_id=ids.get("user_id"),
-            max_completion_tokens=DESCRIBE_TOKENS,
+            max_completion_tokens=max_tokens,
             tools=None,
             include_tool_note=False,
             images=parts,
@@ -689,31 +902,200 @@ async def describe_chat(frames: list[tuple[float, bytes]], prompt: str, ids: dic
     return text if _STAMP_LINE.search(text) else ""
 
 
+async def _combine_chat(prompt: str, ids: dict) -> str:
+    """Text-only combine pass through the chat model."""
+    from core.blocklist import REFUSAL
+    from core.client import call_groq_turn
+
+    turn = await call_groq_turn(
+        prompt,
+        user_id=ids.get("user_id"),
+        max_completion_tokens=DESCRIBE_TOKENS,
+        tools=None,
+        include_tool_note=False,
+        images=None,
+        job="watch",
+    )
+    if turn.quota:
+        return ""
+    text = (turn.reply or "").strip()
+    if text == REFUSAL:
+        return REFUSAL
+    return text if _STAMP_LINE.search(text) else ""
+
+
+async def _combine_batches(
+    batch_texts: list[str],
+    *,
+    route: str,
+    ids: dict,
+    stopped_early: bool,
+    last_seen_ts: float,
+    notes: list[str],
+) -> str:
+    """Combine multiple batch descriptions into one chronological timeline + summary."""
+    from core.blocklist import REFUSAL
+
+    if len(batch_texts) == 1:
+        suffix = f"\n(Stopped early after [{stamp(last_seen_ts)}] due to time limit.)" if stopped_early else ""
+        return batch_texts[0] + suffix
+
+    early_note = (
+        f" (stopped early after [{stamp(last_seen_ts)}] due to time limit; summarize only what was seen)"
+        if stopped_early
+        else ""
+    )
+    joined = "\n\n".join(
+        f"Part {i}:\n{txt}" for i, txt in enumerate(batch_texts, 1)
+    )
+    prompt = COMBINE_PROMPT.format(
+        parts=len(batch_texts),
+        early_note=early_note,
+        max_chars=RESULT_CHARS - 180,
+        notes=joined,
+    )
+    combined = ""
+    if route == "local":
+        text, _reason = await describe_local([], prompt, max_tokens=DESCRIBE_TOKENS)
+        if text:
+            if await _blocked(text):
+                notes.append("vision: local combine blocked")
+                return REFUSAL
+            combined = text
+    if not combined:
+        try:
+            text = await _combine_chat(prompt, ids)
+        except Exception:
+            text = ""
+        if text == REFUSAL:
+            notes.append("vision: chat combine blocked")
+            return REFUSAL
+        combined = text
+    if combined:
+        return combined
+    # Fallback: concatenate already-checked batch outputs directly.
+    fallback = "\n".join(batch_texts)
+    if stopped_early:
+        fallback += f"\n(Stopped early after [{stamp(last_seen_ts)}] due to time limit.)"
+    return fallback
+
+
 async def describe(frames: list[tuple[float, bytes]], ids: dict, notes: list[str] | None = None) -> str:
     """The frames, described, by the first route in vision_order() that answers. "" when none can.
 
-    The caller has already written the audit row. `notes` gets one short line per route tried."""
+    The caller has already written the audit row on every individual frame.
+    Tiles > TILE_MIN_FRAMES into 2x2 contact sheets and batches them to fit the active context window."""
     notes = notes if notes is not None else []
-    stamps = ", ".join(f"{i}. [{stamp(t)}]" for i, (t, _b) in enumerate(frames, 1))
-    prompt = PROMPT.format(n=len(frames), stamps=stamps)
     from core.blocklist import REFUSAL
+
+    sheets = tile_frames(frames)
+    tiled = any(len(ts) > 1 for ts, _b in sheets)
+    if tiled:
+        notes.append(f"frames: {len(frames)} sheets={len(sheets)}")
 
     for route in vision_order():
         if route == "local":
-            text, reason = await describe_local(frames, prompt)
-            if text:
-                if await _blocked(text):
-                    notes.append("vision: local blocked")
-                    return REFUSAL
-                notes.append(f"vision: local model={vision_model()}")
-                return text
-            notes.append(f"vision: local {reason}")
-            dprint(f"[watch_video] local vision unavailable: {reason}")
+            batches, truncated = pack_batches(
+                sheets,
+                ctx_tokens=LOCAL_NUM_CTX,
+                system_tokens=200,
+                reply_tokens=BATCH_DESCRIBE_TOKENS if len(sheets) > MAX_SHEETS_PER_BATCH else DESCRIBE_TOKENS,
+            )
+            if not batches:
+                continue
+            started = _monotonic()
+            batch_texts: list[str] = []
+            stopped_early = truncated
+            last_seen_ts = 0.0
+            first_reason = ""
+            for idx, batch in enumerate(batches, 1):
+                if idx > 1 and (_monotonic() - started) >= VISION_TIME_BUDGET_S:
+                    stopped_early = True
+                    notes.append(f"vision: early_stop batches={len(batch_texts)}/{len(batches)}")
+                    break
+                prompt = _batch_prompt(batch, part=idx, total=len(batches))
+                tok_limit = DESCRIBE_TOKENS if len(batches) == 1 else BATCH_DESCRIBE_TOKENS
+                text, reason = await describe_local(batch, prompt, max_tokens=tok_limit)
+                if text:
+                    if await _blocked(text):
+                        notes.append("vision: local blocked")
+                        return REFUSAL
+                    batch_texts.append(text)
+                    last_seen_ts = batch[-1][0][-1]
+                else:
+                    if idx == 1:
+                        first_reason = reason
+                        break
+                    stopped_early = True
+                    notes.append(f"vision: local partial {reason} batches={len(batch_texts)}/{len(batches)}")
+                    break
+            if batch_texts:
+                notes.append(f"vision: local model={vision_model()}" + (f" batches={len(batch_texts)}" if len(batches) > 1 else ""))
+                return await _combine_batches(
+                    batch_texts,
+                    route="local",
+                    ids=ids,
+                    stopped_early=stopped_early,
+                    last_seen_ts=last_seen_ts,
+                    notes=notes,
+                )
+            notes.append(f"vision: local {first_reason or 'error'}")
+            dprint(f"[watch_video] local vision unavailable: {first_reason or 'error'}")
             continue
-        text = await describe_chat(frames, prompt, ids)
-        notes.append("vision: chat" + ("" if text else " cannot_see"))
-        if text:
-            return text
+
+        # Chat route: pack batches strictly against the live chat_ctx() budget.
+        ctx_tokens, sys_tokens = _chat_watch_overhead()
+        reply_tok = DESCRIBE_TOKENS if len(sheets) <= MAX_SHEETS_PER_BATCH else BATCH_DESCRIBE_TOKENS
+        batches, truncated = pack_batches(
+            sheets,
+            ctx_tokens=ctx_tokens,
+            system_tokens=sys_tokens,
+            reply_tokens=reply_tok,
+        )
+        if not batches:
+            continue
+        started = _monotonic()
+        batch_texts = []
+        stopped_early = truncated
+        last_seen_ts = 0.0
+        for idx, batch in enumerate(batches, 1):
+            if idx > 1 and (_monotonic() - started) >= VISION_TIME_BUDGET_S:
+                stopped_early = True
+                notes.append(f"vision: early_stop batches={len(batch_texts)}/{len(batches)}")
+                break
+            prompt = _batch_prompt(batch, part=idx, total=len(batches))
+            tok_limit = DESCRIBE_TOKENS if len(batches) == 1 else BATCH_DESCRIBE_TOKENS
+            try:
+                text = await describe_chat(batch, prompt, ids, max_tokens=tok_limit)
+            except TimeoutError:
+                if idx == 1:
+                    raise
+                stopped_early = True
+                notes.append(f"vision: chat partial timeout batches={len(batch_texts)}/{len(batches)}")
+                break
+            if text == REFUSAL:
+                notes.append("vision: chat")
+                return REFUSAL
+            if text:
+                batch_texts.append(text)
+                last_seen_ts = batch[-1][0][-1]
+            else:
+                if idx == 1:
+                    break
+                stopped_early = True
+                notes.append(f"vision: chat partial batches={len(batch_texts)}/{len(batches)}")
+                break
+        if batch_texts:
+            notes.append("vision: chat" + (f" batches={len(batch_texts)}" if len(batches) > 1 else ""))
+            return await _combine_batches(
+                batch_texts,
+                route="chat",
+                ids=ids,
+                stopped_early=stopped_early,
+                last_seen_ts=last_seen_ts,
+                notes=notes,
+            )
+        notes.append("vision: chat cannot_see")
     return ""
 
 

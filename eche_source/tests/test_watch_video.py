@@ -112,8 +112,9 @@ class Base(unittest.TestCase):
 
 class FramePicking(unittest.TestCase):
     def test_even_when_no_scene_changes(self):
-        self.assertEqual(W.pick_times(12.0, []), [1.0, 3.0, 5.0, 7.0, 9.0, 11.0])
-        self.assertEqual(len(W.pick_times(2.0, [])), W.MIN_FRAMES)
+        self.assertEqual(len(W.pick_times(12.0, [])), W.target_frame_count(12.0))
+        self.assertEqual(W.pick_times(12.0, [], max_frames=6), [1.0, 3.0, 5.0, 7.0, 9.0, 11.0])
+        self.assertEqual(len(W.pick_times(1.0, [])), W.MIN_FRAMES)
 
     def test_scenes_thinned_capped_and_first_frame_kept(self):
         scenes = [i * 7.0 for i in range(1, 60)]
@@ -129,7 +130,7 @@ class FramePicking(unittest.TestCase):
         self.assertTrue(all(b - a >= 0.4 for a, b in zip(times, times[1:])))
 
     def test_max_frames_never_exceeds_cap(self):
-        self.assertLessEqual(len(W.pick_times(600.0, [], max_frames=50)), W.MAX_FRAMES)
+        self.assertLessEqual(len(W.pick_times(600.0, [], max_frames=200)), W.MAX_FRAMES)
 
 
 class FfmpegBounds(unittest.TestCase):
@@ -447,6 +448,3 @@ class Registration(Base):
         for host in ("http://", "https://", "api.x.ai"):
             self.assertNotIn(host, listen)
 
-
-if __name__ == "__main__":
-    unittest.main()
