@@ -71,6 +71,9 @@ class ToolResult:
     # Posted under the chat reply written from `text` (web search: the Google
     # search links for the queries that ran).
     footer: str = ""
+    # Native multimodal content parts (e.g. video_url / input_audio) to attach
+    # to the follow-up model call when for_model is True.
+    media_parts: list = field(default_factory=list)
 
 
 @dataclass

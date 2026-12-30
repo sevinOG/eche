@@ -46,13 +46,34 @@ _precleared_images: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
 )
 
 
+_MEDIA_PART_TYPES = ("image_url", "video_url", "input_audio")
+
+
 def _part_url(part) -> str:
     if not isinstance(part, dict):
         return ""
-    url = part.get("image_url")
-    if isinstance(url, dict):
-        url = url.get("url")
-    return str(url or "")
+    for key in ("image_url", "video_url"):
+        url = part.get(key)
+        if url is not None:
+            if isinstance(url, dict):
+                url = url.get("url")
+            return str(url or "")
+    audio = part.get("input_audio")
+    if isinstance(audio, dict) and audio.get("data"):
+        fmt = str(audio.get("format") or "wav")
+        return f"input_audio:{fmt}:{str(audio.get('data'))[:64]}"
+    return ""
+
+
+def _messages_have_native_media(messages) -> bool:
+    for msg in messages or []:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in ("video_url", "input_audio"):
+                return True
+    return False
 
 
 def set_precleared_images(parts) -> contextvars.Token:
@@ -1101,7 +1122,7 @@ def _sanitize_outgoing(messages: list) -> list:
 
     prepared = prepare_llm_messages(messages)
     has_images = bool(_unchecked_images(prepared))
-    _request_images.set(has_images)
+    _request_images.set(has_images or _messages_have_native_media(prepared))
     if has_images:
         prepared, check = sanitize_messages(prepared)
         if check:
@@ -2827,7 +2848,7 @@ def _messages_have_images(messages) -> bool:
         if not isinstance(content, list):
             continue
         for part in content:
-            if isinstance(part, dict) and part.get("type") == "image_url":
+            if isinstance(part, dict) and part.get("type") in _MEDIA_PART_TYPES:
                 return True
     return False
 
@@ -2843,7 +2864,7 @@ def _images_rejected(err: str) -> bool:
     low = _error_text(err).lower()
     if any(s in low for s in ("429", "rate limit", "rate_limit", "tokens per", "request too large")):
         return False
-    if any(s in low for s in ("image", "vision", "multimodal", "image_url")):
+    if any(s in low for s in ("image", "vision", "multimodal", "image_url", "video_url", "input_audio", "unsupported content")):
         return True
     if any(
         s in low
@@ -2876,7 +2897,7 @@ def _flatten_image_messages(messages) -> bool:
             if isinstance(part, dict) and part.get("type") == "text"
         ]
         had_image = any(
-            isinstance(part, dict) and part.get("type") == "image_url" for part in content
+            isinstance(part, dict) and part.get("type") in _MEDIA_PART_TYPES for part in content
         )
         if had_image:
             texts.append(IMAGES_DROPPED_NOTE)
@@ -2985,12 +3006,22 @@ _DEFAULT_IMAGE_TOKENS = 512
 _IMAGE_OVERHEAD_TOKENS = 32
 
 
+_DEFAULT_VIDEO_TOKENS = 1536
+_DEFAULT_AUDIO_TOKENS = 512
+
+
 def _single_image_tokens(part) -> int:
-    """Estimated vision tokens for one OpenAI-style image_url content part."""
+    """Estimated vision/media tokens for one OpenAI-style media content part."""
     import base64
     import io
     import math
 
+    if isinstance(part, dict):
+        ptype = part.get("type")
+        if ptype == "video_url":
+            return _DEFAULT_VIDEO_TOKENS
+        if ptype == "input_audio":
+            return _DEFAULT_AUDIO_TOKENS
     url = part.get("image_url") if isinstance(part, dict) else None
     if isinstance(url, dict):
         url = url.get("url")
