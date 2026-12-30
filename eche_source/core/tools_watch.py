@@ -73,6 +73,13 @@ OLLAMA_DEFAULT = "http://127.0.0.1:11434"
 HISTORY_LOOKBACK = 15     # earlier messages in this channel searched for a video
 RESULT_CHARS = 1500       # core.client.lookup_prompt keeps 1500 characters of notes
 
+NATIVE_VIDEO_MAX_BYTES = 16 * 1024 * 1024
+NATIVE_VIDEO_MAX_SECONDS = 120.0
+NATIVE_AUDIO_MAX_BYTES = 10 * 1024 * 1024
+NATIVE_AUDIO_MAX_SECONDS = 300.0
+_NATIVE_VIDEO_MIMES = {"video/mp4", "video/webm", "video/quicktime"}
+_NATIVE_AUDIO_MIMES = {"audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav", "audio/mpeg": "mp3", "audio/mp3": "mp3"}
+
 NO_FFMPEG = "I can't watch videos here: ffmpeg isn't installed."
 NO_VIDEO = (
     "I couldn't find a video or audio clip in this message, the message it replies to, "
@@ -111,8 +118,9 @@ _seen: "OrderedDict[str, str]" = OrderedDict()
 _DESCRIPTION = (
     "Watch a video or listen to an audio clip (mp3, m4a, ogg/opus, Discord voice messages, wav, flac...) "
     "in this Discord chat: attached to this message, in the message it replies to, or posted in the "
-    "last few messages. A video gets a timestamped description of what happens, with what is said "
-    "when the sound can be transcribed; an audio clip gets its length and a timestamped transcript. "
+    "last few messages. Checks the active chat model's native video and audio capabilities and supplies "
+    "only what the model lacks: passes video/audio natively when supported (within size/length limits), "
+    "otherwise samples frames for a timestamped description and/or transcribes the sound track. "
     "Use it when they ask what a video shows, what happens in it, or what is said in a video or audio clip."
 )
 
@@ -722,13 +730,130 @@ async def hear(video: bytes, mime: str, has_audio: bool):
         return L.Heard(L.FAILED, note=type(exc).__name__)
 
 
-async def watch(video: bytes, mime: str, ids: dict, notes: list[str] | None = None) -> str:
+def video_part(data: bytes, mime: str = "video/mp4") -> dict:
+    """OpenAI-compatible video_url data-URL content part for native-video models."""
+    import base64
+
+    clean = (mime or "video/mp4").split(";")[0].strip().lower()
+    if clean not in _NATIVE_VIDEO_MIMES:
+        clean = "video/mp4"
+    encoded = base64.b64encode(bytes(data)).decode("ascii")
+    return {"type": "video_url", "video_url": {"url": f"data:{clean};base64,{encoded}"}}
+
+
+def audio_part(data: bytes, fmt: str = "wav") -> dict:
+    """OpenAI-compatible input_audio content part for native-audio models."""
+    import base64
+
+    clean_fmt = (fmt or "wav").strip().lower()
+    if clean_fmt not in ("wav", "mp3"):
+        clean_fmt = "wav"
+    encoded = base64.b64encode(bytes(data)).decode("ascii")
+    return {"type": "input_audio", "input_audio": {"data": encoded, "format": clean_fmt}}
+
+
+def extract_wav_bytes(data: bytes, suffix: str) -> bytes:
+    """Extract the first audio track as 16 kHz mono WAV bytes, or b'' on failure."""
     from core import watch_listen as L
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return b""
+    folder = tempfile.mkdtemp(prefix="eche-audio-")
+    try:
+        clip = os.path.join(folder, "clip" + suffix)
+        wav = os.path.join(folder, "sound.wav")
+        with open(clip, "wb") as handle:
+            handle.write(bytes(data))
+        if not L.extract_audio(ffmpeg, clip, wav):
+            return b""
+        with open(wav, "rb") as handle:
+            return handle.read()
+    except Exception:
+        return b""
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _video_suffix(mime: str) -> str:
+    return ".webm" if "webm" in (mime or "") else ".mov" if "quicktime" in (mime or "") else ".mp4"
+
+
+def _can_native_video(video: bytes, mime: str, caps) -> tuple[bool, str]:
+    if not getattr(caps, "video", False):
+        return False, ""
+    if len(video) > NATIVE_VIDEO_MAX_BYTES:
+        return False, "too_large"
+    clean = (mime or "video/mp4").split(";")[0].strip().lower()
+    if clean and clean not in _NATIVE_VIDEO_MIMES:
+        return False, "unsupported_mime"
+    return True, ""
+
+
+async def watch(
+    video: bytes,
+    mime: str,
+    ids: dict,
+    notes: list[str] | None = None,
+    *,
+    caps=None,
+    media_out: list[dict] | None = None,
+) -> str:
+    from core import watch_listen as L
+    from core.blocklist import REFUSAL
     from core.chat_media import record_viewed, sha256_hex
+    from core.model_capabilities import detect_chat_capabilities
 
     notes = notes if notes is not None else []
+    if caps is None:
+        caps = detect_chat_capabilities()
+    notes.append(f"caps: {caps.summary()} ({caps.source})")
+
     sha = sha256_hex(video)
-    if sha in _seen:
+    use_native_video, fallback_reason = _can_native_video(video, mime, caps)
+    if fallback_reason:
+        notes.append(f"video: fallback {fallback_reason}")
+
+    # Native video path: skip frame extraction when the model takes video directly
+    # and the clip fits within size/length limits.
+    if use_native_video and media_out is not None:
+        duration, has_video, has_audio = await asyncio.to_thread(
+            probe_bytes, video, _video_suffix(mime)
+        )
+        if not has_video or duration <= 0:
+            raise ValueError(NO_FRAMES)
+        if duration <= NATIVE_VIDEO_MAX_SECONDS:
+            # Audit row first, fail closed: nothing is attached or listened to without it.
+            if not record_viewed(
+                ids, source="watch", items=[{"data": video, "sha256": sha}], kinds=["video"]
+            ):
+                raise PermissionError("watch audit row could not be written")
+            media_out.append(video_part(video, mime))
+            notes.append("video: native")
+            if not has_audio:
+                line = "It has no sound track."
+                notes.append("audio: no_audio")
+            elif getattr(caps, "audio", False):
+                line = "Audio is included in the attached video."
+                notes.append("audio: native")
+            else:
+                heard = await hear(video, mime, has_audio)
+                notes.append(L.log_line(heard))
+                line = L.heard_line(heard, has_audio, stamp)
+                if heard.state == L.HEARD and heard.segments and await _blocked(line):
+                    media_out.clear()
+                    notes.append("audio: blocked")
+                    return REFUSAL
+            return render(
+                duration,
+                "Video attached natively for direct viewing (frame sampling skipped).",
+                has_audio,
+                line,
+            )
+        notes.append("video: fallback too_long")
+
+    # Frame-sampling path (image-only, text-only, or native-video fallback).
+    if sha in _seen and not (getattr(caps, "audio", False) and media_out is not None):
         _seen.move_to_end(sha)
         notes.append("cache: hit")
         return _seen[sha]
@@ -737,13 +862,44 @@ async def watch(video: bytes, mime: str, ids: dict, notes: list[str] | None = No
     items = [{"data": blob, "sha256": sha256_hex(blob)} for _t, blob in frames]
     if not record_viewed(ids, source="watch", items=items, kinds=["video"]):
         raise PermissionError("watch audit row could not be written")
-    # GPU (vision) and CPU (Whisper) work side by side.
-    described, heard = await asyncio.gather(describe(frames, ids, notes), hear(video, mime, has_audio))
+
+    # If the model has native audio (without native video), try attaching WAV directly.
+    native_audio_ok = False
+    if (
+        has_audio
+        and getattr(caps, "audio", False)
+        and media_out is not None
+        and duration <= NATIVE_AUDIO_MAX_SECONDS
+    ):
+        described, wav = await asyncio.gather(
+            describe(frames, ids, notes),
+            asyncio.to_thread(extract_wav_bytes, video, _video_suffix(mime)),
+        )
+        if not described:
+            return ""
+        if described == REFUSAL:
+            return REFUSAL
+        if wav and len(wav) <= NATIVE_AUDIO_MAX_BYTES:
+            media_out.append(audio_part(wav, "wav"))
+            notes.append("audio: native")
+            native_audio_ok = True
+            return render(
+                duration,
+                described,
+                has_audio,
+                "Audio is attached natively for direct listening.",
+            )
+        notes.append("audio: fallback too_large" if wav else "audio: fallback extract")
+        heard = await hear(video, mime, has_audio)
+    else:
+        # GPU (vision) and CPU (Whisper) work side by side.
+        described, heard = await asyncio.gather(
+            describe(frames, ids, notes), hear(video, mime, has_audio)
+        )
+
     notes.append(L.log_line(heard))
     if not described:
         return ""
-    from core.blocklist import REFUSAL
-
     if described == REFUSAL:
         return REFUSAL
     line = L.heard_line(heard, has_audio, stamp)
@@ -751,7 +907,7 @@ async def watch(video: bytes, mime: str, ids: dict, notes: list[str] | None = No
     if heard.state == L.HEARD and heard.segments and await _blocked(line):
         notes.append("audio: blocked")
         return REFUSAL
-    if heard.state not in (L.LOADING,):  # a later watch should get the transcript
+    if not native_audio_ok and heard.state not in (L.LOADING,):  # a later watch should get the transcript
         _seen[sha] = text
         while len(_seen) > _CACHE_MAX:
             _seen.popitem(last=False)
@@ -773,7 +929,15 @@ def probe_bytes(data: bytes, suffix: str) -> tuple[float, bool, bool]:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-async def listen_clip(data: bytes, mime: str, ids: dict, notes: list[str]) -> tuple[str, str]:
+async def listen_clip(
+    data: bytes,
+    mime: str,
+    ids: dict,
+    notes: list[str],
+    *,
+    caps=None,
+    media_out: list[dict] | None = None,
+) -> tuple[str, str]:
     """An audio clip: (text, status). status "" means text is the result for the model.
 
     Same caps (25 MB on download, the first ten minutes), the same audit row (kinds=audio) before
@@ -781,19 +945,44 @@ async def listen_clip(data: bytes, mime: str, ids: dict, notes: list[str]) -> tu
     from core import watch_listen as L
     from core.blocklist import REFUSAL
     from core.chat_media import record_viewed, sha256_hex
+    from core.model_capabilities import detect_chat_capabilities
+
+    if caps is None:
+        caps = detect_chat_capabilities()
+    notes.append(f"caps: {caps.summary()} ({caps.source})")
 
     sha = sha256_hex(data)
-    if sha in _seen:
+    if sha in _seen and not (getattr(caps, "audio", False) and media_out is not None):
         _seen.move_to_end(sha)
         notes.append("cache: hit")
         return _seen[sha], ""
-    suffix = _SUFFIX_BY_AUDIO_MIME.get((mime or "").split(";")[0].strip().lower(), ".audio")
+    clean_mime = (mime or "").split(";")[0].strip().lower()
+    suffix = _SUFFIX_BY_AUDIO_MIME.get(clean_mime, ".audio")
     duration, _has_video, has_audio = await asyncio.to_thread(probe_bytes, data, suffix)
     if not has_audio:
         notes.append("audio: no_audio")
         return NO_SOUND, "no_audio"
     if not record_viewed(ids, source="watch", items=[{"data": data, "sha256": sha}], kinds=["audio"]):
         raise PermissionError("watch audit row could not be written")
+
+    # Native audio path: pass wav/mp3 directly (or convert to wav) and skip Whisper.
+    if (
+        getattr(caps, "audio", False)
+        and media_out is not None
+        and duration <= NATIVE_AUDIO_MAX_SECONDS
+    ):
+        native_fmt = _NATIVE_AUDIO_MIMES.get(clean_mime, "")
+        native_bytes = data if (native_fmt and len(data) <= NATIVE_AUDIO_MAX_BYTES) else b""
+        if not native_bytes:
+            native_bytes = await asyncio.to_thread(extract_wav_bytes, data, suffix)
+            native_fmt = "wav"
+        if native_bytes and len(native_bytes) <= NATIVE_AUDIO_MAX_BYTES:
+            media_out.append(audio_part(native_bytes, native_fmt))
+            notes.append("audio: native")
+            head = f"Audio clip, {stamp(duration)} long." if duration > 0 else "Audio clip."
+            return f"{head}\nAudio is attached natively for direct listening.", ""
+        notes.append("audio: fallback too_large" if native_bytes else "audio: fallback extract")
+
     heard = await asyncio.to_thread(L.transcribe, data, suffix)
     notes.append(L.log_line(heard))
     failures = {
@@ -857,10 +1046,15 @@ async def watch_video(ctx: ToolContext, arguments: dict) -> ToolResult:
                 result = _said(error, status)
                 result.detail = f"status: {status}\n{found}"
                 return result
+            import inspect
+
             notes: list[str] = []
+            media_parts: list[dict] = []
             if source == "audio":
+                lkw = {"media_out": media_parts} if "media_out" in inspect.signature(listen_clip).parameters else {}
                 text, status = await asyncio.wait_for(
-                    listen_clip(video, mime, _ids(message), notes), WATCH_TIMEOUT_S
+                    listen_clip(video, mime, _ids(message), notes, **lkw),
+                    WATCH_TIMEOUT_S,
                 )
                 if status:
                     outcome = "refusal" if status in ("blocked", "no_audio") else "error"
@@ -868,7 +1062,11 @@ async def watch_video(ctx: ToolContext, arguments: dict) -> ToolResult:
                     result.detail = f"status: {status}\nsource: audio\n{found}\n" + "\n".join(notes)
                     return result
             else:
-                text = await asyncio.wait_for(watch(video, mime, _ids(message), notes), WATCH_TIMEOUT_S)
+                wkw = {"media_out": media_parts} if "media_out" in inspect.signature(watch).parameters else {}
+                text = await asyncio.wait_for(
+                    watch(video, mime, _ids(message), notes, **wkw),
+                    WATCH_TIMEOUT_S,
+                )
         except ValueError as exc:
             line = str(exc) if str(exc) in (NO_FFMPEG, NO_FRAMES) else FAILED
             return _said(line, "frames", "error")
@@ -893,7 +1091,7 @@ async def watch_video(ctx: ToolContext, arguments: dict) -> ToolResult:
 
     route = "\n".join(notes)
     detail = f"source: {source}\n{found}\n{route}\nsha256: {sha256_hex(video)[:16]}\n\n{text}"
-    return ToolResult(text=text, for_model=True, fence=False, detail=detail)
+    return ToolResult(text=text, for_model=True, fence=False, detail=detail, media_parts=media_parts)
 
 
 def register_watch_tool() -> None:

@@ -590,20 +590,30 @@ class OnMessage(commands.Cog):
     async def cog_load(self):
         dprint("[on_message] Cog loaded")
 
-    async def _speak_lookup(self, prompt: str, notes: str, tool: str = "") -> tuple[str, bool]:
+    async def _speak_lookup(
+        self,
+        prompt: str,
+        notes: str,
+        tool: str = "",
+        media_parts: list | None = None,
+    ) -> tuple[str, bool]:
         """Answer the same turn from the lookup notes. The notes themselves are not sent.
 
         watch_video notes get their own prompt: the answer comes from what
-        was seen and heard (core/watch_auto)."""
+        was seen and heard (core/watch_auto). When the active model supports
+        native video or audio, media_parts carries those content parts directly."""
         from core.client import (
             call_groq_turn,
             channel_completion_tokens,
             lookup_failed,
             lookup_prompt,
+            reset_precleared_images,
+            set_precleared_images,
         )
         watched = (tool or "").casefold() == "watch_video"
         memory_notes = (tool or "").casefold() == "mem_search"
         waerhouse_notes = (tool or "").casefold() in WAERHOUSE_TOOLS
+        native_parts = list(media_parts or [])
         reply_tokens = channel_completion_tokens()
         if memory_notes:
             # mem_search notes are what Eche remembers about the people asked
@@ -618,16 +628,18 @@ class OnMessage(commands.Cog):
         elif watched:
             from core.watch_auto import grounded_reply, watch_prompt, watch_reply_tokens
 
-            follow = watch_prompt(prompt, notes)
+            follow = watch_prompt(prompt, notes, has_native_media=bool(native_parts))
             reply_tokens = watch_reply_tokens(reply_tokens)
         else:
             follow = lookup_prompt(prompt, notes)
+        token = set_precleared_images(native_parts) if native_parts else None
         try:
             turn = await call_groq_turn(
                 follow,
                 user_id=None,
                 max_completion_tokens=reply_tokens,
                 include_tool_note=False,
+                images=native_parts or None,
                 job="lookup",
             )
         except Exception as exc:
@@ -637,15 +649,24 @@ class OnMessage(commands.Cog):
             if lookup_failed(notes):
                 return (notes or "").strip(), False
             return "I found the notes, but I couldn't answer from them.", False
+        finally:
+            if token is not None:
+                reset_precleared_images(token)
         if turn.quota:
             return turn.reply, True
         if turn.cut:
-            turn = await settle_cut_reply(
-                turn,
-                follow,
-                None,
-                job="lookup",
-            )
+            token2 = set_precleared_images(native_parts) if native_parts else None
+            try:
+                turn = await settle_cut_reply(
+                    turn,
+                    follow,
+                    None,
+                    images=native_parts or None,
+                    job="lookup",
+                )
+            finally:
+                if token2 is not None:
+                    reset_precleared_images(token2)
             if turn.quota:
                 return turn.reply, True
         spoken = (turn.reply or "").strip()
@@ -842,7 +863,12 @@ class OnMessage(commands.Cog):
                 if continued is not None:
                     spoken, this_quota = continued
                 else:
-                    spoken, this_quota = await self._speak_lookup(prompt, result.text, tool=result.name)
+                    spoken, this_quota = await self._speak_lookup(
+                        prompt,
+                        result.text,
+                        tool=result.name,
+                        media_parts=getattr(result, "media_parts", None) or None,
+                    )
                 if this_quota or (spoken or "").strip().lower().startswith(
                     "sorry, i'm being rate limited"
                 ):

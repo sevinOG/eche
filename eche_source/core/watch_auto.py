@@ -129,7 +129,7 @@ async def plan(
 
 # --- the reply ---------------------------------------------------------------------------------
 
-def watch_prompt(prompt: str, notes: str) -> str:
+def watch_prompt(prompt: str, notes: str, *, has_native_media: bool = False) -> str:
     """The same turn again, with the watch notes. The reply is the chat answer."""
     from core.chat_media import FETCH_ERROR_NOTE, TOO_LARGE_NOTE
 
@@ -141,6 +141,17 @@ def watch_prompt(prompt: str, notes: str) -> str:
     # stale once the clip has been watched.
     for stale in (FETCH_ERROR_NOTE, TOO_LARGE_NOTE):
         base = base.replace(stale, "")
+    if has_native_media:
+        return (
+            f"{base}\n\n"
+            f"Watch notes:\n{source}\n\n"
+            "The clip (video and/or audio) is attached natively to this message for you to "
+            "watch or listen to directly. Use what you see and hear in the attached media "
+            "together with any watch notes above (such as a \"Heard:\" transcript). Answer "
+            "the most recent message from the clip and notes only, and do not add anything "
+            "they don't show. Do not say you can't see, hear or watch videos, and do not write "
+            "bracketed notes such as [Watched ...]."
+        )
     return (
         f"{base}\n\n"
         "Watch notes (what you saw and heard when you watched the clip just now; "
