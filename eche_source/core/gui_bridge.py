@@ -316,6 +316,18 @@ async def _handle_line(bot, line: str) -> None:
 
     upper = line.upper()
 
+    if upper.split(" ", 1)[0] in ("VOICE_GET", "VOICE_SET", "VOICE_LEAVE"):
+        # Waerhouse Eche settings: read/change per-server voice settings, leave VC.
+        try:
+            from voice.control import handle as _voice_handle
+
+            data = await _voice_handle(bot, line)
+        except Exception as e:
+            data = {"req": "", "ok": False, "action": "", "error": f"Voice control failed: {type(e).__name__}"}
+        emit("voice_control", data)
+        _audit_stdin(upper.split(" ", 1)[0], outcome="success" if data.get("ok") else "error")
+        return
+
     if upper == "PING":
         emit("log", {"message": "PONG", "channel": "bridge"})
         _audit_stdin("PING")
