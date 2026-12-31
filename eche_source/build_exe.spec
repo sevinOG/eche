@@ -133,7 +133,7 @@ if collect_submodules is not None:
 # source, so its lazy "import faster_whisper" is invisible to the analysis.
 if collect_all is not None:
     import importlib.util as _ilu
-    for pkg in ("faster_whisper", "ctranslate2", "onnxruntime", "av", "tokenizers", "huggingface_hub"):
+    for pkg in ("faster_whisper", "ctranslate2", "onnxruntime", "av", "tokenizers", "huggingface_hub", "discord.ext.voice_recv", "espeakng_loader"):
         try:
             if _ilu.find_spec(pkg) is None:
                 continue
@@ -158,6 +158,7 @@ _data_entries = []
 for _src_name, _dest in (
     ("cogs", "cogs"),
     ("core", "core"),
+    ("voice", "voice"),
     ("gui", "gui"),
     ("config", "config"),
     ("context", "context"),

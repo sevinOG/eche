@@ -1,0 +1,723 @@
+"""Per-guild Discord voice-chat session lifecycle and VoiceManager."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import time
+import wave
+from dataclasses import dataclass
+from typing import Any
+
+from core.debuglog import dprint
+from voice import PCM_CHANNELS, PCM_SAMPLE_RATE, PCM_SAMPLE_WIDTH
+from voice.capabilities import VoiceCaps, probe_voice_caps
+from voice.context_store import VoiceContextStore, VoiceSettings
+from voice.mixer import MixingAudioSource, attach_or_wrap
+from voice.receiver import SpeechSegment, VADConfig, VoiceReceiver, voice_recv_available
+from voice.stt import STTBackend, Transcript, get_stt
+from voice.tts import TTSBackend, get_tts
+from voice.turns import TurnConfig, TurnCoordinator, Utterance
+from voice.voice_message import fetch_voice_audio, is_voice_message, send_voice_reply
+from voice.voices import default_voice_id
+
+_VOICE_SYSTEM_HINT = (
+    "You are speaking live in a Discord voice channel. "
+    "Reply in 1 to 3 short, natural spoken sentences. "
+    "Do not use markdown, bullet points, code blocks, links, or emojis. "
+    "Keep it conversational and concise."
+)
+
+_POLL_INTERVAL_S = 0.10
+_FLUSH_INTERVAL_S = 15.0
+_VOICE_MAX_TOKENS = 160
+
+
+def pcm_to_wav_bytes(
+    pcm: bytes,
+    sample_rate: int = PCM_SAMPLE_RATE,
+    channels: int = PCM_CHANNELS,
+    sample_width: int = PCM_SAMPLE_WIDTH,
+) -> bytes:
+    """Wrap raw s16le PCM bytes in a standard RIFF WAV container."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(int(channels))
+        wf.setsampwidth(int(sample_width))
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+@dataclass
+class StartResult:
+    channel_name: str
+    voice_id: str
+    caps: VoiceCaps
+    receiving: bool
+    mixer_attached: bool
+    notes: str = ""
+
+
+@dataclass
+class StopResult:
+    was_active: bool
+    disconnected: bool
+    stayed_for_music: bool
+    unloaded_models: bool
+
+
+class VoiceSession:
+    """Active voice-chat session for one guild."""
+
+    def __init__(
+        self,
+        *,
+        manager: "VoiceManager",
+        guild_id: int,
+        voice_channel: Any,
+        voice_client: Any,
+        caps: VoiceCaps,
+        settings: VoiceSettings,
+        mixer: MixingAudioSource | None = None,
+        vad_config: VADConfig | None = None,
+        turn_config: TurnConfig | None = None,
+    ) -> None:
+        self.manager = manager
+        self.guild_id = int(guild_id)
+        self.voice_channel = voice_channel
+        self.voice_client = voice_client
+        self.caps = caps
+        self.settings = settings
+        self.mixer = mixer
+        self.active = True
+
+        cfg = turn_config or TurnConfig(
+            addressing=_clean_addressing(settings.addressing),
+            barge_in=_clean_barge_in(settings.barge_in),
+        )
+        self.coordinator = TurnCoordinator(cfg)
+        bot_uid = getattr(getattr(manager.bot, "user", None), "id", None)
+        loop = getattr(manager.bot, "loop", None) or asyncio.get_running_loop()
+        self.receiver = VoiceReceiver(
+            loop=loop,
+            on_segment=self._on_segment,
+            vad_config=vad_config,
+            bot_user_id=bot_uid,
+        )
+        self._segment_tasks: set[asyncio.Task] = set()
+        self._in_flight_task: asyncio.Task | None = None
+        self._poller_task: asyncio.Task | None = None
+        self._last_flush_ts: float = time.monotonic()
+
+    def start_listening(self) -> bool:
+        ok = self.receiver.start(self.voice_client)
+        self._poller_task = asyncio.create_task(
+            self._poll_loop(), name=f"eche-voice-poll-{self.guild_id}"
+        )
+        return ok
+
+    def apply_settings(self, settings: VoiceSettings) -> None:
+        self.settings = settings
+        self.coordinator.update_config(
+            addressing=_clean_addressing(settings.addressing),
+            barge_in=_clean_barge_in(settings.barge_in),
+        )
+
+    def _on_segment(self, segment: SpeechSegment) -> None:
+        if not self.active:
+            return
+        task = asyncio.create_task(
+            self._process_segment(segment),
+            name=f"eche-voice-seg-{self.guild_id}-{segment.speaker_id}",
+        )
+        self._segment_tasks.add(task)
+        task.add_done_callback(self._segment_tasks.discard)
+
+    async def _poll_loop(self) -> None:
+        try:
+            while self.active:
+                await asyncio.sleep(_POLL_INTERVAL_S)
+                if not self.active:
+                    break
+                self.receiver.poll_timeouts()
+                decision = self.coordinator.flush_ready()
+                if decision.action == "respond" and decision.utterances:
+                    self._launch_turn(decision.utterances)
+                now = time.monotonic()
+                if (now - self._last_flush_ts) >= _FLUSH_INTERVAL_S:
+                    self._last_flush_ts = now
+                    await self.manager._safe_flush(self.guild_id)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            dprint(f"[voice] poll loop error guild={self.guild_id}: {type(exc).__name__}: {exc}")
+
+    async def _process_segment(self, segment: SpeechSegment) -> None:
+        if not self.active:
+            return
+        try:
+            stt = self.manager.ensure_stt(self.caps)
+            transcript = await stt.transcribe(
+                segment.pcm,
+                sample_rate=segment.sample_rate,
+                channels=segment.channels,
+            )
+        except NotImplementedError:
+            dprint("[voice] STT backend not implemented yet")
+            return
+        except Exception as exc:
+            dprint(f"[voice] STT error guild={self.guild_id}: {type(exc).__name__}: {exc}")
+            return
+
+        if not self.active:
+            return
+
+        decision = self.coordinator.on_transcript(
+            segment.speaker_id,
+            segment.speaker_name,
+            transcript,
+        )
+        if decision.action == "ignore":
+            return
+
+        # Always record intelligible utterances into the light guild context.
+        for utt in decision.utterances:
+            self.manager._safe_add_utterance(
+                self.guild_id, utt.speaker_id, utt.speaker_name, utt.text, utt.ts
+            )
+
+        if decision.action == "stop_only":
+            self._cancel_in_flight()
+            return
+
+        if decision.action == "barge_in":
+            self._cancel_in_flight()
+            self._launch_turn(decision.utterances)
+            return
+
+        if decision.action == "respond":
+            self._launch_turn(decision.utterances)
+
+    def _cancel_in_flight(self) -> None:
+        if self.mixer is not None:
+            try:
+                self.mixer.stop_speech()
+            except Exception:
+                pass
+        task = self._in_flight_task
+        if task is not None and not task.done():
+            task.cancel()
+        self._in_flight_task = None
+        self.coordinator.mark_generation_finished(spoke=False)
+
+    def _launch_turn(self, utterances: tuple[Utterance, ...]) -> None:
+        if not self.active or not utterances:
+            return
+        if self._in_flight_task is not None and not self._in_flight_task.done():
+            return
+        lead_speaker = utterances[-1].speaker_id
+        self.coordinator.mark_generation_started(speaker_id=lead_speaker)
+        self._in_flight_task = asyncio.create_task(
+            self._run_turn(utterances, lead_speaker),
+            name=f"eche-voice-turn-{self.guild_id}",
+        )
+
+    async def _run_turn(self, utterances: tuple[Utterance, ...], lead_speaker: int) -> None:
+        spoke = False
+        try:
+            reply_text = await self.manager.generate_voice_reply(
+                self.guild_id,
+                utterances,
+                caps=self.caps,
+            )
+            reply_text = " ".join((reply_text or "").strip().split())
+            if not reply_text or not self.active:
+                return
+
+            voice_id = self.settings.voice_id or self.manager.resolve_default_voice_id()
+            tts = self.manager.ensure_tts(self.caps)
+            pcm = await tts.synthesize(reply_text, voice_id)
+            if not pcm or not self.active:
+                return
+
+            await self._play_pcm(pcm)
+            spoke = True
+            self.manager._safe_add_reply(self.guild_id, reply_text, time.time())
+        except asyncio.CancelledError:
+            if self.mixer is not None:
+                try:
+                    self.mixer.stop_speech()
+                except Exception:
+                    pass
+            raise
+        except NotImplementedError as exc:
+            dprint(f"[voice] component stub hit during turn: {exc}")
+        except Exception as exc:
+            dprint(f"[voice] turn error guild={self.guild_id}: {type(exc).__name__}: {exc}")
+        finally:
+            self._in_flight_task = None
+            self.coordinator.mark_generation_finished(
+                spoke=spoke, speaker_id=lead_speaker
+            )
+
+    async def _play_pcm(self, pcm: bytes) -> None:
+        if self.mixer is not None:
+            fut = self.mixer.play_speech(pcm)
+            if fut is not None:
+                await fut
+            return
+        # Fallback if mixer is not attached: play directly if voice_client is idle.
+        vc = self.voice_client
+        if vc is None or not getattr(vc, "is_connected", lambda: False)():
+            return
+        if getattr(vc, "is_playing", lambda: False)():
+            return
+        import discord
+
+        done = asyncio.get_running_loop().create_future()
+        src = discord.PCMAudio(io.BytesIO(pcm))
+
+        def _after(_err):
+            if not done.done():
+                done.get_loop().call_soon_threadsafe(done.set_result, None)
+
+        vc.play(src, after=_after)
+        await done
+
+    async def close(self) -> None:
+        self.active = False
+        self.receiver.stop()
+        if self._poller_task is not None and not self._poller_task.done():
+            self._poller_task.cancel()
+            try:
+                await self._poller_task
+            except asyncio.CancelledError:
+                pass
+        self._poller_task = None
+        for task in list(self._segment_tasks):
+            if not task.done():
+                task.cancel()
+        self._segment_tasks.clear()
+        self._cancel_in_flight()
+
+
+class VoiceManager:
+    """Bot-wide coordinator for per-guild voice sessions, lazy models, and voice messages."""
+
+    def __init__(
+        self,
+        bot: Any,
+        *,
+        context_store: VoiceContextStore | None = None,
+    ) -> None:
+        self.bot = bot
+        self.context_store = context_store or VoiceContextStore(bot)
+        self._sessions: dict[int, VoiceSession] = {}
+        self._stt: STTBackend | None = None
+        self._tts: TTSBackend | None = None
+        self._guild_locks: dict[int, asyncio.Lock] = {}
+
+    def _lock_for(self, guild_id: int) -> asyncio.Lock:
+        gid = int(guild_id)
+        lock = self._guild_locks.get(gid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._guild_locks[gid] = lock
+        return lock
+
+    def is_voice_enabled(self, guild_id: int | None) -> bool:
+        if guild_id is None:
+            return False
+        sess = self._sessions.get(int(guild_id))
+        return bool(sess is not None and sess.active)
+
+    def get_session(self, guild_id: int | None) -> VoiceSession | None:
+        if guild_id is None:
+            return None
+        return self._sessions.get(int(guild_id))
+
+    def ensure_stt(self, caps: VoiceCaps) -> STTBackend:
+        if self._stt is None:
+            self._stt = get_stt(caps)
+        return self._stt
+
+    def ensure_tts(self, caps: VoiceCaps) -> TTSBackend:
+        if self._tts is None:
+            self._tts = get_tts(caps)
+        return self._tts
+
+    def resolve_default_voice_id(self) -> str:
+        try:
+            return default_voice_id()
+        except NotImplementedError:
+            return "af_heart"
+
+    async def _safe_load_context(self, guild_id: int) -> VoiceSettings:
+        try:
+            await self.context_store.load(guild_id)
+            return self.context_store.get_settings(guild_id)
+        except NotImplementedError:
+            return VoiceSettings(voice_id=self.resolve_default_voice_id())
+        except Exception as exc:
+            dprint(f"[voice] context load failed guild={guild_id}: {type(exc).__name__}")
+            return VoiceSettings(voice_id=self.resolve_default_voice_id())
+
+    def _safe_add_utterance(
+        self, guild_id: int, speaker_id: int, speaker_name: str, text: str, ts: float
+    ) -> None:
+        try:
+            self.context_store.add_utterance(guild_id, speaker_id, speaker_name, text, ts)
+        except (NotImplementedError, Exception):
+            pass
+
+    def _safe_add_reply(self, guild_id: int, text: str, ts: float) -> None:
+        try:
+            self.context_store.add_reply(guild_id, text, ts)
+        except (NotImplementedError, Exception):
+            pass
+
+    def _safe_prompt_context(self, guild_id: int, max_chars: int = 1500) -> str:
+        try:
+            return self.context_store.prompt_context(guild_id, max_chars=max_chars) or ""
+        except (NotImplementedError, Exception):
+            return ""
+
+    async def _safe_flush(self, guild_id: int) -> None:
+        try:
+            await self.context_store.flush(guild_id)
+        except (NotImplementedError, Exception):
+            pass
+
+    async def get_guild_settings(self, guild_id: int) -> VoiceSettings:
+        return await self._safe_load_context(guild_id)
+
+    async def update_guild_settings(self, guild_id: int, settings: VoiceSettings) -> None:
+        gid = int(guild_id)
+        try:
+            await self.context_store.set_settings(gid, settings)
+            await self.context_store.flush(gid)
+        except NotImplementedError:
+            pass
+        sess = self._sessions.get(gid)
+        if sess is not None:
+            sess.apply_settings(settings)
+
+    async def start_session(self, ctx, voice_channel) -> StartResult:
+        guild = getattr(ctx, "guild", None) or getattr(voice_channel, "guild", None)
+        if guild is None:
+            raise ValueError("Voice chat requires a server (guild).")
+        gid = int(guild.id)
+
+        async with self._lock_for(gid):
+            # Stop any stale session in this guild first.
+            old = self._sessions.pop(gid, None)
+            if old is not None:
+                await old.close()
+
+            vc = await self._connect_vc(ctx, guild, voice_channel)
+            if vc is None:
+                raise RuntimeError("Could not connect to the voice channel.")
+
+            try:
+                caps = await probe_voice_caps(self.bot, gid)
+            except NotImplementedError:
+                caps = VoiceCaps(
+                    native_audio_in=False,
+                    native_audio_out=False,
+                    notes="capability probe stub",
+                )
+
+            settings = await self._safe_load_context(gid)
+            if not settings.voice_id:
+                settings = VoiceSettings(
+                    voice_id=self.resolve_default_voice_id(),
+                    addressing=settings.addressing,
+                    barge_in=settings.barge_in,
+                )
+
+            mixer: MixingAudioSource | None = None
+            try:
+                mixer = attach_or_wrap(vc)
+            except NotImplementedError:
+                mixer = None
+            except Exception as exc:
+                dprint(f"[voice] mixer attach skipped guild={gid}: {type(exc).__name__}: {exc}")
+                mixer = None
+
+            session = VoiceSession(
+                manager=self,
+                guild_id=gid,
+                voice_channel=voice_channel,
+                voice_client=vc,
+                caps=caps,
+                settings=settings,
+                mixer=mixer,
+            )
+            receiving = session.start_listening()
+            self._sessions[gid] = session
+
+            notes = ""
+            if not receiving and not voice_recv_available():
+                notes = "discord-ext-voice-recv is not installed (voice receive unavailable)"
+
+            return StartResult(
+                channel_name=str(getattr(voice_channel, "name", "voice")),
+                voice_id=settings.voice_id or self.resolve_default_voice_id(),
+                caps=caps,
+                receiving=receiving,
+                mixer_attached=mixer is not None,
+                notes=notes,
+            )
+
+    async def _connect_vc(self, ctx, guild, voice_channel):
+        from core.voice_connect import connect_voice
+
+        existing = getattr(guild, "voice_client", None)
+        if (
+            existing is not None
+            and getattr(existing, "is_connected", lambda: False)()
+            and voice_recv_available()
+            and not callable(getattr(existing, "listen", None))
+        ):
+            # Upgrade a plain VoiceClient (e.g. opened before voice_recv) only if
+            # music is not actively playing on it.
+            if not getattr(existing, "is_playing", lambda: False)():
+                try:
+                    await existing.disconnect(force=True)
+                except Exception:
+                    pass
+
+        return await connect_voice(ctx)
+
+    def _music_is_playing(self, guild_id: int, vc) -> bool:
+        music_cog = self.bot.get_cog("Music") if hasattr(self.bot, "get_cog") else None
+        if music_cog is None:
+            return False
+        if not getattr(music_cog, "playing", False):
+            return False
+        music_vc = getattr(music_cog, "vc", None)
+        if music_vc is None:
+            return False
+        return music_vc is vc or getattr(getattr(music_vc, "guild", None), "id", None) == guild_id
+
+    async def stop_session(self, guild_id: int, *, force_disconnect: bool = False) -> StopResult:
+        gid = int(guild_id)
+        async with self._lock_for(gid):
+            sess = self._sessions.pop(gid, None)
+            if sess is None:
+                return StopResult(
+                    was_active=False,
+                    disconnected=False,
+                    stayed_for_music=False,
+                    unloaded_models=False,
+                )
+
+            vc = sess.voice_client
+            await sess.close()
+            await self._safe_flush(gid)
+
+            stayed_for_music = False
+            disconnected = False
+            if vc is not None and getattr(vc, "is_connected", lambda: False)():
+                if not force_disconnect and self._music_is_playing(gid, vc):
+                    stayed_for_music = True
+                else:
+                    try:
+                        await vc.disconnect(force=False)
+                    except Exception:
+                        try:
+                            await vc.disconnect(force=True)
+                        except Exception:
+                            pass
+                    disconnected = True
+
+            unloaded = False
+            if not self._sessions:
+                unloaded = await self.unload_models()
+
+            return StopResult(
+                was_active=True,
+                disconnected=disconnected,
+                stayed_for_music=stayed_for_music,
+                unloaded_models=unloaded,
+            )
+
+    async def unload_models(self) -> bool:
+        """Unload lazily loaded STT and TTS backends when no voice sessions remain."""
+        unloaded = False
+        if self._stt is not None:
+            stt = self._stt
+            self._stt = None
+            try:
+                await stt.unload()
+                unloaded = True
+            except Exception as exc:
+                dprint(f"[voice] STT unload failed: {type(exc).__name__}")
+        if self._tts is not None:
+            tts = self._tts
+            self._tts = None
+            try:
+                await tts.unload()
+                unloaded = True
+            except Exception as exc:
+                dprint(f"[voice] TTS unload failed: {type(exc).__name__}")
+        return unloaded
+
+    async def generate_voice_reply(
+        self,
+        guild_id: int,
+        utterances: tuple[Utterance, ...],
+        *,
+        caps: VoiceCaps | None = None,
+        media_parts: list[dict] | None = None,
+    ) -> str:
+        from core.client import call_groq_turn
+
+        ctx_block = self._safe_prompt_context(guild_id, max_chars=1500)
+        lines = [f"{u.speaker_name}: {u.text}" for u in utterances if u.text]
+        transcript_block = "\n".join(lines) if lines else "(spoken audio)"
+        prompt = transcript_block
+        if ctx_block:
+            prompt = f"Recent voice channel context:\n{ctx_block}\n\nLatest speech:\n{transcript_block}"
+
+        lead_uid = utterances[-1].speaker_id if utterances else None
+        turn = await call_groq_turn(
+            prompt,
+            user_id=lead_uid,
+            max_completion_tokens=_VOICE_MAX_TOKENS,
+            tools=None,
+            extra_system=_VOICE_SYSTEM_HINT,
+            media_parts=media_parts or None,
+        )
+        return (getattr(turn, "reply", "") or "").strip()
+
+    async def handle_voice_message(self, message) -> bool:
+        """Handle a Discord voice message with a voice-message reply when voice is ON.
+
+        Returns True when handled (caller should skip watch_video and text reply),
+        or False when voice is off for this guild or message is not a voice message.
+        """
+        guild = getattr(message, "guild", None)
+        gid = getattr(guild, "id", None)
+        if not self.is_voice_enabled(gid):
+            return False
+
+        try:
+            if not is_voice_message(message):
+                return False
+        except NotImplementedError:
+            return False
+
+        gid = int(gid)
+        sess = self._sessions.get(gid)
+        caps = sess.caps if sess is not None else await self._safe_probe(gid)
+        settings = sess.settings if sess is not None else await self._safe_load_context(gid)
+
+        try:
+            pcm, sample_rate, channels = await fetch_voice_audio(message)
+        except NotImplementedError:
+            return False
+        except Exception as exc:
+            dprint(f"[voice] fetch_voice_audio failed: {type(exc).__name__}: {exc}")
+            return False
+
+        author = getattr(message, "author", None)
+        author_id = int(getattr(author, "id", 0) or 0)
+        author_name = str(
+            getattr(author, "display_name", None)
+            or getattr(author, "name", None)
+            or author_id
+        )
+
+        media_parts = None
+        transcript_text = ""
+
+        if caps.native_audio_in:
+            try:
+                from core.tools_watch import audio_part
+
+                wav_bytes = pcm_to_wav_bytes(pcm, sample_rate=sample_rate, channels=channels)
+                media_parts = [audio_part(wav_bytes, "wav")]
+                transcript_text = "(voice message)"
+            except Exception as exc:
+                dprint(f"[voice] native audio prep failed, falling back to STT: {type(exc).__name__}")
+                media_parts = None
+
+        if media_parts is None:
+            try:
+                stt = self.ensure_stt(caps)
+                tr = await stt.transcribe(pcm, sample_rate=sample_rate, channels=channels)
+                transcript_text = (tr.text or "").strip()
+            except NotImplementedError:
+                return False
+            except Exception as exc:
+                dprint(f"[voice] voice-message STT failed: {type(exc).__name__}: {exc}")
+                return False
+
+        if not transcript_text:
+            return True
+
+        now = time.time()
+        utt = Utterance(
+            speaker_id=author_id,
+            speaker_name=author_name,
+            text=transcript_text,
+            confidence=1.0,
+            no_speech_prob=0.0,
+            duration_s=0.0,
+            ts=now,
+            addressed=True,
+        )
+        self._safe_add_utterance(gid, author_id, author_name, transcript_text, now)
+
+        try:
+            reply_text = await self.generate_voice_reply(
+                gid, (utt,), caps=caps, media_parts=media_parts
+            )
+        except Exception as exc:
+            dprint(f"[voice] voice-message generation failed: {type(exc).__name__}: {exc}")
+            return True
+
+        reply_text = " ".join((reply_text or "").strip().split())
+        if not reply_text:
+            return True
+
+        voice_id = settings.voice_id or self.resolve_default_voice_id()
+        pcm_out = b""
+        try:
+            tts = self.ensure_tts(caps)
+            pcm_out = await tts.synthesize(reply_text, voice_id)
+        except (NotImplementedError, Exception) as exc:
+            dprint(f"[voice] voice-message TTS failed, using text fallback: {type(exc).__name__}")
+
+        try:
+            await send_voice_reply(message, pcm_out, reply_text)
+        except NotImplementedError:
+            await message.reply(reply_text)
+        except Exception as exc:
+            dprint(f"[voice] send_voice_reply failed, falling back to text: {type(exc).__name__}")
+            try:
+                await message.reply(reply_text)
+            except Exception:
+                pass
+
+        self._safe_add_reply(gid, reply_text, time.time())
+        await self._safe_flush(gid)
+        return True
+
+    async def _safe_probe(self, guild_id: int) -> VoiceCaps:
+        try:
+            return await probe_voice_caps(self.bot, guild_id)
+        except NotImplementedError:
+            return VoiceCaps(native_audio_in=False, native_audio_out=False, notes="stub")
+
+
+def _clean_addressing(value: str | None):
+    v = (value or "").strip().lower()
+    return v if v in ("name", "auto", "always") else "name"
+
+
+def _clean_barge_in(value: str | None):
+    v = (value or "").strip().lower()
+    return v if v in ("addressed_clear", "never", "always") else "addressed_clear"

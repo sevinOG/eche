@@ -62,7 +62,14 @@ def voice_client_class():
         return _client_cls
     import discord
 
-    class EcheVoiceClient(discord.VoiceClient):
+    try:
+        from discord.ext import voice_recv as _vr
+
+        _base_vc = _vr.VoiceRecvClient
+    except Exception:
+        _base_vc = discord.VoiceClient
+
+    class EcheVoiceClient(_base_vc):
         async def on_voice_state_update(self, data):
             note_gateway_event(getattr(self.guild, "id", 0), "VOICE_STATE_UPDATE")
             return await super().on_voice_state_update(data)
