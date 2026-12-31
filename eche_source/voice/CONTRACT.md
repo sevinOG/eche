@@ -1,0 +1,77 @@
+# Eche Voice Subsystem Contract (`eche_source/voice/`)
+
+Integration branch: `feat/eche-voice` (base for all component PRs; never merge directly to `main`).
+
+## Audio Format Convention
+Unless explicitly noted otherwise, raw PCM audio across this package is **Discord native**:
+- Signed 16-bit little-endian (`s16le`)
+- `48000` Hz sample rate
+- `2` channels (stereo)
+- `3840` bytes per 20 ms frame (`PCM_FRAME_BYTES`)
+
+## Ownership & File Boundaries
+Each owner opens a PR into `feat/eche-voice` touching **only its own files plus tests**:
+
+| Owner | Files |
+|---|---|
+| **Anvil (Integrator / Core)** | `voice/__init__.py`, `voice/CONTRACT.md`, `voice/commands.py`, `voice/session.py`, `voice/receiver.py`, `voice/turns.py`, bot/on_message wiring, requirements & freeze lists |
+| **Rivet** | `voice/capabilities.py`, `voice/stt.py`, `voice/tts.py`, `voice/voices.py` |
+| **Relay A** | `voice/context_store.py` |
+| **Relay 1** | `voice/voice_message.py` |
+| **Grok Build** | `voice/mixer.py` |
+
+## Module Interfaces (Async Python)
+
+### `voice/capabilities.py` (Rivet)
+- `@dataclass class VoiceCaps(native_audio_in: bool, native_audio_out: bool, notes: str = "")`
+- `async def probe_voice_caps(bot, guild_id) -> VoiceCaps`
+
+### `voice/stt.py` (Rivet)
+- `@dataclass class Transcript(text: str, confidence: float, no_speech_prob: float, language: str | None, duration_s: float)`
+- `class STTBackend`:
+  - `async def transcribe(self, pcm: bytes, sample_rate: int = 48000, channels: int = 2) -> Transcript`
+  - `async def unload(self) -> None`
+- `def get_stt(caps: VoiceCaps) -> STTBackend` (lazy)
+
+### `voice/tts.py` (Rivet)
+- `class TTSBackend`:
+  - `async def synthesize(self, text: str, voice_id: str) -> bytes` (returns s16le 48 kHz stereo PCM)
+  - `async def unload(self) -> None`
+- `def get_tts(caps: VoiceCaps) -> TTSBackend` (lazy)
+
+### `voice/voices.py` (Rivet)
+- `@dataclass class Voice(id: str, name: str, engine: str, description: str)`
+- `def list_voices() -> list[Voice]`
+- `def default_voice_id() -> str`
+
+### `voice/context_store.py` (Relay A)
+- `@dataclass class VoiceSettings(voice_id: str | None = None, addressing: str = "name", barge_in: str = "addressed_clear")`
+- `class VoiceContextStore`:
+  - `def __init__(self, bot=None)`
+  - `async def load(self, guild_id) -> None`
+  - `def add_utterance(self, guild_id, speaker_id, speaker_name, text, ts) -> None`
+  - `def add_reply(self, guild_id, text, ts) -> None`
+  - `def prompt_context(self, guild_id, max_chars: int = 1500) -> str`
+  - `def get_settings(self, guild_id) -> VoiceSettings`
+  - `async def set_settings(self, guild_id, settings: VoiceSettings) -> None`
+  - `async def flush(self, guild_id) -> None` (persists per-guild record to Eche's `bot memory` channel)
+
+### `voice/voice_message.py` (Relay 1)
+- `def is_voice_message(message) -> bool`
+- `async def fetch_voice_audio(message) -> tuple[bytes, int, int]` (returns `(pcm, sample_rate, channels)`)
+- `async def send_voice_reply(message, pcm: bytes, text_fallback: str) -> None` (OGG/Opus with Discord voice-message flag `1 << 13` and waveform; falls back cleanly to `text_fallback` on failure)
+
+### `voice/mixer.py` (Grok Build)
+- `class MixingAudioSource(discord.AudioSource)`:
+  - `duck_level: float = 0.25`
+  - `def set_music(self, source: discord.AudioSource | None) -> None`
+  - `def play_speech(self, pcm: bytes) -> asyncio.Future`
+  - `def stop_speech(self) -> None`
+- `def attach_or_wrap(voice_client) -> MixingAudioSource` (wraps any currently playing music source on `voice_client`)
+
+## Standing Eche Rules
+- No queue, loading, or status text messages.
+- Keep ⏳ reaction behavior for text intact.
+- Keep `"Eche used ____!"` announcements intact for text tools.
+- Leave model setup as is; `VERSION` stays `2.2.0`.
+- Do not add safety screening to media.
