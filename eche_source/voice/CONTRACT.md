@@ -65,9 +65,28 @@ Each owner opens a PR into `feat/eche-voice` touching **only its own files plus 
 - `class MixingAudioSource(discord.AudioSource)`:
   - `duck_level: float = 0.25`
   - `def set_music(self, source: discord.AudioSource | None) -> None`
-  - `def play_speech(self, pcm: bytes) -> asyncio.Future`
+  - `def play_speech(self, pcm: bytes) -> asyncio.Future` (resolves when that utterance finishes playing)
   - `def stop_speech(self) -> None`
+  - `read()` emits one 20 ms s16le 48 kHz stereo PCM frame (`PCM_FRAME_BYTES`)
+  - `is_opus()` is `False`; `cleanup()` calls `cleanup()` on the wrapped music source
 - `def attach_or_wrap(voice_client) -> MixingAudioSource` (wraps any currently playing music source on `voice_client`)
+
+Mixer behaviour:
+- Optional music is mixed with a queue of speech utterances. Speech is consumed in order; each `play_speech` future resolves after the last frame of that utterance is read.
+- While speech is playing, music gain ramps from `1.0` down to `duck_level` over `ATTACK_FRAMES` (4 frames, 80 ms) and back to `1.0` over `RELEASE_FRAMES` (10 frames, 200 ms) after speech ends. Music keeps playing under speech.
+- Mixing uses stdlib `audioop` (`mul` for ducking, `add` for saturating mix). The bot process does not import numpy.
+- `attach_or_wrap` replaces `voice_client.source` in place (discord.py `VoiceClient.source` setter) and does not call `play()` / `stop()` while music is already playing, so the current ffmpeg decode continues. If the client is connected but idle, it starts the mixer so later `set_music` / `play_speech` have a live player. After a natural end, `set_music` and `play_speech` call `play()` again because discord.py does not restart a finished player on its own.
+- Music `?skip` / `?stop` call `set_music(None)` while the mixer is attached. The mixer then returns EOF once speech is also idle, so `is_playing()` drops and the queue can advance.
+
+Supported music playback paths:
+- Eche `?play` currently starts `discord.FFmpegPCMAudio` for piped progressive streams, HLS URLs, and direct URLs. Those sources already emit Discord PCM, so the mixer wraps them directly.
+- `discord.PCMVolumeTransformer` around a PCM original is also mixable (`is_opus()` follows the original).
+
+Limitations:
+- The mixer cannot mix speech into Opus packets. `FFmpegOpusAudio` / any `is_opus()` source is rejected by `set_music` and `attach_or_wrap`.
+- `?play` does not use Opus passthrough today. If a later path did, voice mixing would require switching that track to `FFmpegPCMAudio` first; this slice does not restart or transcode a live Opus stream.
+- After the music source returns EOF, remaining speech still plays; once both music and speech are idle, `read()` returns `b""` and the discord.py player stops.
+- The track already playing when voice starts keeps the original `VoiceClient.play(..., after=)` callback. That callback runs when the mixer stops, so a speech utterance that outlasts that first track delays the music queue until speech ends. Later tracks use `_AfterMusicSource`, which fires at music EOF even if speech continues.
 
 ## Standing Eche Rules
 - No queue, loading, or status text messages.
