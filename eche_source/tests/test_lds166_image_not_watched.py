@@ -119,8 +119,11 @@ class ModelCallsWatchOnJpeg(ChatTurn):
         self.watch_tools = {"watch_video", "web_search"}
         self.announced = mock.AsyncMock(return_value=True)
         p = mock.patch("core.announce.announce_tool", self.announced)
+        # Insert, don't append: ChatTurn.tearDown stops patches in list order, and this
+        # patch sits on top of ChatTurn's own announce_tool patch. Stopping it last would
+        # put that mock back and leak it into every later test.
+        self.patches.insert(0, p)
         p.start()
-        self.patches.append(p)
 
     def test_bare_reply_to_jpeg_declines_watch_without_announcing(self):
         img = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/"}}
