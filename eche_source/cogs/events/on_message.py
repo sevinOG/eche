@@ -1192,6 +1192,16 @@ class OnMessage(commands.Cog):
             admin_enabled=admin_on,
             speaker_is_hosted_owner=speaker_is_hosted_owner,
         )
+        # When ?voice is ON for this server, reply to Discord voice messages
+        # with a voice message directly (without invoking watch_video).
+        _voice_mgr = getattr(self.bot, "voice_manager", None)
+        if _voice_mgr is not None and message.guild is not None:
+            try:
+                if await _voice_mgr.handle_voice_message(message):
+                    return
+            except Exception as exc:
+                dprint(f"[on_message] voice message handler failed: {type(exc).__name__}")
+
         # A video or audio clip on this message, or on the message it
         # replies to, is watched first; the model does not get to skip it
         # (live 2026-11-25 15:42 ET). Same gates as a model call: the

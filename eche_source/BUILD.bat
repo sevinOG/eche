@@ -107,6 +107,16 @@ if /I "%ECHE_SKIP_WHISPER%"=="1" (
   )
 )
 
+echo [1a2/5] Optional: Discord voice-chat receive and TTS helpers...
+if /I "%ECHE_SKIP_VOICE%"=="1" (
+  echo        skipped ^(ECHE_SKIP_VOICE=1^)
+) else if exist "%SCRIPT_DIR%requirements-voice.txt" (
+  "%PY%" -m pip install -q --no-deps --require-hashes -r "%SCRIPT_DIR%requirements-voice.txt"
+  if errorlevel 1 (
+    echo [WARN] voice-chat optional packages did not install. The build will continue.
+  )
+)
+
 REM Runtime folders are gitignored - create them so PyInstaller datas= do not fail
 for %%D in (context cookies logs memories) do (
   if not exist "%SCRIPT_DIR%%%D" mkdir "%SCRIPT_DIR%%%D"
