@@ -35,6 +35,27 @@ def match_voice(query: str, catalog: list[Voice]) -> Voice | None:
     return None
 
 
+def is_owner_or_guild_admin():
+    """Allow the bot owner or a guild member with the Administrator permission.
+
+    Returns False in DMs (ctx.guild is None).
+    """
+
+    async def predicate(ctx: commands.Context) -> bool:
+        if getattr(ctx, "guild", None) is None:
+            return False
+        author = getattr(ctx, "author", None)
+        if author is None:
+            return False
+        bot = getattr(ctx, "bot", None)
+        if bot is not None and await bot.is_owner(author):
+            return True
+        perms = getattr(author, "guild_permissions", None)
+        return bool(getattr(perms, "administrator", False))
+
+    return commands.check(predicate)
+
+
 class VoiceChat(commands.Cog):
     """Discord voice-chat commands (?voice on/off/list/set), admin/owner only."""
 
@@ -44,7 +65,7 @@ class VoiceChat(commands.Cog):
         self.bot.voice_manager = self.manager
 
     @commands.group(name="voice", invoke_without_command=True)
-    @commands.is_owner()
+    @is_owner_or_guild_admin()
     async def voice_group(self, ctx: commands.Context) -> None:
         """Show current voice-chat status for this server."""
         if ctx.guild is None:
@@ -70,7 +91,7 @@ class VoiceChat(commands.Cog):
             )
 
     @voice_group.command(name="on")
-    @commands.is_owner()
+    @is_owner_or_guild_admin()
     async def voice_on(self, ctx: commands.Context) -> None:
         """Join the caller's voice channel and enable voice chat for this server."""
         if ctx.guild is None:
@@ -95,7 +116,7 @@ class VoiceChat(commands.Cog):
         )
 
     @voice_group.command(name="off")
-    @commands.is_owner()
+    @is_owner_or_guild_admin()
     async def voice_off(self, ctx: commands.Context) -> None:
         """Leave voice chat and unload lazy voice models if no server is active."""
         if ctx.guild is None:
@@ -111,7 +132,7 @@ class VoiceChat(commands.Cog):
         await ctx.send("Voice chat **OFF**.")
 
     @voice_group.command(name="list")
-    @commands.is_owner()
+    @is_owner_or_guild_admin()
     async def voice_list(self, ctx: commands.Context) -> None:
         """List available voices and show this server's current selection."""
         try:
@@ -145,7 +166,7 @@ class VoiceChat(commands.Cog):
         await ctx.send(msg)
 
     @voice_group.command(name="set")
-    @commands.is_owner()
+    @is_owner_or_guild_admin()
     async def voice_set(self, ctx: commands.Context, *, voice_query: str = "") -> None:
         """Pick this server's voice by id or friendly name."""
         if ctx.guild is None:
@@ -175,7 +196,7 @@ class VoiceChat(commands.Cog):
         await ctx.send(f"Server voice set to `{chosen.id}` ({chosen.name}).")
 
     @voice_group.command(name="addressing")
-    @commands.is_owner()
+    @is_owner_or_guild_admin()
     async def voice_addressing(self, ctx: commands.Context, mode: str = "") -> None:
         """Set wake/addressing policy: name, auto, or always."""
         if ctx.guild is None:
@@ -195,7 +216,7 @@ class VoiceChat(commands.Cog):
         await ctx.send(f"Voice addressing policy set to `{clean}`.")
 
     @voice_group.command(name="bargein")
-    @commands.is_owner()
+    @is_owner_or_guild_admin()
     async def voice_bargein(self, ctx: commands.Context, mode: str = "") -> None:
         """Set barge-in policy: addressed_clear, never, or always."""
         if ctx.guild is None:

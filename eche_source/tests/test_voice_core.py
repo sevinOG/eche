@@ -252,11 +252,11 @@ def test_is_addressed_to_bot_variants():
 # 3. Commands & permissions
 # ---------------------------------------------------------------------------
 
-def test_voice_commands_require_owner_permission():
+def test_voice_commands_allow_owner_or_guild_admin_and_deny_others_and_dms():
     bot = MagicMock()
     cog = VoiceChat(bot)
 
-    for cmd in (
+    all_cmds = (
         cog.voice_group,
         cog.voice_on,
         cog.voice_off,
@@ -264,17 +264,34 @@ def test_voice_commands_require_owner_permission():
         cog.voice_set,
         cog.voice_addressing,
         cog.voice_bargein,
-    ):
+    )
+    for cmd in all_cmds:
         assert cmd.checks, f"{cmd.name} must have owner/admin check"
 
-    # Verify check rejects non-owner and allows owner
-    ctx_non_owner = SimpleNamespace(bot=SimpleNamespace(is_owner=AsyncMock(return_value=False), can_run=AsyncMock(return_value=True)), author=SimpleNamespace(id=123), command=None)
-    ctx_owner = SimpleNamespace(bot=SimpleNamespace(is_owner=AsyncMock(return_value=True), can_run=AsyncMock(return_value=True)), author=SimpleNamespace(id=456), command=None)
+    def _ctx(*, is_owner: bool, is_admin: bool, in_guild: bool):
+        return SimpleNamespace(
+            bot=SimpleNamespace(
+                is_owner=AsyncMock(return_value=is_owner),
+                can_run=AsyncMock(return_value=True),
+            ),
+            guild=SimpleNamespace(id=42) if in_guild else None,
+            author=SimpleNamespace(
+                id=123,
+                guild_permissions=SimpleNamespace(administrator=is_admin),
+            ),
+            command=None,
+        )
 
     async def _run():
-        with pytest.raises(commands.NotOwner):
-            await cog.voice_on.can_run(ctx_non_owner)
-        assert await cog.voice_on.can_run(ctx_owner) is True
+        for cmd in all_cmds:
+            # Bot owner in guild -> allowed
+            assert await cmd.can_run(_ctx(is_owner=True, is_admin=False, in_guild=True)) is True
+            # Server Administrator (non-owner) in guild -> allowed
+            assert await cmd.can_run(_ctx(is_owner=False, is_admin=True, in_guild=True)) is True
+            # Regular guild member -> denied
+            assert await cmd.can_run(_ctx(is_owner=False, is_admin=False, in_guild=True)) is False
+            # DMs -> denied (even for bot owner)
+            assert await cmd.can_run(_ctx(is_owner=True, is_admin=True, in_guild=False)) is False
 
     asyncio.run(_run())
 
