@@ -530,11 +530,30 @@ class VoiceContextStore:
         except Exception:
             return ""
 
+    def is_loaded(self, guild_id) -> bool:
+        key = _guild_key(guild_id)
+        if key is None:
+            return False
+        state = self._guilds.get(key)
+        return bool(state is not None and state.loaded)
+
     def get_settings(self, guild_id) -> VoiceSettings:
         state = self._state(guild_id)
         if state is None:
             return VoiceSettings()
         return replace(normalize_settings(state.settings))
+
+    def set_settings_memory(self, guild_id, settings: VoiceSettings) -> None:
+        """Update settings in memory only; flush() writes them to the memory channel."""
+        state = self._state(guild_id)
+        if state is None:
+            return
+        try:
+            state.settings = normalize_settings(settings)
+        except Exception:
+            state.settings = VoiceSettings()
+        # A later read must not reload the old pin over a change whose write is still pending.
+        state.loaded = True
 
     async def set_settings(self, guild_id, settings: VoiceSettings) -> None:
         state = self._state(guild_id)

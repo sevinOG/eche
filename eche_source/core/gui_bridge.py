@@ -323,7 +323,10 @@ async def _handle_line(bot, line: str) -> None:
 
             data = await _voice_handle(bot, line)
         except Exception as e:
-            data = {"req": "", "ok": False, "action": "", "error": f"Voice control failed: {type(e).__name__}"}
+            parts = line.split()
+            req = parts[1] if len(parts) > 1 else ""
+            action = upper.split(" ", 1)[0][len("VOICE_"):].lower()
+            data = {"req": req, "ok": False, "action": action, "error": f"Voice control failed: {type(e).__name__}"}
         emit("voice_control", data)
         _audit_stdin(upper.split(" ", 1)[0], outcome="success" if data.get("ok") else "error")
         return

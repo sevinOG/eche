@@ -34,6 +34,7 @@ BACKGROUND_ALLOWLIST: dict[str, str] = {
     "_after_grace": "wait-notice grace timer; posts the notice in the originating channel whose on_message row is audited",
     "edit_now": "wait-notice edit in place in the originating channel; the turn's on_message row is audited",
     "take_down": "wait-notice delete when the model call starts or the reply is sent; the turn's on_message row is audited",
+    "_persist_settings": "voice.session background pin write for Waerhouse voice settings; the VOICE_SET stdin row and memory-pin row record it",
     "_poll_loop": "voice.session VAD/debounce poller; turns it launches call call_groq_turn which writes its own api audit row",
     "_process_segment": "voice.session speech-segment worker; transcribes audio and feeds TurnCoordinator; replies write api audit rows",
     "_run_turn": "voice.session spoken-reply worker; generates via call_groq_turn (which writes its own api audit row) and plays TTS",
