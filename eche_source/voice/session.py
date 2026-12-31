@@ -31,6 +31,8 @@ _VOICE_SYSTEM_HINT = (
 _POLL_INTERVAL_S = 0.10
 _FLUSH_INTERVAL_S = 15.0
 _VOICE_MAX_TOKENS = 160
+_SETTINGS_SAVE_TIMEOUT_S = 20.0
+_SETTINGS_SAVES: set = set()
 
 
 def pcm_to_wav_bytes(
@@ -390,18 +392,46 @@ class VoiceManager:
             pass
 
     async def get_guild_settings(self, guild_id: int) -> VoiceSettings:
+        # Load from the memory channel once. Reloading on every read could overwrite a
+        # settings change whose pin write is still pending, and waits on Discord each time.
+        try:
+            if self.context_store.is_loaded(guild_id):
+                return self.context_store.get_settings(guild_id)
+        except (AttributeError, NotImplementedError):
+            pass
         return await self._safe_load_context(guild_id)
 
     async def update_guild_settings(self, guild_id: int, settings: VoiceSettings) -> None:
+        """Apply settings to the live session now; persist to the memory channel in the background.
+
+        The pin write shares discord_store's layout lock with the periodic voice flush and
+        other memory writes, so awaiting it here could hold the Waerhouse settings reply
+        past its timeout. The in-memory settings change right away either way.
+        """
         gid = int(guild_id)
         try:
-            await self.context_store.set_settings(gid, settings)
-            await self.context_store.flush(gid)
+            state_set = getattr(self.context_store, "set_settings_memory", None)
+            if callable(state_set):
+                state_set(gid, settings)
+            else:
+                await asyncio.wait_for(self.context_store.set_settings(gid, settings), _SETTINGS_SAVE_TIMEOUT_S)
         except NotImplementedError:
             pass
+        except Exception as exc:
+            dprint(f"[voice] settings save failed guild={gid}: {type(exc).__name__}")
         sess = self._sessions.get(gid)
         if sess is not None:
             sess.apply_settings(settings)
+        if callable(getattr(self.context_store, "set_settings_memory", None)):
+            task = asyncio.create_task(self._persist_settings(gid), name=f"eche-voice-settings-save-{gid}")
+            _SETTINGS_SAVES.add(task)
+            task.add_done_callback(_SETTINGS_SAVES.discard)
+
+    async def _persist_settings(self, gid: int) -> None:
+        try:
+            await asyncio.wait_for(self.context_store.flush(gid), _SETTINGS_SAVE_TIMEOUT_S)
+        except Exception as exc:
+            dprint(f"[voice] settings pin write failed guild={gid}: {type(exc).__name__}")
 
     async def start_session(self, ctx, voice_channel) -> StartResult:
         guild = getattr(ctx, "guild", None) or getattr(voice_channel, "guild", None)

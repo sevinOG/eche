@@ -15,6 +15,7 @@ import asyncio
 import json
 import sys
 import threading
+import time
 from typing import Any, Optional
 
 _bot = None
@@ -318,13 +319,29 @@ async def _handle_line(bot, line: str) -> None:
 
     if upper.split(" ", 1)[0] in ("VOICE_GET", "VOICE_SET", "VOICE_LEAVE"):
         # Waerhouse Eche settings: read/change per-server voice settings, leave VC.
+        voice_head = upper.split(" ", 1)[0]
+        voice_parts = line.split()
+        voice_req = voice_parts[1] if len(voice_parts) > 1 else ""
+        voice_started = time.monotonic()
+        if voice_head != "VOICE_GET":
+            print(f"voice control received {voice_head} req={voice_req}", file=sys.stderr, flush=True)
         try:
             from voice.control import handle as _voice_handle
 
             data = await _voice_handle(bot, line)
         except Exception as e:
-            data = {"req": "", "ok": False, "action": "", "error": f"Voice control failed: {type(e).__name__}"}
+            parts = line.split()
+            req = parts[1] if len(parts) > 1 else ""
+            action = upper.split(" ", 1)[0][len("VOICE_"):].lower()
+            data = {"req": req, "ok": False, "action": action, "error": f"Voice control failed: {type(e).__name__}"}
         emit("voice_control", data)
+        if voice_head != "VOICE_GET":
+            print(
+                f"voice control handled {voice_head} req={voice_req} ok={bool(data.get('ok'))} "
+                f"in {time.monotonic() - voice_started:.2f}s",
+                file=sys.stderr,
+                flush=True,
+            )
         _audit_stdin(upper.split(" ", 1)[0], outcome="success" if data.get("ok") else "error")
         return
 

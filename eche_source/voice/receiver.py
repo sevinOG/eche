@@ -9,6 +9,7 @@ flushing, and chaotic multi-speaker isolation.
 from __future__ import annotations
 
 import array
+import logging
 import asyncio
 import math
 import time
@@ -21,6 +22,8 @@ try:
     from discord.ext import voice_recv as _voice_recv
 except Exception:
     _voice_recv = None
+
+log = logging.getLogger("voice.receiver")
 
 
 def voice_recv_available() -> bool:
@@ -311,6 +314,13 @@ class VoiceReceiver:
 
         self._sink = _EcheAudioSink()
         self._vc = voice_client
+        try:
+            from voice import dave_receive
+
+            if not dave_receive.install():
+                log.warning("voice: DAVE receive patch not installed; encrypted audio may not decode")
+        except Exception as exc:
+            log.warning("voice: DAVE receive patch failed: %s", type(exc).__name__)
         listen_fn(self._sink)
         self._listening = True
         return True
