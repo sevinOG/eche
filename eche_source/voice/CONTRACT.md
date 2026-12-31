@@ -68,7 +68,7 @@ Each owner opens a PR into `feat/eche-voice` touching **only its own files plus 
   - `def play_speech(self, pcm: bytes) -> asyncio.Future` (resolves when that utterance finishes playing)
   - `def stop_speech(self) -> None`
   - `read()` emits one 20 ms s16le 48 kHz stereo PCM frame (`PCM_FRAME_BYTES`)
-  - `is_opus()` is `False`; `cleanup()` calls `cleanup()` on the wrapped music source
+  - `is_opus()` is `False`; `cleanup()` is called by discord.py whenever its player thread exits (including the idle EOF) and only releases music that already ended; it does not retire the mixer. `close()` retires the mixer and calls `cleanup()` on the wrapped music source
 - `def attach_or_wrap(voice_client) -> MixingAudioSource` (wraps any currently playing music source on `voice_client`)
 
 Mixer behaviour:

@@ -263,7 +263,7 @@ def test_no_clipping_overflow():
 def test_cleanup_passes_through_to_music():
     music = BufferSource(sine_pcm(2))
     mixer = MixingAudioSource(music)
-    mixer.cleanup()
+    mixer.close()
     assert music.cleaned is True
     assert mixer.read() == b""
 
@@ -346,3 +346,135 @@ def test_channels_constant_matches_discord_frames():
     assert PCM_FRAME_BYTES == 3840
     assert PCM_CHANNELS == 2
     assert _frames_of(silence_pcm(2)) == 2
+
+
+class _PlayerClient:
+    """Minimal stand-in for the client discord.py's AudioPlayer talks to."""
+
+    def __init__(self):
+        self.packets = 0
+        self.loop = None
+        self.client = self
+        self.ws = self
+
+    def speak(self, _state):
+        return None  # the fake client has no event loop to schedule on
+
+    def is_connected(self):
+        return True
+
+    def send_audio_packet(self, data, *, encode=True):
+        self.packets += 1
+
+
+class RealPlayerVoiceClient:
+    """Voice client driven by discord.py's real AudioPlayer thread.
+
+    Unlike FakeVoiceClient, the player calls ``source.cleanup()`` when the
+    source returns EOF, exactly as it does on a live connection.
+    """
+
+    def __init__(self, source=None):
+        from discord.player import AudioPlayer
+
+        self._AudioPlayer = AudioPlayer
+        self.inner = _PlayerClient()
+        self._player = None
+        self._source = source
+        self.after_errors = []
+
+    @property
+    def source(self):
+        return self._player.source if self._player is not None else self._source
+
+    @source.setter
+    def source(self, value):
+        self._source = value
+        if self._player is not None:
+            self._player.set_source(value)
+
+    def is_connected(self):
+        return True
+
+    def is_playing(self):
+        return self._player is not None and self._player.is_playing()
+
+    def is_paused(self):
+        return self._player is not None and self._player.is_paused()
+
+    def play(self, source, *, after=None):
+        def _after(err):
+            self.after_errors.append(err)
+            if after is not None:
+                after(err)
+
+        self._source = source
+        self._player = self._AudioPlayer(source, self.inner, after=_after)
+        self._player.start()
+
+    def stop(self):
+        if self._player is not None:
+            self._player.stop()
+
+
+def _wait_until(pred, timeout=3.0):
+    import time
+
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return pred()
+
+
+def test_speech_plays_after_idle_mixer_player_exit():
+    """Regression: the idle mixer EOFs right after attach, and discord.py then
+    calls mixer.cleanup(). Speech queued later must still play in full."""
+    import time
+
+    vc = RealPlayerVoiceClient()
+    mixer = attach_or_wrap(vc)
+    assert _wait_until(lambda: not vc.is_playing())
+    assert _wait_until(lambda: len(vc.after_errors) >= 1)
+    assert mixer.playback_stats()["closed"] is False
+
+    speech = sine_pcm(50, amplitude=3000)  # 1.0 s
+    packets_before = vc.inner.packets
+
+    async def body():
+        t = time.monotonic()
+        await asyncio.wait_for(mixer.play_speech(speech), 5)
+        return time.monotonic() - t
+
+    elapsed = asyncio.run(body())
+    assert elapsed >= 0.9, elapsed
+    assert vc.inner.packets - packets_before >= 50
+    assert mixer.playback_stats()["speech_frames"] == 50
+    assert vc.after_errors == [None] * len(vc.after_errors)
+
+
+def test_music_after_idle_player_exit_still_plays():
+    vc = RealPlayerVoiceClient()
+    mixer = attach_or_wrap(vc)
+    assert _wait_until(lambda: not vc.is_playing())
+    music = BufferSource(sine_pcm(10, amplitude=3000))
+    mixer.set_music(music)
+    assert vc.is_playing()
+    assert _wait_until(lambda: music.reads >= 10)
+
+
+def test_player_cleanup_keeps_speech_queued_during_exit():
+    mixer = MixingAudioSource()
+    speech = sine_pcm(2, amplitude=2000)
+
+    async def body():
+        fut = mixer.play_speech(speech)
+        mixer.cleanup()  # player thread exiting after an earlier idle EOF
+        assert not fut.done()
+        first = mixer.read()
+        mixer.read()
+        await asyncio.wait_for(fut, 1)
+        return first
+
+    assert asyncio.run(body()) == speech[:PCM_FRAME_BYTES]

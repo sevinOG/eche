@@ -10,6 +10,7 @@ from collections import deque
 import discord
 
 from voice import PCM_FRAME_BYTES
+from voice import stage_log
 
 # 20 ms Discord frames. Attack is short so speech is intelligible quickly;
 # release is a little longer so music does not jump back.
@@ -83,6 +84,12 @@ class MixingAudioSource(discord.AudioSource):
         self._gain = 1.0
         self._cleaned = False
         self._voice_client = None
+        # Playback accounting, read by the session for the per-turn log line.
+        self._frames_out = 0
+        self._speech_frames_out = 0
+        self._player_runs = 0
+        self._last_after_error: str | None = None
+        self._last_player_end: float | None = None
         if music is not None:
             self.set_music(music)
 
@@ -152,9 +159,34 @@ class MixingAudioSource(discord.AudioSource):
 
         for utterance in finished:
             self._resolve_future(utterance)
+        if result:
+            self._frames_out += 1
+            if speaking:
+                self._speech_frames_out += 1
         return result
 
     def cleanup(self) -> None:
+        """discord.py calls this every time its player thread exits.
+
+        An idle mixer returns EOF on purpose so ``is_playing()`` drops between
+        tracks, and the player then calls ``cleanup()``. The voice session still
+        owns this mixer and restarts the player on the next ``play_speech`` /
+        ``set_music``, so a player exit must not retire the mixer. Only
+        :meth:`close` does that. Speech queued in the small window
+        between the EOF read and this call is kept for the next player run.
+        """
+        with self._lock:
+            music = self._music if self._music_ended else None
+            if music is not None:
+                self._music = None
+        if music is not None:
+            try:
+                music.cleanup()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """Retire the mixer for good (voice session ended)."""
         with self._lock:
             if self._cleaned:
                 return
@@ -204,12 +236,43 @@ class MixingAudioSource(discord.AudioSource):
         if not callable(play):
             return
         try:
-            play(self)
-        except Exception:
+            try:
+                play(self, after=self._player_after)
+            except TypeError:
+                play(self)
+            self._player_runs += 1
+        except Exception as exc:
+            stage_log.event(f"mixer play() failed: {type(exc).__name__}: {exc}")
             try:
                 vc.source = self
             except Exception:
                 pass
+
+    def _player_after(self, error) -> None:
+        import time
+
+        self._last_after_error = None if error is None else f"{type(error).__name__}: {error}"
+        self._last_player_end = time.monotonic()
+        if error is not None:
+            stage_log.event(f"mixer player ended with error: {self._last_after_error}")
+
+    def playback_stats(self) -> dict:
+        """Counters for logging: frames handed to the player, player runs, last after() error."""
+        vc = self._voice_client
+        playing = None
+        if vc is not None:
+            try:
+                playing = bool(getattr(vc, "is_playing", lambda: False)())
+            except Exception:
+                playing = None
+        return {
+            "frames": self._frames_out,
+            "speech_frames": self._speech_frames_out,
+            "player_runs": self._player_runs,
+            "closed": self._cleaned,
+            "playing": playing,
+            "after_error": self._last_after_error,
+        }
 
     def _step_gain_locked(self, speaking: bool) -> None:
         duck = min(1.0, max(0.0, float(self.duck_level)))
