@@ -1,10 +1,12 @@
 """Speech-to-text backend (owner: Rivet).
 
-When the chat model lacks native audio-in, Discord 48 kHz stereo PCM is
-resampled to 16 kHz mono and transcribed with faster-whisper ``small``
-(the same model family, folder, CPU int8 settings and VAD defaults as
-core.watch_listen). The model loads on first need and is fully released
-on unload. Native audio-in skips Whisper entirely.
+Discord 48 kHz stereo PCM is resampled to 16 kHz mono and transcribed
+with faster-whisper ``small`` (the same model family, folder, CPU int8
+settings and VAD defaults as core.watch_listen). The model loads on first
+need and is fully released on unload. ``transcribe()`` always runs Whisper
+when asked for text, even if the capability probe reports native audio-in:
+live VC turns still need a transcript. Native-in can still attach raw
+audio for voice messages in the session layer.
 """
 
 from __future__ import annotations
@@ -427,33 +429,8 @@ class STTBackend:
         raise NotImplementedError("Implemented by Rivet")
 
 
-class NativeSTTBackend(STTBackend):
-    """Native audio-in: do not load Whisper. Callers send audio to the model."""
-
-    async def transcribe(
-        self, pcm: bytes, sample_rate: int = 48000, channels: int = 2
-    ) -> Transcript:
-        def _work() -> Transcript:
-            try:
-                _samples, duration, _extra = pcm_to_whisper_audio(pcm or b"", sample_rate, channels)
-            except Exception:
-                duration = 0.0
-            return Transcript(
-                text="",
-                confidence=0.0,
-                no_speech_prob=0.0,
-                language=None,
-                duration_s=duration,
-            )
-
-        return await asyncio.to_thread(_work)
-
-    async def unload(self) -> None:
-        return None
-
-
 class WhisperSTTBackend(STTBackend):
-    """Local faster-whisper fallback. Loads on first transcribe that needs it."""
+    """Local faster-whisper. Loads on first transcribe that needs it."""
 
     def __init__(self) -> None:
         self._loaded = False
@@ -496,8 +473,12 @@ class WhisperSTTBackend(STTBackend):
         self._loaded = False
 
 
+class NativeSTTBackend(WhisperSTTBackend):
+    """Native audio-in still transcribes: live VC turns need text."""
+
+
 def get_stt(caps: VoiceCaps) -> STTBackend:
-    """Lazy backend: native path when audio-in exists, otherwise Whisper."""
+    """Lazy Whisper backend. Native audio-in does not skip transcription."""
     global _backend_native, _backend_whisper
     native = bool(getattr(caps, "native_audio_in", False))
     if native:

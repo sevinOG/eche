@@ -249,14 +249,17 @@ def _fake_whisper(made, texts=(" hello  there ",), nsp=0.1):
 
 
 class TestSttBackends:
-    def test_native_in_does_not_load_whisper(self):
+    def test_native_in_still_transcribes_with_whisper(self, tmp_path):
+        made = []
         caps = VoiceCaps(True, False)
         backend = S.get_stt(caps)
         assert isinstance(backend, S.NativeSTTBackend)
-        with mock.patch.dict(sys.modules, {"faster_whisper": _fake_whisper([])}):
-            result = _run(backend.transcribe(_tone_pcm(), 48000, 2))
-        assert result.text == ""
-        assert S._model is None
+        with mock.patch.dict(sys.modules, {"faster_whisper": _fake_whisper(made)}), \
+                mock.patch.object(S, "_whisper_folder", return_value=str(tmp_path)):
+            result = _run(backend.transcribe(_tone_pcm(0.4), 48000, 2))
+        assert result.text == "hello there"
+        assert made[0][0] == "small"
+        assert S._model is not None
 
     def test_missing_native_in_lazy_loads_small_on_first_need(self, tmp_path):
         made = []
@@ -390,15 +393,25 @@ class TestTtsConversion:
 
 
 class TestTtsBackends:
-    def test_native_out_does_not_load_kokoro(self):
+    def test_native_out_still_synthesizes_pcm(self):
         FakeRunner.loads = 0
         backend = T.get_tts(VoiceCaps(False, True))
         assert isinstance(backend, T.NativeTTSBackend)
-        with mock.patch.object(T, "KokoroRunner", FakeRunner):
+        created = []
+
+        def factory():
+            runner = FakeRunner()
+            runner.load()
+            created.append(runner)
+            T._runner = runner
+            return runner
+
+        with mock.patch.object(T, "_get_runner", side_effect=factory):
             pcm = _run(backend.synthesize("hello", "af_heart"))
-        assert pcm == b""
-        assert FakeRunner.loads == 0
-        assert T._runner is None
+        assert len(created) == 1
+        assert FakeRunner.loads == 1
+        assert len(pcm) > 0
+        assert len(pcm) % 4 == 0
 
     def test_missing_native_out_lazy_loads_and_returns_discord_pcm(self):
         FakeRunner.loads = 0
@@ -482,3 +495,71 @@ class TestTtsBackends:
         with mock.patch.object(T, "_get_runner", side_effect=RuntimeError("missing")):
             pcm = _run(backend.synthesize("Hello", "af_heart"))
         assert pcm == b""
+
+
+class TestNativeCapableModelsStillSpeak:
+    """Gemini / Omni / gpt-4o-audio still get transcripts and PCM for live VC."""
+
+    MODELS = (
+        ("openrouter", "google/gemini-2.5-pro", True, False),
+        ("openrouter", "qwen/qwen3-omni-30b", True, True),
+        ("openrouter", "openai/gpt-4o-audio-preview", True, True),
+    )
+
+    def test_probe_still_reports_native_caps(self):
+        for backend, model, audio_in, audio_out in self.MODELS:
+            C.reset_for_tests()
+            with mock.patch("core.client._provider_backend", return_value=backend), \
+                    mock.patch("core.client._model", return_value=model):
+                caps = _run(C.probe_voice_caps(None, 1))
+            assert caps.native_audio_in is audio_in, model
+            assert caps.native_audio_out is audio_out, model
+
+    def test_live_turn_gets_transcript_and_pcm_for_native_models(self, tmp_path):
+        pcm_in = _tone_pcm(0.4)
+        for backend_name, model, _ain, _aout in self.MODELS:
+            C.reset_for_tests()
+            S.reset_for_tests()
+            T.reset_for_tests()
+            with mock.patch("core.client._provider_backend", return_value=backend_name), \
+                    mock.patch("core.client._model", return_value=model):
+                caps = _run(C.probe_voice_caps(None, 7))
+            assert caps.native_audio_in is True, model
+            made = []
+            stt = S.get_stt(caps)
+            tts = T.get_tts(caps)
+            with mock.patch.dict(sys.modules, {"faster_whisper": _fake_whisper(made)}), \
+                    mock.patch.object(S, "_whisper_folder", return_value=str(tmp_path)), \
+                    mock.patch.object(T, "_get_runner", return_value=FakeRunner()):
+                transcript = _run(stt.transcribe(pcm_in, 48000, 2))
+                pcm_out = _run(tts.synthesize("Hey Alice, loud and clear!", "af_heart"))
+            assert transcript.text == "hello there", model
+            assert len(pcm_out) > 0 and len(pcm_out) % 4 == 0, model
+
+    def test_voice_message_native_in_can_skip_stt_but_tts_still_returns_pcm(self):
+        caps = VoiceCaps(True, False, "native-in")
+        # Session attaches raw audio for native-in voice messages and may skip STT.
+        # Replies still need PCM from synthesize().
+        tts = T.get_tts(caps)
+        with mock.patch.object(T, "_get_runner", return_value=FakeRunner()):
+            pcm_out = _run(tts.synthesize("Hey Alice, loud and clear!", "am_adam"))
+        assert len(pcm_out) > 0
+        assert len(pcm_out) % 4 == 0
+
+
+class TestVoiceRequirements:
+    def test_voice_requirements_pin_kokoro_and_espeak(self):
+        from pathlib import Path
+
+        text = (Path(__file__).resolve().parents[1] / "requirements-voice.txt").read_text(encoding="utf-8")
+        assert "kokoro-onnx==0.7.0" in text
+        assert "espeakng-loader==0.2.4" in text
+        assert "--hash=sha256:" in text
+        blocks = [b for b in text.split("\n\n") if b.strip() and not b.lstrip().startswith("#")]
+        names = set()
+        for block in blocks:
+            head = block.strip().splitlines()[0]
+            assert "==" in head, head
+            assert "--hash=sha256:" in block, head
+            names.add(head.split("==")[0].lower())
+        assert {"discord-ext-voice-recv", "kokoro-onnx", "espeakng-loader"} <= names

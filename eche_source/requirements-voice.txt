@@ -1,11 +1,17 @@
 # Optional: Discord voice-chat receive (discord-ext-voice-recv) and Kokoro TTS
-# phonemizer (espeakng-loader). Pinned and hashed like requirements.txt.
+# (kokoro-onnx + espeakng-loader). Pinned and hashed like requirements.txt.
 # BUILD.bat installs this AFTER requirements-whisper.txt with --no-deps and
 # continues if it fails; skip with ECHE_SKIP_VOICE=1.
+# kokoro-onnx 0.7.0 expects espeakng-loader>=0.2.4, numpy, and onnxruntime
+# (numpy/onnxruntime come from requirements-whisper.txt).
 
 discord-ext-voice-recv==0.5.2a179 \
     --hash=sha256:6cb8f5ff60c3885020e5ebd879323dc97ebb0745788f3778a14ef31810f848a8 \
     --hash=sha256:f3fa65f2c1591bef2382aa39f3ebc25d6751b405aef5b5d113dfb452640f29fc
+
+kokoro-onnx==0.7.0 \
+    --hash=sha256:59ccb1cb2dab49eb03865b1b19c1a30a27fc9151c376942caff0929b0b26ec0e \
+    --hash=sha256:4f9115df480b9c7faff2d30677e9e245aff112f01884597e6fd985ae135c5231
 
 espeakng-loader==0.2.4 \
     --hash=sha256:08721baf27d13d461f6be6eed9a65277e70d68234ff484fd8b9897b222cdcb6d \

@@ -1,10 +1,12 @@
 """Text-to-speech backend (owner: Rivet).
 
-When the chat model lacks native audio-out, speech is made with Kokoro-82M
-ONNX on the CPU, matching Waerhouse's dialog/voice generator (same default
-voice ``af_heart``, same preset catalog). Output is Discord-native s16le
-48 kHz stereo PCM. Heavy work runs in a worker thread. The engine loads on
-first need and is released on unload. Native audio-out skips Kokoro.
+Speech is made with Kokoro-82M ONNX on the CPU, matching Waerhouse's
+dialog/voice generator (same default voice ``af_heart``, same preset
+catalog). Output is Discord-native s16le 48 kHz stereo PCM. Heavy work
+runs in a worker thread. The engine loads on first need and is released
+on unload. ``synthesize()`` always runs Kokoro when asked for PCM, even if
+the capability probe reports native audio-out: Discord playback still
+needs s16le 48 kHz stereo frames.
 """
 
 from __future__ import annotations
@@ -338,17 +340,6 @@ class TTSBackend:
         raise NotImplementedError("Implemented by Rivet")
 
 
-class NativeTTSBackend(TTSBackend):
-    """Native audio-out: do not load Kokoro. The model emits speech itself."""
-
-    async def synthesize(self, text: str, voice_id: str) -> bytes:
-        _ = (text, voice_id)
-        return b""
-
-    async def unload(self) -> None:
-        return None
-
-
 class KokoroTTSBackend(TTSBackend):
     def __init__(self) -> None:
         self._loaded = False
@@ -380,8 +371,12 @@ class KokoroTTSBackend(TTSBackend):
         self._loaded = False
 
 
+class NativeTTSBackend(KokoroTTSBackend):
+    """Native audio-out still synthesizes PCM for Discord playback."""
+
+
 def get_tts(caps: VoiceCaps) -> TTSBackend:
-    """Lazy backend: native path when audio-out exists, otherwise Kokoro."""
+    """Lazy Kokoro backend. Native audio-out does not skip PCM synthesis."""
     global _backend_native, _backend_local
     native = bool(getattr(caps, "native_audio_out", False))
     if native:
