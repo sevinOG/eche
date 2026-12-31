@@ -1,0 +1,319 @@
+"""Music + speech PCM mixer with ducking (owner: Grok Build)."""
+
+from __future__ import annotations
+
+import asyncio
+import audioop
+import threading
+from collections import deque
+
+import discord
+
+from voice import PCM_FRAME_BYTES
+
+# 20 ms Discord frames. Attack is short so speech is intelligible quickly;
+# release is a little longer so music does not jump back.
+ATTACK_FRAMES = 4  # 80 ms
+RELEASE_FRAMES = 10  # 200 ms
+_SILENCE = b"\x00" * PCM_FRAME_BYTES
+
+
+def _pad_frame(data: bytes) -> bytes:
+    if len(data) == PCM_FRAME_BYTES:
+        return data
+    if len(data) > PCM_FRAME_BYTES:
+        return data[:PCM_FRAME_BYTES]
+    return data + b"\x00" * (PCM_FRAME_BYTES - len(data))
+
+
+def _scale_pcm(frame: bytes, gain: float) -> bytes:
+    if gain >= 0.999:
+        return frame
+    if gain <= 0.001:
+        return _SILENCE
+    return audioop.mul(frame, 2, gain)
+
+
+def _mix_pcm(music: bytes, speech: bytes) -> bytes:
+    """Add two s16le frames. audioop.add saturates at the int16 limits."""
+    return audioop.add(music, speech, 2)
+
+
+def _source_is_opus(source) -> bool:
+    checker = getattr(source, "is_opus", None)
+    if checker is None:
+        return False
+    try:
+        return bool(checker())
+    except Exception:
+        return False
+
+
+class _Utterance:
+    __slots__ = ("pcm", "offset", "future", "loop")
+
+    def __init__(self, pcm: bytes, future: asyncio.Future, loop: asyncio.AbstractEventLoop | None):
+        self.pcm = pcm
+        self.offset = 0
+        self.future = future
+        self.loop = loop
+
+
+class MixingAudioSource(discord.AudioSource):
+    """Mix optional music PCM with queued speech, ducking music under speech."""
+
+    duck_level: float = 0.25
+
+    def __init__(
+        self,
+        music: discord.AudioSource | None = None,
+        *,
+        duck_level: float | None = None,
+        attack_frames: int = ATTACK_FRAMES,
+        release_frames: int = RELEASE_FRAMES,
+    ) -> None:
+        if duck_level is not None:
+            self.duck_level = float(duck_level)
+        self._attack_frames = max(1, int(attack_frames))
+        self._release_frames = max(1, int(release_frames))
+        self._lock = threading.Lock()
+        self._music: discord.AudioSource | None = None
+        self._music_ended = False
+        self._speech: deque[_Utterance] = deque()
+        self._gain = 1.0
+        self._cleaned = False
+        self._voice_client = None
+        if music is not None:
+            self.set_music(music)
+
+    def is_opus(self) -> bool:
+        return False
+
+    def set_music(self, source: discord.AudioSource | None) -> None:
+        if source is not None and _source_is_opus(source):
+            raise TypeError(
+                "MixingAudioSource needs a PCM music source; Opus passthrough cannot be mixed with speech"
+            )
+        with self._lock:
+            previous = self._music
+            self._music = source
+            self._music_ended = False
+        if previous is not None and previous is not source:
+            try:
+                previous.cleanup()
+            except Exception:
+                pass
+        if source is not None:
+            self._ensure_playing()
+
+    def play_speech(self, pcm: bytes) -> asyncio.Future:
+        try:
+            loop = asyncio.get_running_loop()
+            future: asyncio.Future = loop.create_future()
+        except RuntimeError:
+            loop = None
+            future = asyncio.Future()
+        payload = bytes(pcm or b"")
+        utterance = _Utterance(payload, future, loop)
+        with self._lock:
+            if self._cleaned or not payload:
+                self._resolve_future(utterance)
+                return future
+            self._speech.append(utterance)
+        self._ensure_playing()
+        return future
+
+    def stop_speech(self) -> None:
+        with self._lock:
+            pending = list(self._speech)
+            self._speech.clear()
+        for utterance in pending:
+            self._resolve_future(utterance)
+
+    def read(self) -> bytes:
+        finished: list[_Utterance] = []
+        with self._lock:
+            if self._cleaned:
+                return b""
+
+            speech_frame, finished = self._take_speech_frame_locked()
+            speaking = speech_frame is not None
+            self._step_gain_locked(speaking)
+
+            music_frame, music_eof = self._take_music_frame_locked()
+            music_idle = self._music is None or music_eof
+            if music_idle and not speaking and not self._speech:
+                result = b""
+            else:
+                if music_frame is None:
+                    music_frame = _SILENCE
+                ducked = _scale_pcm(music_frame, self._gain)
+                result = ducked if speech_frame is None else _mix_pcm(ducked, speech_frame)
+
+        for utterance in finished:
+            self._resolve_future(utterance)
+        return result
+
+    def cleanup(self) -> None:
+        with self._lock:
+            if self._cleaned:
+                return
+            self._cleaned = True
+            music = self._music
+            self._music = None
+            pending = list(self._speech)
+            self._speech.clear()
+        for utterance in pending:
+            self._resolve_future(utterance)
+        if music is not None:
+            music.cleanup()
+
+    def _ensure_playing(self) -> None:
+        """Start this mixer on the bound voice client if the player is idle.
+
+        discord.py leaves ``VoiceClient.source`` pointing at the last source
+        after a natural end, but the player thread is gone. ``set_music`` and
+        ``play_speech`` therefore call ``play()`` again when nothing is running.
+        """
+        vc = self._voice_client
+        if vc is None or self._cleaned:
+            return
+        connected = getattr(vc, "is_connected", lambda: True)
+        try:
+            if callable(connected) and not connected():
+                return
+        except Exception:
+            return
+        playing = False
+        paused = False
+        try:
+            playing = bool(getattr(vc, "is_playing", lambda: False)())
+            paused = bool(getattr(vc, "is_paused", lambda: False)())
+        except Exception:
+            playing = False
+        if playing or paused:
+            if getattr(vc, "source", None) is not self:
+                try:
+                    vc.source = self
+                except Exception:
+                    player = getattr(vc, "_player", None)
+                    if player is not None:
+                        player.source = self
+            return
+        play = getattr(vc, "play", None)
+        if not callable(play):
+            return
+        try:
+            play(self)
+        except Exception:
+            try:
+                vc.source = self
+            except Exception:
+                pass
+
+    def _step_gain_locked(self, speaking: bool) -> None:
+        duck = min(1.0, max(0.0, float(self.duck_level)))
+        target = duck if speaking else 1.0
+        frames = self._attack_frames if speaking else self._release_frames
+        step = abs(1.0 - duck) / frames
+        if step <= 0:
+            self._gain = target
+            return
+        if self._gain > target:
+            self._gain = max(target, self._gain - step)
+        elif self._gain < target:
+            self._gain = min(target, self._gain + step)
+
+    def _take_music_frame_locked(self) -> tuple[bytes | None, bool]:
+        if self._music is None:
+            return None, False
+        if self._music_ended:
+            return None, True
+        try:
+            data = self._music.read()
+        except Exception:
+            self._music_ended = True
+            return None, True
+        if not data:
+            self._music_ended = True
+            return None, True
+        return _pad_frame(data), False
+
+    def _take_speech_frame_locked(self) -> tuple[bytes | None, list[_Utterance]]:
+        finished: list[_Utterance] = []
+        while self._speech:
+            current = self._speech[0]
+            remaining = len(current.pcm) - current.offset
+            if remaining <= 0:
+                finished.append(self._speech.popleft())
+                continue
+            chunk = current.pcm[current.offset : current.offset + PCM_FRAME_BYTES]
+            current.offset += len(chunk)
+            frame = _pad_frame(chunk)
+            if current.offset >= len(current.pcm):
+                finished.append(self._speech.popleft())
+            return frame, finished
+        return None, finished
+
+    @staticmethod
+    def _resolve_future(utterance: _Utterance) -> None:
+        future = utterance.future
+        if future.done():
+            return
+        loop = utterance.loop
+
+        def _set() -> None:
+            if not future.done():
+                future.set_result(None)
+
+        if loop is None:
+            _set()
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            _set()
+        else:
+            loop.call_soon_threadsafe(_set)
+
+
+def attach_or_wrap(voice_client) -> MixingAudioSource:
+    """Wrap music currently playing on ``voice_client`` without restarting it.
+
+    discord.py's ``VoiceClient.source`` setter replaces the live player source
+    in place, so the ffmpeg process keeps decoding the current track.
+    """
+    current = getattr(voice_client, "source", None)
+    if isinstance(current, MixingAudioSource):
+        return current
+
+    if current is not None and _source_is_opus(current):
+        raise TypeError(
+            "Cannot wrap Opus passthrough music; switch the track to FFmpegPCMAudio before enabling voice mixing"
+        )
+
+    mixer = MixingAudioSource()
+    mixer._voice_client = voice_client
+    if current is not None:
+        mixer.set_music(current)
+        _swap_player_source(voice_client, mixer)
+    else:
+        # Keep the mixer as the live source so later ?play can call set_music
+        # and speech can start without a separate attach step.
+        mixer._ensure_playing()
+    return mixer
+
+
+def _swap_player_source(voice_client, mixer: MixingAudioSource) -> None:
+    """Replace the live AudioSource without calling VoiceClient.play/stop."""
+    try:
+        voice_client.source = mixer
+        if getattr(voice_client, "source", None) is mixer:
+            return
+    except Exception:
+        pass
+    player = getattr(voice_client, "_player", None)
+    if player is not None:
+        player.source = mixer

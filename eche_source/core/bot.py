@@ -582,6 +582,7 @@ class Eche(commands.Bot):
             "cogs.events.on_message",
             "cogs.remind.remind",
             "cogs.music.music",
+            "voice.commands",
             "cogs.charoverride",
             "cogs.image_search",
             "cogs.asset",

@@ -1,0 +1,417 @@
+"""Turn-taking, debounce, single in-flight generation, barge-in, addressing, and rate limiting.
+
+Pure, deterministic state machine with an injectable clock so unit tests can
+drive every edge case (chaotic multi-speaker VC, noise bursts, barge-in,
+cooldowns, and debounce) without real audio or sleeps.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Callable, Literal
+
+from voice.stt import Transcript
+
+AddressingMode = Literal["name", "auto", "always"]
+BargeInMode = Literal["addressed_clear", "never", "always"]
+DecisionAction = Literal["ignore", "buffer", "respond", "barge_in", "stop_only"]
+
+DEFAULT_ALIASES: tuple[str, ...] = (
+    "eche",
+    "echey",
+    "echee",
+    "etchy",
+    "etchi",
+    "ecchi",
+    "ehche",
+)
+
+# Common Whisper hallucinations on silence, breath, music bleed, or short noise.
+_HALLUCINATIONS: frozenset[str] = frozenset(
+    {
+        "thank you",
+        "thank you.",
+        "thanks",
+        "thanks.",
+        "thanks for watching",
+        "thanks for watching.",
+        "thank you for watching",
+        "thank you for watching.",
+        "please subscribe",
+        "bye",
+        "bye.",
+        "bye-bye",
+        "you",
+        "you.",
+        "the",
+        "a",
+        "uh",
+        "um",
+        "hmm",
+        "hm",
+        "mm",
+        "oh",
+        "ah",
+        "okay",
+        "ok",
+        "subtitles by",
+        "amara.org",
+    }
+)
+
+_BRACKET_ONLY_RE = re.compile(r"^(?:\s*[\[\(\*][^\]\)\*]*[\]\)\*]\s*)+$")
+_PUNCT_ONLY_RE = re.compile(r"^[\W_]+$")
+_REPEAT_FILLER_RE = re.compile(r"^(?:(?:uh|um|ah|oh|hm|mm|er|la|ha)\W*)+$", re.I)
+_STOP_PHRASE_RE = re.compile(
+    r"\b(?:stop|shut\s+up|be\s+quiet|quiet|hush|hold\s+on|never\s*mind|cancel|pause)\b",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class Utterance:
+    speaker_id: int
+    speaker_name: str
+    text: str
+    confidence: float
+    no_speech_prob: float
+    duration_s: float
+    ts: float
+    addressed: bool = False
+    is_stop: bool = False
+
+
+@dataclass(frozen=True)
+class TurnConfig:
+    addressing: AddressingMode = "name"
+    barge_in: BargeInMode = "addressed_clear"
+    aliases: tuple[str, ...] = DEFAULT_ALIASES
+    # Quality thresholds to reject chaotic / unintelligible audio.
+    min_confidence: float = 0.35
+    max_no_speech_prob: float = 0.65
+    min_duration_s: float = 0.30
+    min_chars: int = 2
+    # Stricter threshold for cancelling an already in-flight generation.
+    barge_in_min_confidence: float = 0.55
+    barge_in_min_chars: int = 4
+    # Turn-taking & anti-spam timing.
+    debounce_s: float = 0.65
+    min_reply_interval_s: float = 2.5
+    max_replies_per_minute: int = 12
+    # "auto" addressing windows.
+    solo_window_s: float = 30.0
+    followup_window_s: float = 10.0
+    max_pending: int = 12
+
+
+@dataclass(frozen=True)
+class TurnDecision:
+    action: DecisionAction
+    utterances: tuple[Utterance, ...] = ()
+    reason: str = ""
+
+
+def normalize_text(text: str) -> str:
+    return " ".join((text or "").strip().split())
+
+
+def is_intelligible_transcript(
+    transcript: Transcript, config: TurnConfig | None = None
+) -> tuple[bool, str]:
+    """Return (ok, reason). Drops silence artifacts, noise, and low-confidence gibberish."""
+    cfg = config or TurnConfig()
+    text = normalize_text(getattr(transcript, "text", "") or "")
+    if not text or len(text) < cfg.min_chars:
+        return False, "too_short"
+    if _BRACKET_ONLY_RE.match(text) or _PUNCT_ONLY_RE.match(text):
+        return False, "non_speech_tokens"
+    if _REPEAT_FILLER_RE.match(text):
+        return False, "filler_only"
+    low = text.lower().strip()
+    if low in _HALLUCINATIONS:
+        return False, "hallucination_artifact"
+    if float(getattr(transcript, "duration_s", 0.0) or 0.0) < cfg.min_duration_s:
+        return False, "duration_too_short"
+    if float(getattr(transcript, "no_speech_prob", 0.0) or 0.0) > cfg.max_no_speech_prob:
+        return False, "high_no_speech_prob"
+    if float(getattr(transcript, "confidence", 0.0) or 0.0) < cfg.min_confidence:
+        return False, "low_confidence"
+    return True, "ok"
+
+
+def is_addressed_to_bot(
+    text: str, aliases: tuple[str, ...] = DEFAULT_ALIASES
+) -> bool:
+    """True when the utterance addresses Eche by name (case-insensitive word match)."""
+    clean = normalize_text(text).lower()
+    if not clean:
+        return False
+    for alias in aliases:
+        a = alias.strip().lower()
+        if not a:
+            continue
+        if re.search(rf"(?:^|\b){re.escape(a)}(?:\b|$)", clean):
+            return True
+    return False
+
+
+def is_stop_command(text: str, addressed: bool) -> bool:
+    """True when the speaker explicitly asks Eche to stop speaking."""
+    if not addressed:
+        return False
+    clean = normalize_text(text)
+    if not clean or len(clean) > 64:
+        return False
+    return bool(_STOP_PHRASE_RE.search(clean))
+
+
+class TurnCoordinator:
+    """Coordinates chaotic VC speech into clean, non-spammy, single-flight turns."""
+
+    def __init__(
+        self,
+        config: TurnConfig | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.config = config or TurnConfig()
+        self._clock = clock
+        self._in_flight: bool = False
+        self._pending: list[Utterance] = []
+        self._last_pending_ts: float | None = None
+        self._last_reply_ts: float | None = None
+        self._last_reply_speaker_id: int | None = None
+        self._reply_times: deque[float] = deque()
+        self._active_speakers: dict[int, float] = {}
+
+    @property
+    def in_flight(self) -> bool:
+        return self._in_flight
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._pending)
+
+    def update_config(
+        self,
+        *,
+        addressing: AddressingMode | None = None,
+        barge_in: BargeInMode | None = None,
+    ) -> None:
+        self.config = TurnConfig(
+            addressing=addressing or self.config.addressing,
+            barge_in=barge_in or self.config.barge_in,
+            aliases=self.config.aliases,
+            min_confidence=self.config.min_confidence,
+            max_no_speech_prob=self.config.max_no_speech_prob,
+            min_duration_s=self.config.min_duration_s,
+            min_chars=self.config.min_chars,
+            barge_in_min_confidence=self.config.barge_in_min_confidence,
+            barge_in_min_chars=self.config.barge_in_min_chars,
+            debounce_s=self.config.debounce_s,
+            min_reply_interval_s=self.config.min_reply_interval_s,
+            max_replies_per_minute=self.config.max_replies_per_minute,
+            solo_window_s=self.config.solo_window_s,
+            followup_window_s=self.config.followup_window_s,
+            max_pending=self.config.max_pending,
+        )
+
+    def _prune_speakers(self, now: float) -> None:
+        cutoff = now - self.config.solo_window_s
+        stale = [uid for uid, ts in self._active_speakers.items() if ts < cutoff]
+        for uid in stale:
+            self._active_speakers.pop(uid, None)
+
+    def _prune_reply_times(self, now: float) -> None:
+        cutoff = now - 60.0
+        while self._reply_times and self._reply_times[0] < cutoff:
+            self._reply_times.popleft()
+
+    def _rate_limited(self, now: float) -> bool:
+        self._prune_reply_times(now)
+        if (
+            self._last_reply_ts is not None
+            and (now - self._last_reply_ts) < self.config.min_reply_interval_s
+        ):
+            return True
+        if len(self._reply_times) >= self.config.max_replies_per_minute:
+            return True
+        return False
+
+    def _passes_addressing(self, utt: Utterance, now: float) -> bool:
+        mode = self.config.addressing
+        if mode == "always":
+            return True
+        if utt.addressed:
+            return True
+        if mode == "name":
+            return False
+        # mode == "auto": respond in 1-on-1 VC or short follow-up after bot spoke
+        self._prune_speakers(now)
+        if len(self._active_speakers) <= 1:
+            return True
+        if (
+            self._last_reply_ts is not None
+            and (now - self._last_reply_ts) <= self.config.followup_window_s
+            and self._last_reply_speaker_id == utt.speaker_id
+        ):
+            return True
+        return False
+
+    def _allows_barge_in(self, utt: Utterance) -> bool:
+        policy = self.config.barge_in
+        if policy == "never":
+            return False
+        if utt.is_stop:
+            return True
+        if policy == "always":
+            return utt.confidence >= self.config.min_confidence
+        # policy == "addressed_clear"
+        if not utt.addressed:
+            return False
+        if utt.confidence < self.config.barge_in_min_confidence:
+            return False
+        if len(utt.text) < self.config.barge_in_min_chars:
+            return False
+        return True
+
+    def on_transcript(
+        self,
+        speaker_id: int,
+        speaker_name: str,
+        transcript: Transcript,
+        *,
+        now: float | None = None,
+    ) -> TurnDecision:
+        """Process one transcribed speaker utterance."""
+        ts = self._clock() if now is None else float(now)
+        ok, reason = is_intelligible_transcript(transcript, self.config)
+        if not ok:
+            return TurnDecision(action="ignore", reason=reason)
+
+        text = normalize_text(transcript.text)
+        addressed = is_addressed_to_bot(text, self.config.aliases)
+        stop_cmd = is_stop_command(text, addressed)
+        utt = Utterance(
+            speaker_id=int(speaker_id),
+            speaker_name=str(speaker_name or speaker_id),
+            text=text,
+            confidence=float(transcript.confidence),
+            no_speech_prob=float(transcript.no_speech_prob),
+            duration_s=float(transcript.duration_s),
+            ts=ts,
+            addressed=addressed,
+            is_stop=stop_cmd,
+        )
+
+        self._active_speakers[utt.speaker_id] = ts
+        self._prune_speakers(ts)
+
+        if self._in_flight:
+            if utt.is_stop and self._allows_barge_in(utt):
+                self._pending.clear()
+                self._last_pending_ts = None
+                return TurnDecision(
+                    action="stop_only",
+                    utterances=(utt,),
+                    reason="explicit_stop",
+                )
+            if self._allows_barge_in(utt):
+                # Merge any queued utterances plus this clear barge-in utterance.
+                merged = tuple(self._pending) + (utt,)
+                self._pending.clear()
+                self._last_pending_ts = None
+                return TurnDecision(
+                    action="barge_in",
+                    utterances=merged,
+                    reason="barge_in_triggered",
+                )
+            # Do NOT cancel in-flight generation; keep utterance for context / next turn.
+            self._append_pending(utt, ts)
+            return TurnDecision(
+                action="buffer",
+                utterances=(utt,),
+                reason="in_flight_queued",
+            )
+
+        # Idle (no in-flight generation): stop command alone doesn't need a reply.
+        if utt.is_stop:
+            return TurnDecision(action="ignore", utterances=(utt,), reason="idle_stop")
+
+        self._append_pending(utt, ts)
+        if not self._pending_should_respond(ts):
+            return TurnDecision(
+                action="ignore",
+                utterances=(utt,),
+                reason="not_addressed",
+            )
+
+        if self.config.debounce_s <= 0.0:
+            return self.flush_ready(now=ts)
+
+        return TurnDecision(
+            action="buffer",
+            utterances=(utt,),
+            reason="debouncing",
+        )
+
+    def _append_pending(self, utt: Utterance, ts: float) -> None:
+        self._pending.append(utt)
+        if len(self._pending) > self.config.max_pending:
+            del self._pending[: len(self._pending) - self.config.max_pending]
+        self._last_pending_ts = ts
+
+    def _pending_should_respond(self, now: float) -> bool:
+        return any(self._passes_addressing(u, now) for u in self._pending)
+
+    def flush_ready(self, *, now: float | None = None) -> TurnDecision:
+        """Check whether buffered utterances are ready to trigger a single generation."""
+        ts = self._clock() if now is None else float(now)
+        if self._in_flight:
+            return TurnDecision(action="ignore", reason="already_in_flight")
+        if not self._pending or self._last_pending_ts is None:
+            return TurnDecision(action="ignore", reason="empty")
+        if (ts - self._last_pending_ts) < self.config.debounce_s:
+            return TurnDecision(action="buffer", reason="debouncing")
+        if not self._pending_should_respond(ts):
+            # Keep utterances out of pending once debounce settles so old unaddressed
+            # chatter doesn't linger forever, while callers already logged them to context.
+            self._pending.clear()
+            self._last_pending_ts = None
+            return TurnDecision(action="ignore", reason="not_addressed")
+        if self._rate_limited(ts):
+            return TurnDecision(action="buffer", reason="rate_limited")
+
+        batch = tuple(self._pending)
+        self._pending.clear()
+        self._last_pending_ts = None
+        return TurnDecision(action="respond", utterances=batch, reason="ready")
+
+    def mark_generation_started(self, *, speaker_id: int | None = None, now: float | None = None) -> None:
+        self._in_flight = True
+        if speaker_id is not None:
+            self._last_reply_speaker_id = int(speaker_id)
+
+    def mark_generation_finished(
+        self,
+        *,
+        spoke: bool = True,
+        speaker_id: int | None = None,
+        now: float | None = None,
+    ) -> None:
+        ts = self._clock() if now is None else float(now)
+        self._in_flight = False
+        if spoke:
+            self._last_reply_ts = ts
+            self._reply_times.append(ts)
+            self._prune_reply_times(ts)
+        if speaker_id is not None:
+            self._last_reply_speaker_id = int(speaker_id)
+
+    def reset(self) -> None:
+        self._in_flight = False
+        self._pending.clear()
+        self._last_pending_ts = None

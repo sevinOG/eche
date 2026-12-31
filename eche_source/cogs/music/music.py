@@ -1372,7 +1372,11 @@ class Music(commands.Cog):
             asyncio.run_coroutine_threadsafe(nxt, self.bot.loop)
 
         try:
-            self.vc.play(source, after=after_playback)
+            _active_src = getattr(self.vc, "source", None)
+            if _active_src is not None and callable(getattr(_active_src, "set_music", None)):
+                _active_src.set_music(_AfterMusicSource(source, after_playback))
+            else:
+                self.vc.play(source, after=after_playback)
         except Exception as exc:
             await ctx.send(f"❌ Could not start playback: {exc}")
             async with self._queue_lock:
@@ -1494,7 +1498,11 @@ class Music(commands.Cog):
         playing = bool(vc and getattr(vc, "is_playing", lambda: False)())
         if playing or paused:
             self._user_stopped = True
-            vc.stop()
+            _active_src = getattr(vc, "source", None)
+            if _active_src is not None and callable(getattr(_active_src, "set_music", None)):
+                _active_src.set_music(None)
+            else:
+                vc.stop()
             await ctx.send("Skipped.")
         elif self.current or self.playing or self.queue:
             # Stale flag: nothing is actually on the voice client.
@@ -1518,7 +1526,11 @@ class Music(commands.Cog):
             await self.update_queue_message(ctx)
         if self.vc:
             self._user_stopped = True
-            self.vc.stop()
+            _active_src = getattr(self.vc, "source", None)
+            if _active_src is not None and callable(getattr(_active_src, "set_music", None)):
+                _active_src.set_music(None)
+            else:
+                self.vc.stop()
         await ctx.send("Stopped and cleared queue.")
 
     @commands.command()
@@ -1537,6 +1549,45 @@ class Music(commands.Cog):
         if not lines:
             return await ctx.send("Queue is empty.")
         await ctx.send("**Current Queue:**\n" + "\n".join(lines))
+
+
+class _AfterMusicSource(discord.AudioSource):
+    """Wraps a music AudioSource so MixingAudioSource triggers Music's after callback on EOF/stop."""
+
+    def __init__(self, inner: discord.AudioSource, after):
+        self._inner = inner
+        self._after = after
+        self._fired = False
+        self._process = getattr(inner, "_process", None)
+
+    def _fire(self, err=None):
+        if self._fired:
+            return
+        self._fired = True
+        if callable(self._after):
+            try:
+                self._after(err)
+            except Exception:
+                pass
+
+    def read(self) -> bytes:
+        try:
+            data = self._inner.read()
+        except Exception as exc:
+            self._fire(exc)
+            return b""
+        if not data:
+            self._fire(None)
+        return data
+
+    def is_opus(self) -> bool:
+        return bool(getattr(self._inner, "is_opus", lambda: False)())
+
+    def cleanup(self) -> None:
+        try:
+            self._inner.cleanup()
+        finally:
+            self._fire(None)
 
 
 async def setup(bot):
