@@ -143,7 +143,9 @@ _DESCRIPTION = (
     "last few messages. Checks the active chat model's native video and audio capabilities and supplies "
     "only what the model lacks: passes video/audio natively when supported (within size/length limits), "
     "otherwise samples frames for a timestamped description and/or transcribes the sound track. "
-    "Use it when they ask what a video shows, what happens in it, or what is said in a video or audio clip."
+    "Use it when they ask what a video shows, what happens in it, or what is said in a video or audio clip. "
+    "Not for pictures (jpg, png, webp, gif): pictures attached to the message or the message it replies to "
+    "are already shown to you, so describe or react to them directly."
 )
 
 
@@ -401,6 +403,62 @@ def _other_files(message) -> int:
         for item in list(getattr(source, "attachments", None) or [])
         if not _is_video_attachment(item) and not _is_audio_attachment(item)
     )
+
+
+def _picture_count(message) -> int:
+    """Pictures (image attachments, image embeds, stickers) on one message, clips excluded."""
+    from core.message_media import _content_type, _embed_media, _filename, _is_image_name
+
+    if message is None:
+        return 0
+    sources = [message] + list(getattr(message, "message_snapshots", None) or [])
+    count = 0
+    for source in sources:
+        for item in list(getattr(source, "attachments", None) or []):
+            if _is_video_attachment(item) or _is_audio_attachment(item):
+                continue
+            if _is_image_name(_filename(item), _content_type(item)):
+                count += 1
+        for embed in list(getattr(source, "embeds", None) or []):
+            url, is_video = _embed_media(embed)
+            if url and not is_video and str(getattr(embed, "type", "") or "") != "gifv":
+                count += 1
+        count += len(list(getattr(source, "stickers", None) or []))
+    return count
+
+
+_NAMES_A_CLIP = re.compile(
+    r"(?i)\b(?:videos?|vids?|clips?|audio|voice\s*(?:messages?|notes?|memos?|clips?)|"
+    r"mp4|mov|webm|mkv|mp3|m4a|ogg|opus|wav|flac)\b"
+)
+
+
+async def picture_only_turn(message, arguments: dict | None = None) -> bool:
+    """True when watch_video was called on a turn whose attachment is a picture, not a clip.
+
+    Live 2026-12-31 13:21 ET: a bare @eche reply to a JPEG meme made the model call
+    watch_video, which announced itself and then said the attachment was not a video.
+    A picture on this message or the message it replies to is looked at directly by the
+    chat model, so the call is declined before the usage line goes out. Not declined when
+    a clip is on either message, when they name a video or audio clip (watch_video then
+    looks back through recent messages), or when the call points at a specific message.
+    """
+    if message is None:
+        return False
+    if str((arguments or {}).get("message_id") or "").strip():
+        return False
+    if _NAMES_A_CLIP.search(str(getattr(message, "content", "") or "")):
+        return False
+    from core.message_media import _referenced
+
+    try:
+        replied = await _referenced(message)
+    except Exception:
+        replied = None
+    turns = [message] + ([replied] if replied is not None else [])
+    if any(_video_refs(m) for m in turns):
+        return False
+    return any(_picture_count(m) for m in turns)
 
 
 _JUMP = re.compile(r"channels/(?:\d+|@me)/\d+/(\d{15,22})")

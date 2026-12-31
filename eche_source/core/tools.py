@@ -330,6 +330,20 @@ async def execute(name: str, arguments: dict | None, ctx: ToolContext) -> ToolRe
             _audit_tool(tool.name, "refusal", ctx)
             return ToolResult(name=tool.name, ran=False)
 
+    if tool.name == "watch_video":
+        # A picture is not a clip: decline before "Eche used watch_video!" is posted,
+        # and the chat model answers from the picture it was shown (live 2026-12-31).
+        try:
+            from core.tools_watch import picture_only_turn
+
+            picture_only = await picture_only_turn(getattr(ctx, "message", None), arguments)
+        except Exception as e:
+            dprint(f"[tools] watch picture check failed: {type(e).__name__}")
+            picture_only = False
+        if picture_only:
+            _audit_tool(tool.name, "declined", ctx, status="picture")
+            return ToolResult(name=tool.name, ran=False, declined=True, status="picture")
+
     # Usage line first, before the handler. A failed send never stops the tool.
     announced_posts: list = []
     try:
