@@ -142,10 +142,59 @@ def is_intelligible_transcript(
     return True, "ok"
 
 
+# Spellings Whisper commonly produces for "Eche" that are not real words on their own.
+FUZZY_WAKE_FORMS: tuple[str, ...] = (
+    "eche",
+    "echo",
+    "eshe",
+    "eshay",
+    "etche",
+    "etch",
+    "etchy",
+    "etchi",
+    "echee",
+    "echey",
+    "ecchi",
+    "ehche",
+    "eschi",
+    "esche",
+    "eichi",
+    "aichi",
+)
+# Real English words that sound close but are ordinary speech; never count these alone.
+_FUZZY_EXCLUDED = frozenset({"each", "edge", "itch", "etch"})
+
+
+def _edit_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _sounds_like_eche(word: str) -> bool:
+    if word in _FUZZY_EXCLUDED or len(word) < 3 or len(word) > 6:
+        return False
+    if word in FUZZY_WAKE_FORMS:
+        return True
+    # One edit away from "eche" or "echo", and starts with a vowel sound like the name.
+    if word[0] not in "eai":
+        return False
+    return _edit_distance(word, "eche") <= 1 or _edit_distance(word, "echo") <= 1
+
+
 def is_addressed_to_bot(
     text: str, aliases: tuple[str, ...] = DEFAULT_ALIASES
 ) -> bool:
-    """True when the utterance addresses Eche by name (case-insensitive word match)."""
+    """True when the utterance addresses Eche by name (case-insensitive word match).
+
+    Also accepts common Whisper spellings of the name, such as "Echo" or "Eshay".
+    """
     clean = normalize_text(text).lower()
     if not clean:
         return False
@@ -154,6 +203,9 @@ def is_addressed_to_bot(
         if not a:
             continue
         if re.search(rf"(?:^|\b){re.escape(a)}(?:\b|$)", clean):
+            return True
+    for word in re.findall(r"[a-z]+", clean):
+        if _sounds_like_eche(word):
             return True
     return False
 

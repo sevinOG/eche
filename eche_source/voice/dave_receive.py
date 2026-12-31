@@ -23,8 +23,24 @@ OPUS_SILENCE = b"\xf8\xff\xfe"
 
 _installed = False
 _lock = threading.Lock()
-_stats = {"decrypted": 0, "failed": 0, "unmapped": 0, "passthrough": 0, "decode_errors": 0}
+_stats = {
+    "decrypted": 0,
+    "failed": 0,
+    "unmapped": 0,
+    "passthrough": 0,
+    "plain": 0,
+    "decode_errors": 0,
+}
 _logged: set[str] = set()
+
+
+def _stage(name: str) -> None:
+    try:
+        from voice import stage_log
+
+        stage_log.bump(name)
+    except Exception:
+        pass
 
 
 def stats() -> dict:
@@ -58,7 +74,9 @@ def dave_decrypt(voice_client, ssrc: int, payload: bytes) -> bytes:
     on but the frame cannot be decrypted, Opus silence is returned so the router
     thread keeps running.
     """
+    _stage("rtp_packets")
     if not payload or payload == OPUS_SILENCE:
+        _stage("opus_silence_frames")
         return payload
     session, version = _dave_session(voice_client)
     if version == 0 or session is None:
@@ -67,6 +85,7 @@ def dave_decrypt(voice_client, ssrc: int, payload: bytes) -> bytes:
     user_id = (getattr(voice_client, "_ssrc_to_id", None) or {}).get(ssrc)
     if not user_id:
         _stats["unmapped"] += 1
+        _stage("dave_unmapped")
         _log_once("unmapped", logging.INFO, "voice: DAVE packet from unmapped ssrc %s dropped", ssrc)
         return OPUS_SILENCE
     try:
@@ -74,7 +93,14 @@ def dave_decrypt(voice_client, ssrc: int, payload: bytes) -> bytes:
 
         plain = session.decrypt(int(user_id), davey.MediaType.audio, bytes(payload))
     except Exception as exc:
+        if "UnencryptedWhenPassthroughDisabled" in str(exc):
+            # The sender sent plain Opus (silence/keepalive or not yet in the MLS group).
+            # It has no DAVE layer, so hand it to Opus unchanged instead of silencing it.
+            _stats["plain"] += 1
+            _stage("dave_plain")
+            return payload
         _stats["failed"] += 1
+        _stage("dave_failed")
         _log_once(
             "fail:" + type(exc).__name__,
             logging.WARNING,
@@ -88,6 +114,7 @@ def dave_decrypt(voice_client, ssrc: int, payload: bytes) -> bytes:
         _stats["failed"] += 1
         return OPUS_SILENCE
     _stats["decrypted"] += 1
+    _stage("dave_ok")
     if _stats["decrypted"] == 1:
         log.info("voice: DAVE receive decryption working (protocol v%s)", version)
     return bytes(plain)
@@ -145,6 +172,7 @@ def install() -> bool:
                 return original_decode(self, packet)
             except Exception as exc:
                 _stats["decode_errors"] += 1
+                _stage("opus_decode_errors")
                 _log_once(
                     "decode:" + type(exc).__name__,
                     logging.WARNING,

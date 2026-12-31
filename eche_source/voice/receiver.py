@@ -25,6 +25,8 @@ except Exception:
 
 log = logging.getLogger("voice.receiver")
 
+from voice import stage_log  # noqa: E402
+
 
 def voice_recv_available() -> bool:
     """True when discord-ext-voice-recv is importable."""
@@ -291,10 +293,15 @@ class VoiceReceiver:
 
             def write(self, user, data) -> None:
                 if user is None:
+                    stage_log.bump("sink_user_unknown")
                     return
                 pcm = getattr(data, "pcm", None)
                 if not pcm:
+                    stage_log.bump("sink_empty_pcm")
                     return
+                stage_log.bump("sink_frames")
+                if pcm_rms(pcm) >= receiver.tracker.config.energy_threshold:
+                    stage_log.bump("sink_loud_frames")
                 name = (
                     getattr(user, "display_name", None)
                     or getattr(user, "name", None)
@@ -307,6 +314,7 @@ class VoiceReceiver:
                     is_bot=bool(getattr(user, "bot", False)),
                 )
                 if segments:
+                    stage_log.bump("vad_segments", len(segments))
                     receiver._dispatch(segments)
 
             def cleanup(self) -> None:
