@@ -11,7 +11,7 @@ from typing import Any
 
 from core.debuglog import dprint
 from voice import stage_log
-from voice import PCM_CHANNELS, PCM_SAMPLE_RATE, PCM_SAMPLE_WIDTH
+from voice import PCM_CHANNELS, PCM_FRAME_BYTES, PCM_SAMPLE_RATE, PCM_SAMPLE_WIDTH
 from voice.capabilities import VoiceCaps, probe_voice_caps
 from voice.context_store import VoiceContextStore, VoiceSettings
 from voice.mixer import MixingAudioSource, attach_or_wrap
@@ -259,9 +259,9 @@ class VoiceSession:
                 return
 
             stage_log.event(f"tts synthesized guild={self.guild_id} pcm_bytes={len(pcm)}")
-            await self._play_pcm(pcm)
+            stats = await self._play_pcm(pcm)
             spoke = True
-            stage_log.event(f"playback finished guild={self.guild_id}")
+            stage_log.event(f"playback finished guild={self.guild_id} {stats}")
             self.manager._safe_add_reply(self.guild_id, reply_text, time.time())
         except asyncio.CancelledError:
             if self.mixer is not None:
@@ -280,29 +280,54 @@ class VoiceSession:
                 spoke=spoke, speaker_id=lead_speaker
             )
 
-    async def _play_pcm(self, pcm: bytes) -> None:
+    async def _play_pcm(self, pcm: bytes) -> str:
+        """Play ``pcm`` and return a short stats string for the log.
+
+        ``played_s`` is the audio actually handed to the player (20 ms frames),
+        so a clip that ends early shows played_s far below expected_s.
+        """
+        expected_s = len(pcm) / float(PCM_FRAME_BYTES * 50)
+        started = time.monotonic()
         if self.mixer is not None:
+            before = self.mixer.playback_stats()
             fut = self.mixer.play_speech(pcm)
             if fut is not None:
                 await fut
-            return
+            after = self.mixer.playback_stats()
+            frames = after["frames"] - before["frames"]
+            speech_frames = after["speech_frames"] - before["speech_frames"]
+            return (
+                f"path=mixer elapsed_s={time.monotonic() - started:.2f} "
+                f"expected_s={expected_s:.2f} played_s={frames * 0.02:.2f} "
+                f"frames={frames} speech_frames={speech_frames} "
+                f"player_runs={before['player_runs']}->{after['player_runs']} "
+                f"closed={after['closed']} playing={after['playing']} "
+                f"after_error={after['after_error']}"
+            )
         # Fallback if mixer is not attached: play directly if voice_client is idle.
         vc = self.voice_client
         if vc is None or not getattr(vc, "is_connected", lambda: False)():
-            return
+            return f"path=direct skipped=not_connected expected_s={expected_s:.2f}"
         if getattr(vc, "is_playing", lambda: False)():
-            return
+            return f"path=direct skipped=busy expected_s={expected_s:.2f}"
         import discord
 
         done = asyncio.get_running_loop().create_future()
         src = discord.PCMAudio(io.BytesIO(pcm))
+        errors: list[str] = []
 
         def _after(_err):
+            if _err is not None:
+                errors.append(f"{type(_err).__name__}: {_err}")
             if not done.done():
                 done.get_loop().call_soon_threadsafe(done.set_result, None)
 
         vc.play(src, after=_after)
         await done
+        return (
+            f"path=direct elapsed_s={time.monotonic() - started:.2f} "
+            f"expected_s={expected_s:.2f} after_error={errors[0] if errors else None}"
+        )
 
     async def close(self) -> None:
         self.active = False
