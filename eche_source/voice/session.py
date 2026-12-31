@@ -635,7 +635,8 @@ class VoiceManager:
             max_completion_tokens=_VOICE_MAX_TOKENS,
             tools=None,
             extra_system=_VOICE_SYSTEM_HINT,
-            media_parts=media_parts or None,
+            # call_groq_turn takes native media (including input_audio) through images.
+            images=media_parts or None,
         )
         return (getattr(turn, "reply", "") or "").strip()
 
