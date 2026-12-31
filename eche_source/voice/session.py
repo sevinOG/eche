@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.debuglog import dprint
+from voice import stage_log
 from voice import PCM_CHANNELS, PCM_SAMPLE_RATE, PCM_SAMPLE_WIDTH
 from voice.capabilities import VoiceCaps, probe_voice_caps
 from voice.context_store import VoiceContextStore, VoiceSettings
@@ -127,7 +128,9 @@ class VoiceSession:
         )
 
     def _on_segment(self, segment: SpeechSegment) -> None:
+        stage_log.bump("segments_dispatched")
         if not self.active:
+            stage_log.bump("segments_dropped_inactive")
             return
         task = asyncio.create_task(
             self._process_segment(segment),
@@ -166,10 +169,10 @@ class VoiceSession:
                 channels=segment.channels,
             )
         except NotImplementedError:
-            dprint("[voice] STT backend not implemented yet")
+            stage_log.event(f"STT backend not implemented guild={self.guild_id}")
             return
         except Exception as exc:
-            dprint(f"[voice] STT error guild={self.guild_id}: {type(exc).__name__}: {exc}")
+            stage_log.event(f"STT error guild={self.guild_id}: {type(exc).__name__}: {exc}")
             return
 
         if not self.active:
@@ -179,6 +182,16 @@ class VoiceSession:
             segment.speaker_id,
             segment.speaker_name,
             transcript,
+        )
+        stage_log.bump("stt_segments")
+        stage_log.decision(
+            self.guild_id,
+            segment.speaker_id,
+            getattr(transcript, "text", ""),
+            getattr(transcript, "confidence", 0.0),
+            getattr(transcript, "no_speech_prob", 0.0),
+            decision.action,
+            getattr(decision, "reason", ""),
         )
         if decision.action == "ignore":
             return
@@ -235,7 +248,9 @@ class VoiceSession:
             )
             reply_text = " ".join((reply_text or "").strip().split())
             if not reply_text or not self.active:
+                stage_log.event(f"turn produced no reply guild={self.guild_id} active={self.active}")
                 return
+            stage_log.event(f"turn reply generated guild={self.guild_id} chars={len(reply_text)}")
 
             voice_id = self.settings.voice_id or self.manager.resolve_default_voice_id()
             tts = self.manager.ensure_tts(self.caps)
@@ -243,8 +258,10 @@ class VoiceSession:
             if not pcm or not self.active:
                 return
 
+            stage_log.event(f"tts synthesized guild={self.guild_id} pcm_bytes={len(pcm)}")
             await self._play_pcm(pcm)
             spoke = True
+            stage_log.event(f"playback finished guild={self.guild_id}")
             self.manager._safe_add_reply(self.guild_id, reply_text, time.time())
         except asyncio.CancelledError:
             if self.mixer is not None:
@@ -254,9 +271,9 @@ class VoiceSession:
                     pass
             raise
         except NotImplementedError as exc:
-            dprint(f"[voice] component stub hit during turn: {exc}")
+            stage_log.event(f"turn hit unimplemented component guild={self.guild_id}: {exc}")
         except Exception as exc:
-            dprint(f"[voice] turn error guild={self.guild_id}: {type(exc).__name__}: {exc}")
+            stage_log.event(f"turn error guild={self.guild_id}: {type(exc).__name__}: {exc}")
         finally:
             self._in_flight_task = None
             self.coordinator.mark_generation_finished(
