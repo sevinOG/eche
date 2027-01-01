@@ -62,7 +62,9 @@ def _clip_refs(message) -> list:
     try:
         from core.tools_watch import _video_refs
 
-        return list(_video_refs(message))
+        # Animated GIFs are watchable on request, but a GIF isn't auto-watched:
+        # the chat turn already shows its frames (core/chat_media).
+        return [r for r in _video_refs(message) if r[0] != "gif"]
     except Exception as exc:
         dprint(f"[watch_auto] clip read failed: {type(exc).__name__}")
         return []
