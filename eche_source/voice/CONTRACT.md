@@ -63,7 +63,7 @@ Each owner opens a PR into `feat/eche-voice` touching **only its own files plus 
 
 ### `voice/mixer.py` (Grok Build)
 - `class MixingAudioSource(discord.AudioSource)`:
-  - `duck_level: float = 0.25`
+  - `duck_level: float = 0.18`
   - `def set_music(self, source: discord.AudioSource | None) -> None`
   - `def play_speech(self, pcm: bytes) -> asyncio.Future` (resolves when that utterance finishes playing)
   - `def stop_speech(self) -> None`
@@ -74,6 +74,7 @@ Each owner opens a PR into `feat/eche-voice` touching **only its own files plus 
 Mixer behaviour:
 - Optional music is mixed with a queue of speech utterances. Speech is consumed in order; each `play_speech` future resolves after the last frame of that utterance is read.
 - While speech is playing, music gain ramps from `1.0` down to `duck_level` over `ATTACK_FRAMES` (4 frames, 80 ms) and back to `1.0` over `RELEASE_FRAMES` (10 frames, 200 ms) after speech ends. Music keeps playing under speech.
+- Both the mixer and the direct voice-only path apply speech gain (default 1.6, `ECHE_VOICE_SPEECH_GAIN`, clamped to 0.5–3.0) once per utterance. Boosted peaks are softly limited to -1 dBFS.
 - Mixing uses stdlib `audioop` (`mul` for ducking, `add` for saturating mix). The bot process does not import numpy.
 - `attach_or_wrap` replaces `voice_client.source` in place (discord.py `VoiceClient.source` setter) and does not call `play()` / `stop()` while music is already playing, so the current ffmpeg decode continues. If the client is connected but idle, it starts the mixer so later `set_music` / `play_speech` have a live player. After a natural end, `set_music` and `play_speech` call `play()` again because discord.py does not restart a finished player on its own.
 - Music `?skip` / `?stop` call `set_music(None)` while the mixer is attached. The mixer then returns EOF once speech is also idle, so `is_playing()` drops and the queue can advance.
