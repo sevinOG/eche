@@ -164,6 +164,35 @@ FUZZY_WAKE_FORMS: tuple[str, ...] = (
 # Real English words that sound close but are ordinary speech; never count these alone.
 _FUZZY_EXCLUDED = frozenset({"each", "edge", "itch", "etch"})
 
+# Spellings Whisper writes for "Eche" (pronounced "ecchi", EH-chee) that are also
+# ordinary words or other names. They count only as a direct address: at the
+# start of the utterance (optionally after a greeting like "hey"), right after a
+# greeting, or set off by commas / ending the utterance after a comma.
+ADDRESS_ONLY_ALIASES: frozenset[str] = frozenset(
+    {
+        "ecchi",
+        "echi",
+        "etchi",
+        "etchy",
+        "edgy",
+        "edgey",
+        "eggy",
+        "eddy",
+        "eddie",
+        "echy",
+        "eachy",
+        "itchy",
+        "edgie",
+        "eggie",
+        "eji",
+    }
+)
+_GREETINGS = frozenset({"hey", "hi", "hello", "yo", "ok", "okay"})
+# Other people's names: count only when clearly a vocative (comma, greeting, or alone),
+# not merely first ("Eddie Vedder is playing").
+_VOCATIVE_ONLY = frozenset({"eddy", "eddie"})
+_WORD_RE = re.compile(r"[a-z]+(?:'[a-z]+)?|[,.;:!?]")
+
 
 def _edit_distance(a: str, b: str) -> int:
     if a == b:
@@ -188,25 +217,68 @@ def _sounds_like_eche(word: str) -> bool:
     return _edit_distance(word, "eche") <= 1 or _edit_distance(word, "echo") <= 1
 
 
+def _is_direct_address(tokens: list[str], i: int) -> bool:
+    """True when tokens[i] is used as a vocative (calling someone by name)."""
+    prev = tokens[i - 1] if i > 0 else None
+    nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+    # Start of the utterance, or start after a greeting / filler ("hey edgy").
+    if prev is None:
+        if tokens[i] in _VOCATIVE_ONLY:
+            after = tokens[i + 2] if i + 2 < len(tokens) else None
+            if nxt is None or nxt in ",?!.":
+                return True
+            # "eddy are you there": a pronoun right after the name.
+            return nxt in {"are", "can", "do", "did", "will", "would", "could", "you"} or after in {","}
+        return True
+    if prev in _GREETINGS and (i == 1 or tokens[i - 2] in ",.;:!?"):
+        return True
+    # ", edgy," / ", edgy?" / ", edgy" at the end.
+    if prev in ",.;:!?":
+        if nxt is None or nxt in ",.;:!?":
+            return True
+        return False
+    # "edgy, are you there?"
+    if nxt == ",":
+        return True
+    return False
+
+
 def is_addressed_to_bot(
     text: str, aliases: tuple[str, ...] = DEFAULT_ALIASES
 ) -> bool:
     """True when the utterance addresses Eche by name (case-insensitive word match).
 
     Also accepts common Whisper spellings of the name, such as "Echo" or "Eshay".
+    Spellings that are also ordinary words ("edgy", "itchy", "eddy", ...) only
+    count when used as a direct address.
     """
     clean = normalize_text(text).lower()
     if not clean:
         return False
-    for alias in aliases:
-        a = alias.strip().lower()
-        if not a:
+    plain_aliases = {a.strip().lower() for a in aliases if a and a.strip()}
+    plain_aliases -= ADDRESS_ONLY_ALIASES
+    for alias in plain_aliases:
+        if re.search(rf"(?:^|\b){re.escape(alias)}(?:\b|$)", clean):
+            return True
+    tokens = _WORD_RE.findall(clean)
+    for i, tok in enumerate(tokens):
+        if not tok.isalpha():
             continue
-        if re.search(rf"(?:^|\b){re.escape(a)}(?:\b|$)", clean):
-            return True
-    for word in re.findall(r"[a-z]+", clean):
-        if _sounds_like_eche(word):
-            return True
+        address_only = tok in ADDRESS_ONLY_ALIASES
+        fuzzy = (
+            not address_only
+            and tok not in _FUZZY_EXCLUDED
+            and _sounds_like_eche(tok)
+        )
+        if not (address_only or fuzzy):
+            continue
+        if address_only or tok in ADDRESS_ONLY_ALIASES:
+            if _is_direct_address(tokens, i):
+                return True
+            continue
+        # Fuzzy spellings that are not ordinary words still match anywhere,
+        # except ones now treated as address-only.
+        return True
     return False
 
 
@@ -238,6 +310,8 @@ class TurnCoordinator:
         self._last_reply_speaker_id: int | None = None
         self._reply_times: deque[float] = deque()
         self._active_speakers: dict[int, float] = {}
+        # True when pending speech was queued while a reply was in flight.
+        self._pending_waited_for_reply = False
 
     @property
     def in_flight(self) -> bool:
@@ -366,6 +440,7 @@ class TurnCoordinator:
             if utt.is_stop and self._allows_barge_in(utt):
                 self._pending.clear()
                 self._last_pending_ts = None
+                self._pending_waited_for_reply = False
                 return TurnDecision(
                     action="stop_only",
                     utterances=(utt,),
@@ -376,6 +451,7 @@ class TurnCoordinator:
                 merged = tuple(self._pending) + (utt,)
                 self._pending.clear()
                 self._last_pending_ts = None
+                self._pending_waited_for_reply = False
                 return TurnDecision(
                     action="barge_in",
                     utterances=merged,
@@ -383,6 +459,7 @@ class TurnCoordinator:
                 )
             # Do NOT cancel in-flight generation; keep utterance for context / next turn.
             self._append_pending(utt, ts)
+            self._pending_waited_for_reply = True
             return TurnDecision(
                 action="buffer",
                 utterances=(utt,),
@@ -433,14 +510,26 @@ class TurnCoordinator:
             # chatter doesn't linger forever, while callers already logged them to context.
             self._pending.clear()
             self._last_pending_ts = None
+            self._pending_waited_for_reply = False
             return TurnDecision(action="ignore", reason="not_addressed")
-        if self._rate_limited(ts):
+        if self._rate_limited(ts) and not self._queued_interval_exempt(ts):
             return TurnDecision(action="buffer", reason="rate_limited")
 
         batch = tuple(self._pending)
         self._pending.clear()
         self._last_pending_ts = None
+        self._pending_waited_for_reply = False
         return TurnDecision(action="respond", utterances=batch, reason="ready")
+
+    def _queued_interval_exempt(self, now: float) -> bool:
+        """Speech queued while Eche was replying already waited for that reply.
+
+        Skip the extra min_reply_interval gap for it, but keep the per-minute cap.
+        """
+        if not self._pending_waited_for_reply:
+            return False
+        self._prune_reply_times(now)
+        return len(self._reply_times) < self.config.max_replies_per_minute
 
     def mark_generation_started(self, *, speaker_id: int | None = None, now: float | None = None) -> None:
         self._in_flight = True
@@ -467,3 +556,4 @@ class TurnCoordinator:
         self._in_flight = False
         self._pending.clear()
         self._last_pending_ts = None
+        self._pending_waited_for_reply = False
