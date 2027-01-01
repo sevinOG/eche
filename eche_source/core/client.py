@@ -3041,6 +3041,66 @@ def _single_image_tokens(part) -> int:
     return _DEFAULT_IMAGE_TOKENS
 
 
+_OVERFLOW_SHRINK_EDGE = 512
+
+
+def _shrink_parts_for_overflow(images: list | None, edge: int = _OVERFLOW_SHRINK_EDGE):
+    """Smaller copies of attached pictures, for one more try after a context overflow.
+
+    Returns a new list, or None when nothing could be made smaller. Video and
+    audio parts are kept as they are. A smaller copy of a picture that was
+    already cleared for this turn stays cleared (same pixels, fewer of them).
+    """
+    import base64
+    import io
+
+    if not images:
+        return None
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    out = []
+    changed = False
+    derived: list[str] = []
+    cleared = _precleared_images.get(frozenset())
+    for part in images:
+        url = part.get("image_url") if isinstance(part, dict) else None
+        if isinstance(url, dict):
+            url = url.get("url")
+        url_s = str(url or "")
+        if not (isinstance(part, dict) and part.get("type") == "image_url" and url_s.startswith("data:") and "," in url_s):
+            out.append(part)
+            continue
+        try:
+            raw = base64.b64decode(url_s.split(",", 1)[1])
+            with Image.open(io.BytesIO(raw)) as opened:
+                opened.seek(0)
+                w, h = opened.size
+                if max(w, h) <= edge or w < 1 or h < 1:
+                    out.append(part)
+                    continue
+                scale = edge / float(max(w, h))
+                rgb = opened.convert("RGB")
+                rgb = rgb.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=85, optimize=True)
+            new_url = "data:image/jpeg;base64," + base64.standard_b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            out.append(part)
+            continue
+        new_part = {**part, "image_url": {**(part.get("image_url") if isinstance(part.get("image_url"), dict) else {}), "url": new_url}}
+        out.append(new_part)
+        changed = True
+        if cleared and url_s in cleared:
+            derived.append(new_url)
+    if not changed:
+        return None
+    if derived:
+        _precleared_images.set(frozenset(set(cleared) | set(derived)))
+    return out
+
+
 def image_parts_tokens(images: list | None) -> int:
     """Estimated vision tokens for attached image_url parts.
 
@@ -3487,6 +3547,27 @@ async def _call_groq_turn(
             )
             if retry is not None:
                 payload, data = retry
+
+        if (
+            isinstance(data, dict)
+            and "error" in data
+            and images
+            and _is_overflow_reply(data["error"])
+            and _messages_have_images(payload.get("messages"))
+        ):
+            # Condensing text was not enough: the pictures themselves take the
+            # room (live 2027-01-01 03:10 ET: 4337 tokens twice, then the
+            # pictures were dropped and Eche said it only got the filename).
+            # Send smaller copies of the pictures before ever dropping them.
+            smaller_images = _shrink_parts_for_overflow(images)
+            if smaller_images is not None:
+                retry = await _overflow_retry(
+                    prompt, model, url, max_completion_tokens,
+                    tools=tools, extra_system=extra_system, images=smaller_images,
+                    include_tool_note=include_tool_note, concise=concise, job=job,
+                )
+                if retry is not None:
+                    payload, data = retry
 
         if (
             isinstance(data, dict)
