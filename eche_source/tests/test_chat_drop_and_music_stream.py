@@ -389,10 +389,20 @@ class YtdlStreamTests(unittest.TestCase):
         self.assertIn("403", str(raised.exception))
 
     def test_refused_later_chunk_ends_the_stream_and_keeps_the_error(self):
-        opener, _ = self._opener(fail_at=1)
-        stream = M.YtdlStream("u", {}, opener=opener, chunk=10000).prime()
+        # A later range refused every time (no fresh URL available) still ends
+        # the stream with the error kept; it is retried a bounded number of times.
+        opener, calls = self._opener(fail_at=1)
+
+        def always_refuse_after_first(url, headers):
+            if calls:
+                calls.append(dict(headers))
+                raise _HTTPError(403, "Forbidden")
+            return opener(url, headers)
+
+        stream = M.YtdlStream("u", {}, opener=always_refuse_after_first, chunk=10000).prime()
         self.assertEqual(len(self._drain(stream)), 10000)
         self.assertIn("HTTP 403", stream.error)
+        self.assertLessEqual(len(calls) - 1, M.YtdlStream.MAX_RESUMES + 1)
 
     def test_open_stream_passes_track_settings(self):
         seen = {}

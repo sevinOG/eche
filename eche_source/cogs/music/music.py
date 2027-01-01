@@ -86,6 +86,60 @@ def audit_after_playback(
     return reason
 
 
+# A track that ends with a transport error more than this many seconds before
+# its known duration was cut off (live 2027-01-01 00:42-00:50 ET: googlevideo
+# reset the connection mid-song and the player moved on as if it had finished).
+PREMATURE_GAP_S = 10.0
+# How many times one track is restarted at its position before giving up.
+MAX_POSITION_RESUMES = 2
+# discord.py reads 20 ms PCM frames from ffmpeg.
+FRAME_S = 0.02
+
+_TRANSPORT_MARKERS = (
+    "transporterror", "connectionreset", "connection reset", "connection broken",
+    "connection aborted", "connectionreseterror", "incompleteread", "remotedisconnected",
+    "protocolerror", "stream ended early", "connection closed before the end",
+    "timed out", "10054",
+)
+
+
+def is_transport_error(text: str) -> bool:
+    low = str(text or "").lower()
+    return any(marker in low for marker in _TRANSPORT_MARKERS)
+
+
+def premature_end(played, duration, *, stream_error: str = "", stderr: str = "", reason: str = "") -> str:
+    """Why a track counts as cut off mid-song, or "" when it looks finished.
+
+    Cut off = a transport error (the stream broke) and the audio played is
+    more than PREMATURE_GAP_S seconds short of the known track duration.
+    """
+    try:
+        duration = float(duration or 0)
+        played = float(played or 0)
+    except (TypeError, ValueError):
+        return ""
+    if duration <= 0 or played >= duration - PREMATURE_GAP_S:
+        return ""
+    for text in (stream_error, stderr):
+        if text and is_transport_error(text):
+            return str(text).replace(chr(10), " ")[:200]
+    if stream_error:
+        return str(stream_error).replace(chr(10), " ")[:200]
+    if reason and is_transport_error(reason):
+        return str(reason)[:200]
+    return ""
+
+
+def seek_ffmpeg_options(opts: dict, seconds: float) -> dict:
+    """ffmpeg options that start `seconds` into the input (resume)."""
+    if not seconds or seconds <= 0:
+        return opts
+    before = (opts.get("before_options") or "").strip()
+    before = (before + f" -ss {float(seconds):.2f}").strip()
+    return {**opts, "before_options": before}
+
+
 class StderrTail:
     """Writable sink for ffmpeg's stderr: keeps the last few KB.
 
@@ -607,6 +661,7 @@ FFMPEG_OPTIONS = {
         "-nostdin "
         "-reconnect 1 "
         "-reconnect_streamed 1 "
+        "-reconnect_on_network_error 1 "
         "-reconnect_delay_max 5 "
         "-reconnect_at_eof 1"
     ),
@@ -635,6 +690,13 @@ class StreamError(Exception):
     """The audio stream could not be fetched (for example HTTP 403)."""
 
 
+class _EarlyClose(Exception):
+    """The server closed the connection before the known end of the file."""
+
+    def __str__(self):
+        return "connection closed before the end of the stream"
+
+
 class YtdlStream:
     """File-like audio stream fetched through yt-dlp for ffmpeg's stdin.
 
@@ -647,7 +709,7 @@ class YtdlStream:
     CHUNK = 10 * 1024 * 1024
 
     def __init__(self, url: str, headers: dict | None = None, *, use_cookies: bool = False,
-                 filesize: int | None = None, opener=None, chunk: int | None = None):
+                 filesize: int | None = None, opener=None, chunk: int | None = None, refresh=None):
         self.url = url
         self.headers = dict(headers or {})
         self.use_cookies = use_cookies
@@ -662,8 +724,17 @@ class YtdlStream:
         self._chunk_end = None
         self._done = False
         # Mid-stream transport errors (live 21:34 ET: ConnectionResetError
-        # 10054) reopen the range at the current byte, at most this often.
+        # 10054) reopen the range at the current byte.
         self.resumes = 0
+        self._resume_streak = 0
+        self._skip = 0
+        self._whole_file = False
+        self._refresh = refresh
+        self._refreshed = False
+        # For the "music resume" log line.
+        self.guild_id = None
+        self.title = ""
+        self.duration = 0
 
     # -- opening -------------------------------------------------------
     def _default_opener(self):
@@ -678,7 +749,11 @@ class YtdlStream:
             return self._ydl.urlopen(Request(url, headers=headers))
         return open_url
 
-    MAX_RESUMES = 2
+    # Mid-stream failures are retried this many times in a row without any
+    # progress; a retry that delivers more audio resets the count. The total
+    # cap stops a stream that keeps dropping every few KB from retrying forever.
+    MAX_RESUMES = 3
+    MAX_TOTAL_RESUMES = 30
 
     def _open_next(self, resume_end: int | None = None) -> bool:
         if self.filesize is not None and self.bytes_read >= self.filesize:
@@ -697,27 +772,93 @@ class YtdlStream:
             status = getattr(exc, "status", None) or getattr(getattr(exc, "response", None), "status", None)
             if status == 416 and start > 0:
                 return False  # asked past the end: done
-            raise StreamError(_stream_error_text(exc, status)) from exc
+            if self._refresh_url(status):
+                headers = {**self.headers, "Range": f"bytes={start}-{end}"}
+                try:
+                    self._resp = opener(self.url, headers)
+                except Exception as exc2:
+                    status2 = getattr(exc2, "status", None) or getattr(getattr(exc2, "response", None), "status", None)
+                    if status2 == 416 and start > 0:
+                        return False
+                    raise StreamError(_stream_error_text(exc2, status2)) from exc2
+            else:
+                raise StreamError(_stream_error_text(exc, status)) from exc
+        self._skip = 0
         self._chunk_left = end - start + 1
         self._chunk_end = end
         if getattr(self._resp, "status", 206) == 200:
-            # The server ignored Range and sent the whole file: read to EOF.
+            # The server ignored Range and sent the whole file from byte 0.
+            # Drop what was already delivered, and remember the end so a later
+            # reset can still resume (this used to disable resumes).
+            self._skip = start
             self._chunk_left = 1 << 62
-            self._chunk_end = None
+            self._chunk_end = (self.filesize - 1) if self.filesize is not None else None
+            self._whole_file = True
+        else:
+            self._whole_file = False
+        if self.filesize is None:
+            self.filesize = _response_total_size(self._resp, start)
+        return True
+
+    def _refresh_url(self, status) -> bool:
+        """Re-resolve the stream URL once when it was refused (403/410: expired
+        or signed for something else). Never raises."""
+        if self._refreshed or self._refresh is None or status not in (403, 410):
+            return False
+        self._refreshed = True
+        try:
+            fresh = self._refresh()
+        except Exception:
+            return False
+        if not fresh:
+            return False
+        if isinstance(fresh, tuple):
+            url, headers = fresh
+            if headers:
+                self.headers = dict(headers)
+        else:
+            url = fresh
+        if not url:
+            return False
+        self.url = url
+        print(f"music stream url refreshed at byte={self.bytes_read} after HTTP {status}", flush=True)
         return True
 
     def _resume(self, exc) -> bool:
-        """Reopen the current range at the byte we reached, once or twice."""
-        if self.resumes >= self.MAX_RESUMES or self.bytes_read <= 0 or self._chunk_end is None:
+        """Reopen the current range at the byte we reached."""
+        if self.bytes_read <= 0:
             return False
+        if self._resume_streak >= self.MAX_RESUMES or self.resumes >= self.MAX_TOTAL_RESUMES:
+            return False
+        if self.filesize is not None and self.bytes_read >= self.filesize:
+            return False
+        self._resume_streak += 1
         self.resumes += 1
         end = self._chunk_end
+        if end is not None and end < self.bytes_read:
+            # The failed request was the next range, opened after the previous
+            # one finished: ask for a fresh range from the current byte.
+            end = None
         self._close_resp()
+        self._log_resume(exc)
         try:
+            if end is None:
+                # No known end: request from the current byte to the chunk end.
+                return self._open_next()
             return self._open_next(resume_end=end)
         except StreamError as err:
             self.error = f"{_stream_error_text(exc, getattr(exc, 'status', None))}; resume failed: {err}"
             return False
+
+    def _log_resume(self, exc) -> None:
+        at_s = ""
+        if self.duration and self.filesize:
+            at_s = f"{self.duration * self.bytes_read / self.filesize:.1f}"
+        reason = _stream_error_text(exc, getattr(exc, "status", None)).replace("\n", " ")[:160]
+        line = (f"music resume guild={self.guild_id} title={self.title} at_s={at_s} "
+                f"attempt={self.resumes} reason={reason} byte={self.bytes_read}")
+        log.info(line)
+        print(line, flush=True)
 
     def prime(self) -> "YtdlStream":
         """Open the first chunk now, so a refused stream fails before ffmpeg starts."""
@@ -730,11 +871,30 @@ class YtdlStream:
     def read(self, size: int = -1) -> bytes:
         while not self._done:
             try:
-                if self._resp is None and not self._open_next():
-                    self._done = True
-                    break
+                if self._resp is None:
+                    try:
+                        opened = self._open_next()
+                    except StreamError as exc:
+                        # Opening the next range failed (reset, timeout). Retry
+                        # from the current byte instead of ending the song.
+                        cause = exc.__cause__ or exc
+                        if self._resume(cause):
+                            continue
+                        raise
+                    if not opened:
+                        self._done = True
+                        break
                 want = size if size and size > 0 else 65536
-                data = self._resp.read(min(want, self._chunk_left) if self._chunk_left > 0 else want)
+                if self._skip > 0:
+                    # 200 response that starts at byte 0: discard delivered bytes.
+                    drop = self._resp.read(min(self._skip, 65536))
+                    if drop:
+                        self._skip -= len(drop)
+                        continue
+                    # EOF while skipping: nothing new.
+                    data = b""
+                else:
+                    data = self._resp.read(min(want, self._chunk_left) if self._chunk_left > 0 else want)
             except StreamError as exc:
                 self.error = str(exc)
                 self._done = True
@@ -749,13 +909,21 @@ class YtdlStream:
             if data:
                 self.bytes_read += len(data)
                 self._chunk_left -= len(data)
+                self._resume_streak = 0
                 if self._chunk_left <= 0:
                     self._close_resp()
                 return data
-            # This range is finished. A short range means the file ended.
+            # This range is finished. A short range means the file ended...
+            # unless the server closed early: with a known size and bytes
+            # missing, reopen at the current byte instead of ending the song.
             short = self._chunk_left > 0
             self._close_resp()
             if short:
+                if (self.filesize is not None and self.bytes_read < self.filesize
+                        and self._resume(_EarlyClose())):
+                    continue
+                if self.filesize is not None and self.bytes_read < self.filesize and not self.error:
+                    self.error = f"stream ended early at byte {self.bytes_read} of {self.filesize}"
                 self._done = True
         return b""
 
@@ -785,7 +953,50 @@ def _stream_error_text(exc, status=None) -> str:
     return f"{type(exc).__name__}: {exc}"[:300]
 
 
-def open_stream(info: dict, audio_url: str, *, opener=None) -> YtdlStream:
+def _response_total_size(resp, start: int) -> int | None:
+    """Total file size from Content-Range (bytes a-b/total) or Content-Length."""
+    headers = getattr(resp, "headers", None)
+    if not headers:
+        return None
+    try:
+        cr = headers.get("Content-Range") or headers.get("content-range")
+        if cr and "/" in str(cr):
+            total = str(cr).rsplit("/", 1)[1].strip()
+            if total.isdigit() and int(total) > 0:
+                return int(total)
+        cl = headers.get("Content-Length") or headers.get("content-length")
+        if cl and str(cl).strip().isdigit() and getattr(resp, "status", 206) == 200:
+            return int(str(cl).strip())
+        if cl and str(cl).strip().isdigit():
+            return start + int(str(cl).strip())
+    except Exception:
+        return None
+    return None
+
+
+def _refresher(info: dict, fmt_id):
+    """Returns a callable that re-extracts the track and gives a fresh URL for
+    the same format (stream URLs expire or get refused mid-song)."""
+    page = info.get("webpage_url") or info.get("original_url")
+    if not page and info.get("id"):
+        page = f"https://www.youtube.com/watch?v={info['id']}"
+    if not page:
+        return None
+
+    def refresh():
+        fresh, _notes, exc = extract_youtube(page, retry=bool(info.get("_eche_cookies")))
+        if not fresh or exc is not None:
+            return None
+        for fmt in fresh.get("formats") or []:
+            if fmt_id and fmt.get("format_id") == fmt_id and fmt.get("url") and is_progressive_format(fmt):
+                return fmt["url"], fmt.get("http_headers") or fresh.get("http_headers")
+        if fresh.get("url"):
+            return fresh["url"], fresh.get("http_headers")
+        return None
+    return refresh
+
+
+def open_stream(info: dict, audio_url: str, *, opener=None, refresh=None) -> YtdlStream:
     """A primed YtdlStream for this track. Raises StreamError when refused."""
     info = info or {}
     filesize = info.get("filesize") or None
@@ -797,6 +1008,7 @@ def open_stream(info: dict, audio_url: str, *, opener=None) -> YtdlStream:
         filesize=filesize,
         opener=opener,
         chunk=chunk,
+        refresh=refresh,
     )
     try:
         return stream.prime()
@@ -923,7 +1135,8 @@ def open_track(info: dict, *, opener=None):
         if not merged.get("http_headers"):
             merged["http_headers"] = info.get("http_headers") or {}
         try:
-            return "pipe", open_stream(merged, fmt["url"], opener=opener), fmt
+            refresh = None if opener is not None else _refresher(info, fmt.get("format_id"))
+            return "pipe", open_stream(merged, fmt["url"], opener=opener, refresh=refresh), fmt
         except StreamError as err:
             last = str(err)
             tried.append(f"{format_label(fmt)}: {err}")
@@ -950,6 +1163,8 @@ def hls_ffmpeg_options(fmt: dict | None) -> dict:
     # 403 now and then; retrying a segment recovers (box test 2026-11-21:
     # 8 segment 403s, 0 skipped with retries; 13 skipped without).
     before += " -f hls -seg_max_retry 10"
+    # A dropped segment connection should be retried, not end the song.
+    before += " -reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 5"
     return {"before_options": before, "options": "-vn"}
 
 
@@ -1016,6 +1231,8 @@ class Music(commands.Cog):
         self._watchdog_task = None
         # Why the next play_next call is happening (for the advance log line).
         self._advance_reason = None
+        # True while a track cut off mid-song is being restarted at its position.
+        self._resuming = False
 
     # ---------------------------------------------------------
     # ALWAYS build a valid search query
@@ -1343,7 +1560,8 @@ class Music(commands.Cog):
 
     def _stall_reason(self) -> str | None:
         """Why the queue looks stalled ("ended"/"silent"/"stopped"), or None."""
-        if not self.playing or self._starting or not self.queue or self.current is None:
+        if (not self.playing or self._starting or getattr(self, "_resuming", False)
+                or not self.queue or self.current is None):
             return None
         vc = self.vc
         if vc is None or not getattr(vc, "is_connected", lambda: True)():
@@ -1474,8 +1692,16 @@ class Music(commands.Cog):
             print(f"MUSIC STREAM: pipe unavailable ({type(err).__name__}); direct URL", flush=True)
             stream, mode, fmt = None, "direct", info
         stream_format = format_label(fmt)
+        if stream is not None:
+            stream.guild_id = getattr(getattr(ctx, "guild", None), "id", None)
+            stream.title = str(current.get("title") or "").replace(chr(10), " ")[:120]
+            stream.duration = float(current.get("duration") or 0)
 
-        await self.send_now_playing(ctx, current)
+        # A resume after a mid-song stream failure restarts this same track at
+        # the position it reached (ffmpeg -ss), without announcing it again.
+        resume_at = float(current.get("_resume_at") or 0.0)
+        if not resume_at:
+            await self.send_now_playing(ctx, current)
 
         stderr_tail = StderrTail()
         try:
@@ -1487,15 +1713,18 @@ class Music(commands.Cog):
                 os.environ["PATH"] = ff_dir + os.pathsep + current_path
             if stream is not None:
                 source = discord.FFmpegPCMAudio(
-                    stream, pipe=True, executable=ffmpeg_path, stderr=stderr_tail, **PIPE_FFMPEG_OPTIONS
+                    stream, pipe=True, executable=ffmpeg_path, stderr=stderr_tail,
+                    **seek_ffmpeg_options(PIPE_FFMPEG_OPTIONS, resume_at)
                 )
             elif mode == "hls":
                 source = discord.FFmpegPCMAudio(
-                    fmt["url"], executable=ffmpeg_path, stderr=stderr_tail, **hls_ffmpeg_options(fmt)
+                    fmt["url"], executable=ffmpeg_path, stderr=stderr_tail,
+                    **seek_ffmpeg_options(hls_ffmpeg_options(fmt), resume_at)
                 )
             else:
                 source = discord.FFmpegPCMAudio(
-                    audio_url, executable=ffmpeg_path, stderr=stderr_tail, **direct_ffmpeg_options(info)
+                    audio_url, executable=ffmpeg_path, stderr=stderr_tail,
+                    **seek_ffmpeg_options(direct_ffmpeg_options(info), resume_at)
                 )
         except Exception as e:
             if stream is not None:
@@ -1524,6 +1753,8 @@ class Music(commands.Cog):
                 stream.close()
             return
 
+        counter = _FrameCounter(source)
+        source = counter
         started = time.monotonic()
         self._track_started_at = started
         self._track_seq += 1
@@ -1551,11 +1782,31 @@ class Music(commands.Cog):
                 stream_format=stream_format,
                 mode=mode,
             )
-            early = bool(reason) and elapsed < EARLY_EXIT_S
-            if early:
+            # Audio actually decoded in this playback, so a resume that starts
+            # near the end is not mistaken for an instant failure.
+            segment = counter.frames * FRAME_S if counter.frames else elapsed
+            early = bool(reason) and segment < EARLY_EXIT_S
+            played = resume_at + counter.frames * FRAME_S
+            cut = "" if stopped else premature_end(
+                played, current.get("duration"), stream_error=stream_error,
+                stderr=stderr_tail.text(), reason=reason,
+            )
+            attempts = int(current.get("_resume_attempts") or 0)
+            if stopped:
+                current.pop("_resume_at", None)
+                current.pop("_resume_attempts", None)
+                nxt = self._advance(ctx, current, token, "skip")
+            elif cut and attempts < MAX_POSITION_RESUMES:
+                nxt = self._resume_current(ctx, current, token, played, attempts + 1, cut)
+            elif cut:
+                nxt = self._advance_broken(ctx, current, token, cut)
+            elif early:
                 nxt = self._advance_failed(ctx, current, token, reason)
+            elif reason and stream_error:
+                # The stream broke, but within PREMATURE_GAP_S of the end.
+                nxt = self._advance(ctx, current, token, "eof")
             else:
-                nxt = self._advance(ctx, current, token, "skip" if stopped else "eof")
+                nxt = self._advance(ctx, current, token, "eof")
             asyncio.run_coroutine_threadsafe(nxt, self.bot.loop)
 
         try:
@@ -1575,6 +1826,45 @@ class Music(commands.Cog):
                     self.current = None
                     self.playing = False
                     await self.update_queue_message(ctx)
+
+
+    async def _resume_current(self, ctx, entry, token, at_s: float, attempt: int, reason: str):
+        """A track was cut off mid-song: restart it at the position it reached."""
+        if entry is not None and self.current is not entry:
+            return
+        if not self._claim_advance(token):
+            return
+        if self._user_stopped or not self.playing:
+            return
+        gid = getattr(getattr(ctx, "guild", None) or getattr(self.vc, "guild", None), "id", None)
+        title = str((entry or {}).get("title") or "").replace(chr(10), " ")[:120]
+        why = str(reason or "").replace(chr(10), " ")[:160]
+        line = f"music resume guild={gid} title={title} at_s={at_s:.1f} attempt={attempt} reason={why}"
+        log.info(line)
+        print(line, flush=True)
+        entry["_resume_at"] = max(0.0, float(at_s))
+        entry["_resume_attempts"] = attempt
+        self._resuming = True
+        try:
+            await self._start_current(ctx)
+        finally:
+            self._resuming = False
+
+    async def _advance_broken(self, ctx, entry, token, reason: str):
+        """Cut off mid-song and out of resumes: move on, logged as reason=error."""
+        if entry is not None and self.current is not entry:
+            return
+        if not self._claim_advance(token):
+            return
+        self._advance_reason = "error"
+        if isinstance(entry, dict):
+            entry.pop("_resume_at", None)
+            entry.pop("_resume_attempts", None)
+        async with self._queue_lock:
+            if self.current is entry:
+                self.current = None
+            self._starting = False
+        return await self.play_next(ctx)
 
     async def _advance_failed(self, ctx, entry, token, reason: str):
         if not self._claim_advance(token):
@@ -1761,6 +2051,29 @@ class Music(commands.Cog):
         if not lines:
             return await ctx.send("Queue is empty.")
         await ctx.send("**Current Queue:**\n" + "\n".join(lines))
+
+
+class _FrameCounter(discord.AudioSource):
+    """Passes audio through and counts the 20 ms frames actually played."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.frames = 0
+        self._process = getattr(inner, "_process", None)
+
+    def read(self) -> bytes:
+        data = self._inner.read()
+        if data:
+            self.frames += 1
+        return data
+
+    def is_opus(self) -> bool:
+        return bool(self._inner.is_opus())
+
+    def cleanup(self) -> None:
+        cleanup = getattr(self._inner, "cleanup", None)
+        if callable(cleanup):
+            cleanup()
 
 
 class _AfterMusicSource(discord.AudioSource):

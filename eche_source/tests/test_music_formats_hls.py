@@ -298,15 +298,32 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(stream.error, "")
 
     def test_resumes_are_limited_and_the_error_is_kept(self):
+        # Every connection delivers 500 new bytes and then resets: progress, so
+        # the no-progress streak never trips; the total cap ends it.
         reset = ConnectionResetError(10054, "reset")
 
         def opener(url, headers):
             start, end = (int(x) for x in headers["Range"].split("=")[1].split("-"))
-            return _Resp(self.PAYLOAD[start:end + 1], fail_after=500, exc=reset)
+            return _Resp(self.PAYLOAD[start:end + 1], fail_after=200, exc=reset)
 
         stream = M.YtdlStream("u", {}, opener=opener, chunk=8000).prime()
         got = self._drain(stream)
-        self.assertEqual(len(got), 500 * (M.YtdlStream.MAX_RESUMES + 1))
+        self.assertEqual(len(got), 200 * (M.YtdlStream.MAX_TOTAL_RESUMES + 1))
+        self.assertEqual(stream.resumes, M.YtdlStream.MAX_TOTAL_RESUMES)
+        self.assertIn("ConnectionResetError", stream.error)
+
+    def test_resumes_without_progress_stop_after_max_resumes(self):
+        reset = ConnectionResetError(10054, "reset")
+        calls = []
+
+        def opener(url, headers):
+            calls.append(headers["Range"])
+            start, end = (int(x) for x in headers["Range"].split("=")[1].split("-"))
+            return _Resp(self.PAYLOAD[start:end + 1], fail_after=500 if len(calls) == 1 else 0, exc=reset)
+
+        stream = M.YtdlStream("u", {}, opener=opener, chunk=8000).prime()
+        got = self._drain(stream)
+        self.assertEqual(len(got), 500)
         self.assertEqual(stream.resumes, M.YtdlStream.MAX_RESUMES)
         self.assertIn("ConnectionResetError", stream.error)
 
