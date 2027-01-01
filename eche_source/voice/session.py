@@ -721,6 +721,13 @@ class VoiceSession:
         from voice import voice_music as vm
 
         said = vt.latest_text(utterances)
+        addressing = getattr(getattr(self.coordinator, "config", None), "addressing", "name")
+        if addressing == "name":
+            # Name-only addressing: music commands and tools only act on a
+            # clause that says Eche's name. Other buffered lines are ignored.
+            said = vm.named_clauses_text(utterances)
+            if not said:
+                return None
         g = vt.gate(said)
         if not g.fired:
             return None
@@ -737,7 +744,8 @@ class VoiceSession:
             result = await vm.run_music(self, music.action, member, guild, channel)
             await speak(result.spoken)
             stage_log.event(
-                f"voice music direct guild={self.guild_id} action={music.action} ok={result.ok} "
+                f"voice music direct guild={self.guild_id} action={music.action} "
+                f"result={result.spoken!r} ok={result.ok} "
                 f"music_ms={int(round((time.monotonic() - t_music) * 1000.0))}"
             )
             return "music_" + music.action

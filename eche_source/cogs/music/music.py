@@ -1271,6 +1271,18 @@ class Music(commands.Cog):
                 return bool(state.get("has_music")) and not state.get("ended")
         return bool(getattr(voice, "is_playing", lambda: False)())
 
+    def _log_start(self, ctx, track, path: str) -> None:
+        guild = getattr(ctx, "guild", None) or getattr(self.vc, "guild", None)
+        gid = getattr(guild, "id", None)
+        if isinstance(track, dict):
+            label = track.get("title") or track.get("url") or "?"
+        else:
+            label = track if track is not None else "?"
+        label = str(label).replace(chr(10), " ")[:120]
+        line = f"music start guild={gid} title={label} path={path}"
+        log.info(line)
+        print(line, flush=True)
+
     def _log_advance(self, ctx, reason: str, nxt) -> None:
         guild = getattr(ctx, "guild", None) or getattr(self.vc, "guild", None)
         gid = getattr(guild, "id", None)
@@ -1550,8 +1562,11 @@ class Music(commands.Cog):
             _active_src = getattr(self.vc, "source", None)
             if _active_src is not None and callable(getattr(_active_src, "set_music", None)):
                 _active_src.set_music(_AfterMusicSource(source, after_playback))
+                path = "mixer"
             else:
                 self.vc.play(source, after=after_playback)
+                path = "vc"
+            self._log_start(ctx, current, path)
         except Exception as exc:
             await ctx.send(f"❌ Could not start playback: {exc}")
             async with self._queue_lock:
@@ -1612,8 +1627,13 @@ class Music(commands.Cog):
             async with self._queue_lock:
                 await self._load_queue_once()
                 vc = self.vc
-                playing = bool(vc and getattr(vc, "is_playing", lambda: False)())
                 paused = bool(vc and getattr(vc, "is_paused", lambda: False)())
+                # With voice chat on, vc.is_playing() is also true while the
+                # mixer plays Eche's speech, so ask the mixer about its music.
+                if self._mixer() is not None:
+                    playing = self._music_busy() and not paused
+                else:
+                    playing = bool(vc and getattr(vc, "is_playing", lambda: False)())
                 has_current = self.current is not None
                 has_queue = bool(self.queue)
                 decision = playback_decision(playing, paused, has_current, has_queue)
@@ -1659,6 +1679,17 @@ class Music(commands.Cog):
             await self._load_queue_once()
             self.queue.append(entry)
             start = not self.playing
+            if not start and self._mixer() is not None and not self._music_busy():
+                # Stale flag: the queue says playing, but the mixer has no live music.
+                start = True
+            elif not start and self._mixer() is None and self.vc is not None:
+                # Stale flag: nothing is on the voice client.
+                try:
+                    idle = not self.vc.is_playing() and not self.vc.is_paused()
+                except Exception:
+                    idle = False
+                if idle:
+                    start = True
             if start:
                 self.playing = True
             await self.update_queue_message(ctx)

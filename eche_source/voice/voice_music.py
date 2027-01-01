@@ -69,11 +69,98 @@ class MusicIntent:
         return bool(self.action)
 
 
+# Wake names, including the spellings Whisper uses (see voice.turns.DEFAULT_ALIASES).
+_WAKE = re.compile(r"\b(?:eche|echey|echee|etchy|etchi|ecchi|ehche)\b", re.I)
+# A bare play/resume command: the whole addressed clause is just this.
+_BARE_PLAY = re.compile(
+    r"^(?:(?:hey|ok|okay|yo|so|and|now|please)\s+)*"
+    r"(?:play(?:\s+(?:the\s+|some\s+)?music)?|start(?:\s+(?:the\s+|some\s+)?music)?|resume(?:\s+(?:the\s+)?music)?)"
+    r"(?:\s+please)?$",
+    re.I,
+)
+_BARE_RESUME = re.compile(r"\bresume\b", re.I)
+
+
+def addressed_clause(text: str) -> str:
+    """The clause spoken to Eche, for a buffered/merged utterance.
+
+    "startup lights or something. Ecchi Play!" -> "Ecchi Play!".
+    "Ecchi. Play." -> "Ecchi. Play." (a clause that is only the name joins the next one).
+    With no wake name, the whole text is returned.
+    """
+    raw = (text or "").replace("\r", "\n")
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+|\n+", raw) if p.strip()]
+    if not parts:
+        return " "
+    for i in range(len(parts) - 1, -1, -1):
+        if _WAKE.search(parts[i]):
+            rest = _WAKE.sub(" ", parts[i])
+            if not re.search(r"\w", rest) and i + 1 < len(parts) and not _WAKE.search(parts[i + 1]):
+                return parts[i] + " " + parts[i + 1]
+            return _from_last_wake(parts[i])
+    whole = " ".join(parts)
+    # No sentence break before the name ("lights or something Ecchi Play!"):
+    # the addressed clause starts at the last wake name.
+    last = None
+    for last in _WAKE.finditer(whole):
+        pass
+    if last is not None and last.start() > 0:
+        return whole[last.start():]
+    return whole
+
+
+def _from_last_wake(clause: str) -> str:
+    last = None
+    for last in _WAKE.finditer(clause):
+        pass
+    if last is not None and last.start() > 0 and clause[:last.start()].strip():
+        return clause[last.start():]
+    return clause
+
+
+def _bare_body(clause: str) -> str:
+    """Lowercase words of a clause, wake name and punctuation removed."""
+    body = _WAKE.sub(" ", clause or "")
+    body = re.sub(r"[^\w\s']+", " ", body)
+    return " ".join(body.lower().split())
+
+
 def music_intent(text: str) -> MusicIntent:
     """Classify a spoken line as a music request. Pure regex."""
     line = " ".join((text or "").split())
-    if not line:
+    if not line and not (text or "").strip():
         return MusicIntent()
+    clause = addressed_clause(text)
+    bare = _bare_body(clause)
+    if bare and _BARE_PLAY.match(bare):
+        if _BARE_RESUME.search(bare):
+            return MusicIntent("resume", direct=True)
+        return MusicIntent("play", direct=True)
+    line = " ".join(clause.split())
+    body = re.sub(_LEAD, "", line, flags=re.I)
+    if _NEXT.search(body):
+        return MusicIntent("skip", direct=True)
+    if _STOP.search(body):
+        return MusicIntent("stop", direct=True)
+    if _PAUSE.search(body):
+        return MusicIntent("pause", direct=True)
+    if _RESUME.search(body):
+        return MusicIntent("resume", direct=True)
+    if _QUEUE.search(body):
+        return MusicIntent("queue", direct=True)
+    if _PLAY.search(body):
+        m = _PLAY_QUERY.search(body)
+        query = (m.group(1).strip() if m else "")
+        query = re.sub(r"^(?:the\s+)?(?:play\s+)?tool\b.*$", "", query, flags=re.I).strip()
+        if _NOT_A_QUERY.match(query) or re.search(r"\btool\b", query, re.I):
+            query = ""
+        # "play" alone is handled above; other bare "play" phrasing stays vague.
+        if not query and not _MUSIC_WORD.search(body) and "tool" not in body.lower():
+            return MusicIntent()
+        if re.search(r"\b(?:game|games|chess|cards|trivia|along|dead|dumb|pretend)\b", query, re.I):
+            return MusicIntent()
+        return MusicIntent("play", direct=False, query=query)
+    return MusicIntent()
     body = re.sub(_LEAD, "", line, flags=re.I)
     if _NEXT.search(body):
         return MusicIntent("skip", direct=True)
@@ -229,6 +316,14 @@ async def run_music(session, action: str, member, guild, channel, query: str = "
     ctx = _Ctx(author=member, guild=guild, channel=channel, voice_client=vc_session)
     action = (action or "").lower()
     try:
+        if action == "resume":
+            vc = getattr(cog, "vc", None) or vc_session
+            if vc is not None and getattr(vc, "is_paused", lambda: False)():
+                vc.resume()
+                return MusicResult(True, "Resumed the music.")
+            # Not paused: start the queue the way ?play with no args does.
+            action = "play"
+            query = ""
         if action == "play":
             voice = getattr(member, "voice", None)
             if voice is None or getattr(voice, "channel", None) is None:
@@ -310,3 +405,42 @@ def queue_summary(cog) -> str:
     else:
         parts.append("Nothing else is queued.")
     return " ".join(parts)
+
+
+def named_clauses_text(utterances) -> str:
+    """Text of only the clauses that address Eche by name, for name-only addressing.
+
+    Each utterance is split into clauses. A clause counts when it addresses
+    Eche by name (same check the turn-taking uses). Text before the name in
+    that clause is dropped. A clause that is only the name ("Ecchi.") also
+    takes the next clause from the same speaker ("Ecchi. Play.").
+    Returns "" when no clause names Eche.
+    """
+    from voice.turns import is_addressed_to_bot
+
+    clauses: list[tuple[int, str]] = []
+    for u in utterances or ():
+        text = (getattr(u, "text", "") or "").replace("\r", "\n")
+        sid = int(getattr(u, "speaker_id", 0) or 0)
+        for part in re.split(r"(?<=[.!?])\s+|\n+", text):
+            part = part.strip()
+            if part:
+                clauses.append((sid, part))
+    kept: list[str] = []
+    i = 0
+    while i < len(clauses):
+        sid, clause = clauses[i]
+        if is_addressed_to_bot(clause):
+            piece = _from_last_wake(clause) if _WAKE.search(clause) else clause
+            rest = _WAKE.sub(" ", piece)
+            if (
+                not re.search(r"\w", rest)
+                and i + 1 < len(clauses)
+                and clauses[i + 1][0] == sid
+                and not is_addressed_to_bot(clauses[i + 1][1])
+            ):
+                piece = piece + " " + clauses[i + 1][1]
+                i += 1
+            kept.append(piece)
+        i += 1
+    return " ".join(kept)
