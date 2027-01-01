@@ -454,19 +454,19 @@ def is_bare_wake_name(text: str, aliases: tuple[str, ...] = DEFAULT_ALIASES) -> 
     normalized = normalize_text(normalize_wake_tokens(text or "")).lower()
     if not normalized:
         return False
-    word = normalized.strip(" \t\"'\u201c\u201d\u2018\u2019.,;:!?()[]{}*-\u2026\u2013\u2014")
+    word = normalized.replace("\u2019", "'").strip(" \t\"'\u201c\u201d\u2018\u2019.,;:!?()[]{}*-\u2026\u2013\u2014")
     if not word or any(ch.isspace() for ch in word):
         return False
     plain = {a.strip().lower() for a in aliases if a and a.strip()}
     if word in plain:
         return is_addressed_to_bot(word, aliases)
-    return word.isalpha() and _known_name(word) and is_addressed_to_bot(word, aliases)
+    return word.isalpha() and (_known_name(word) or _is_nickname_wake(word)) and is_addressed_to_bot(word, aliases)
 
 
 def extended_wake_spans(text: str) -> list[tuple[int, int]]:
     """Spans of extended name spellings in direct-address positions, for music/tool gating."""
     raw = text or ""
-    lower = raw.lower()
+    lower = raw.lower().replace("\u2019", "'")
     if len(lower) != len(raw):
         return []
     tokens: list[str] = []
@@ -493,6 +493,10 @@ def extended_wake_spans(text: str) -> list[tuple[int, int]]:
             continue
         if tok == "etch" and tokens[i + 1:i + 3] == ["a", "sketch"]:
             continue
+        if _is_nickname_wake(tok):
+            if _nickname_direct_address(tokens, i):
+                out.append(spans[i])
+            continue
         joined_punctuation = not raw[spans[i][0]:spans[i][1]].isalpha()
         if _use_extended_address(tok) or (
             joined_punctuation and _known_name(tok) and tok not in _VOCATIVE_ONLY
@@ -506,6 +510,77 @@ def extended_wake_spans(text: str) -> list[tuple[int, int]]:
     return out
 
 
+# Additional direct-address wake words. Only "echelon" allows fuzzy spellings.
+_NICKNAME_WAKE_WORDS = frozenset({"bot", "robot", "echelon", "echelin", "eschelon", "echolon"})
+_ECHELON_EXCLUDED = frozenset({"echelons", "echeloned", "echelle", "achelons"})
+_NICKNAME_PREVIOUS = frozenset(
+    """
+    a an the this that these those my your his her its our their some any every each
+    another other no one two three whose which
+    music discord ai chat chatting trading voice spam assistant virtual dj
+    stupid dumb annoying broken useless silly
+    and or nor as of about to with from by than for in on into at
+    is was are were be been being am i'm it's that's its
+    like likes liked love loves loved hate hates hated
+    use uses used using have has had got get
+    make made makes build built create created add added
+    called calls call calling named name names asked asks ask told tells telling
+    saw see seen met
+    """.split()
+)
+_NICKNAME_FOLLOWING = frozenset(
+    """
+    is was are were isn't wasn't aren't weren't has had hasn't hadn't
+    seems seemed looks looked sounds sounded said says thinks thought knows
+    likes liked wants wanted needs needed uses used works worked broke broken
+    account accounts owner owners detection spam and or itself himself herself
+    doesn't didn't just already always never also
+    """.split()
+)
+
+
+def _is_nickname_wake(word: str) -> bool:
+    if word in _NICKNAME_WAKE_WORDS:
+        return True
+    if word.startswith("e") and 6 <= len(word) <= 8 and word not in _ECHELON_EXCLUDED:
+        return _edit_distance(word, "echelon") <= 1
+    return False
+
+
+def _nickname_direct_address(tokens: list[str], i: int) -> bool:
+    """Bot, robot and Echelon count only as a direct address, not as a third-person mention."""
+    prev = tokens[i - 1] if i > 0 else None
+    nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+    after = tokens[i + 2] if i + 2 < len(tokens) else None
+
+    if prev is not None:
+        if prev in _NICKNAME_PREVIOUS or prev.endswith("'s"):
+            return False
+    if nxt in _NICKNAME_FOLLOWING:
+        return False
+    if nxt in {"does", "did", "can", "could", "will", "would", "should"}:
+        if after not in {
+            "you", "your", "we", "i", "this", "that", "these", "those", "it",
+            "the", "there", "anyone", "anybody", "someone", "people",
+        }:
+            return False
+        if nxt == "did" and after in {"this", "that", "it"}:
+            return False
+
+    punctuation = ",.;:!?"
+    if prev is None or prev in ".!?;:":
+        return True
+    if prev == ",":
+        return True
+    if prev in _GREETINGS:
+        return True
+    if nxt is None or nxt in ".!?;:":
+        return not _third_person_ending(tokens, i)
+    if nxt == ",":
+        return prev not in punctuation
+    return False
+
+
 def is_addressed_to_bot(
     text: str, aliases: tuple[str, ...] = DEFAULT_ALIASES
 ) -> bool:
@@ -515,19 +590,24 @@ def is_addressed_to_bot(
     Spellings that are also ordinary words ("edgy", "itchy", "eddy", ...) only
     count when used as a direct address.
     """
-    clean = normalize_text(normalize_wake_tokens(text or "")).lower()
+    clean = normalize_text(normalize_wake_tokens(text or "")).lower().replace("\u2019", "'")
     if not clean:
         return False
     if leading_actually_spans(text or ""):
         return True
     plain_aliases = {a.strip().lower() for a in aliases if a and a.strip()}
     plain_aliases -= ADDRESS_ONLY_ALIASES
+    plain_aliases = {a for a in plain_aliases if not _is_nickname_wake(a)}
     for alias in plain_aliases:
         if re.search(rf"(?:^|\b){re.escape(alias)}(?:\b|$)", clean):
             return True
     tokens = _WORD_RE.findall(clean)
     for i, tok in enumerate(tokens):
         if not tok.isalpha() or tok in _NOT_WAKE_WORDS:
+            continue
+        if _is_nickname_wake(tok):
+            if _nickname_direct_address(tokens, i):
+                return True
             continue
         if _use_extended_address(tok):
             if tok == "etch" and tokens[i + 1:i + 3] == ["a", "sketch"]:
