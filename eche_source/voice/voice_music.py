@@ -598,11 +598,16 @@ def named_clauses_text(utterances) -> str:
         text = (getattr(u, "text", "") or "").replace("\r", "\n")
         sid = int(getattr(u, "speaker_id", 0) or 0)
         followup = bool(getattr(u, "followup_to_name", False))
+        # Only the first clause gets the name. Prefixing every clause made a
+        # later fragment ("Dev." from "Dr. Dev.") the last named clause, and
+        # the command in the first clause was lost.
+        first = followup
         for part in re.split(r"(?<=[.!?])\s+|\n+", text):
             part = part.strip()
             if part:
-                if followup and not is_addressed_to_bot(part):
+                if first and not is_addressed_to_bot(part):
                     part = "Eche, " + part
+                first = False
                 clauses.append((sid, part))
     kept: list[str] = []
     i = 0

@@ -455,12 +455,25 @@ def is_bare_wake_name(text: str, aliases: tuple[str, ...] = DEFAULT_ALIASES) -> 
     if not normalized:
         return False
     word = normalized.replace("\u2019", "'").strip(" \t\"'\u201c\u201d\u2018\u2019.,;:!?()[]{}*-\u2026\u2013\u2014")
-    if not word or any(ch.isspace() for ch in word):
+    if not word:
         return False
+    if any(ch.isspace() for ch in word):
+        # Whisper sometimes splits "Echelon" ("Etch a lon!").
+        return bool(_SPLIT_ECHELON_RE.fullmatch(word)) and is_addressed_to_bot(text, aliases)
     plain = {a.strip().lower() for a in aliases if a and a.strip()}
     if word in plain:
         return is_addressed_to_bot(word, aliases)
-    return word.isalpha() and (_known_name(word) or _is_nickname_wake(word)) and is_addressed_to_bot(word, aliases)
+    if word.isalpha() and (_known_name(word) or _is_nickname_wake(word)) and is_addressed_to_bot(word, aliases):
+        return True
+    # Whisper sometimes splits "Echelon" ("Etch-a-lon!", "Etch a lon!").
+    # The whole segment is still only the name.
+    return bool(_SPLIT_ECHELON_RE.fullmatch(word)) and is_addressed_to_bot(text, aliases)
+
+
+# "Echelon" broken up by Whisper: Etch-a-lon, Etch a lon, Etch-a-long, Etch-a-lot.
+_SPLIT_ECHELON_RE = re.compile(
+    r"(?:etch|ech|eche|esh|esch)[\s.\-_,]*a[\s.\-_,]*(?:lon|long|lawn|lot|lan)"
+)
 
 
 def extended_wake_spans(text: str) -> list[tuple[int, int]]:
@@ -667,6 +680,11 @@ class TurnCoordinator:
         self._reply_times: deque[float] = deque()
         self._active_speakers: dict[int, float] = {}
         self._bare_name_at: dict[int, float] = {}
+        # Utterances of the turn being answered right now, and whether that
+        # turn's reply has started playing. A bare name answered before the
+        # speaker's command arrives is replaced by the command.
+        self._in_flight_utterances: tuple[Utterance, ...] = ()
+        self._in_flight_spoken = False
         # True when pending speech was queued while a reply was in flight.
         self._pending_waited_for_reply = False
 
@@ -823,6 +841,17 @@ class TurnCoordinator:
                     utterances=merged,
                     reason="barge_in_triggered",
                 )
+            if followup and self._bare_name_reply_unspoken(utt):
+                # The bare name was answered before the command arrived.
+                # Replace that reply with the command instead of queueing it
+                # behind the reply (where it waited, or lost the name link).
+                self._pending_waited_for_reply = False
+                return TurnDecision(
+                    action="barge_in",
+                    utterances=(utt,),
+                    reason="bare_name_followup",
+                )
+
             # Do NOT cancel in-flight generation; keep utterance for context / next turn.
             self._append_pending(utt, ts)
             self._pending_waited_for_reply = True
@@ -902,8 +931,33 @@ class TurnCoordinator:
         self._prune_reply_times(now)
         return len(self._reply_times) < self.config.max_replies_per_minute
 
-    def mark_generation_started(self, *, speaker_id: int | None = None, now: float | None = None) -> None:
+    def _bare_name_reply_unspoken(self, utt: Utterance) -> bool:
+        """True when the reply in flight only answers a bare name from this speaker.
+
+        Once that reply has started playing it is left alone; the follow-up is
+        queued and answered next, still linked to the name.
+        """
+        if self._in_flight_spoken or not self._in_flight_utterances:
+            return False
+        return all(
+            u.speaker_id == utt.speaker_id and is_bare_wake_name(u.text, self.config.aliases)
+            for u in self._in_flight_utterances
+        )
+
+    def note_reply_audio_started(self) -> None:
+        """The in-flight reply has started playing."""
+        self._in_flight_spoken = True
+
+    def mark_generation_started(
+        self,
+        *,
+        speaker_id: int | None = None,
+        now: float | None = None,
+        utterances: tuple[Utterance, ...] | None = None,
+    ) -> None:
         self._in_flight = True
+        self._in_flight_utterances = tuple(utterances or ())
+        self._in_flight_spoken = False
         if speaker_id is not None:
             self._last_reply_speaker_id = int(speaker_id)
 
@@ -916,6 +970,8 @@ class TurnCoordinator:
     ) -> None:
         ts = self._clock() if now is None else float(now)
         self._in_flight = False
+        self._in_flight_utterances = ()
+        self._in_flight_spoken = False
         if spoke:
             self._last_reply_ts = ts
             self._reply_times.append(ts)
@@ -925,6 +981,8 @@ class TurnCoordinator:
 
     def reset(self) -> None:
         self._in_flight = False
+        self._in_flight_utterances = ()
+        self._in_flight_spoken = False
         self._bare_name_at.clear()
         self._pending.clear()
         self._last_pending_ts = None
