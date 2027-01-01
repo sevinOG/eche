@@ -305,11 +305,16 @@ class AdultFilterTests(unittest.TestCase):
 
 class ClassifierIgnoreTests(unittest.TestCase):
     def test_adult_vision_prompt_is_stricter(self):
-        self.assertIn("If unsure, answer YES", AGE_VISION_ADULT_PROMPT)
+        # 2026-12-31: both modes share the JSON description; the stricter 18+
+        # rule (stylized or real people in sexual content) is applied in code.
         self.assertIn("clearly an adult", AGE_VISION_ADULT_PROMPT)
         self.assertIn("anime", AGE_VISION_ADULT_PROMPT)
         self.assertIn("real or identifiable person", AGE_VISION_ADULT_PROMPT)
-        self.assertNotEqual(AGE_VISION_ADULT_PROMPT, AGE_VISION_PROMPT)
+        adult = {"people_present": "yes", "sexual_or_suggestive": "yes", "minor_possible": "no",
+                 "stylized": "yes", "real_person": "no", "reason": ""}
+        from core import classifier as _C
+        self.assertEqual(_C._age_decision(adult, adult=False)[0], "")
+        self.assertTrue(_C._age_decision(adult, adult=True)[0])
 
     def test_keys_are_settings_only_not_env_map(self):
         from core import secrets

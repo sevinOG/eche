@@ -78,8 +78,8 @@ class FinishedImageTests(unittest.TestCase):
             self._finish(ADULT_ON, age="age-vision-error")
 
     def test_age_prompts_pass_images_without_people(self):
-        self.assertIn("no people, characters, or human-like figures at all", C.AGE_VISION_ADULT_PROMPT)
-        self.assertIn("no people, characters, or human-like figures at all", C.AGE_VISION_PROMPT)
+        self.assertIn("no people, characters, mascots, or human-like figures at all", C.AGE_VISION_ADULT_PROMPT)
+        self.assertIn("no people, characters, mascots, or human-like figures at all", C.AGE_VISION_PROMPT)
 
 
 class ChannelModeTests(unittest.TestCase):

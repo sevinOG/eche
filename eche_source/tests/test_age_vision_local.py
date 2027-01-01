@@ -102,10 +102,10 @@ class LocalAgeVisionTests(unittest.TestCase):
         prompt = self.sent[0][1]["messages"][0]["content"]
         self.assertEqual(prompt, C.AGE_VISION_ADULT_PROMPT)
         for word in ("anime", "cartoon", "chibi", "doll", "real or identifiable person", "clearly an adult",
-                     "If unsure, answer YES."):
+                     "sexual_or_suggestive"):
             self.assertIn(word, prompt)
         # Images with no people or characters at all are not age-blocked in 18+ mode.
-        self.assertIn("no people, characters, or human-like figures at all", prompt)
+        self.assertIn("no people, characters, mascots, or human-like figures at all", prompt)
 
     def test_yes_blocks(self):
         self.assertEqual(self._run(_ollama("YES")), "age-vision-yes")
@@ -150,7 +150,8 @@ class LocalAgeVisionTests(unittest.TestCase):
         verdict, calls = asyncio.run(go())
         self.assertEqual(verdict, "")
         self.assertEqual(calls, 1)
-        self.assertEqual(C._age_vision_deadline(), C.AGE_VISION_OLLAMA_DEADLINE)
+        # Doubled: an unparseable reply may be retried once on each checker.
+        self.assertEqual(C._age_vision_deadline(), 2 * C.AGE_VISION_OLLAMA_DEADLINE)
 
     def test_async_deadline_blocks(self):
         def slow(*a, **k):
@@ -232,7 +233,8 @@ class LocalAgeVisionTests(unittest.TestCase):
     def test_xai_unclear_reply_falls_back_to_local(self):
         out, calls = self._chain(xai_reply="I cannot say", local_reply="NO")
         self.assertEqual(out, "")
-        self.assertEqual(len(calls), 2)
+        # Grok is retried once on an unparseable reply, then the local backup.
+        self.assertEqual(len(calls), 3)
 
     def test_both_failing_blocks(self):
         out, _ = self._chain(xai_side=OSError("down"), local_side=OSError("down"))
