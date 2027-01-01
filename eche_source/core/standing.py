@@ -153,7 +153,8 @@ def _until_clause(raw: str) -> str:
 
 def _tag_text(target: str, until: str) -> str:
     who = " ".join((target or "").split()).strip(" ,.?!")
-    if not who or who.lower() in ("me", "you", "eche"):
+    from core.bot_identity import get_bot_name
+    if not who or who.lower() in ("me", "you", "eche", get_bot_name().lower()):
         who = _MENTIONED_LABEL
     if USER_MENTION_RE.search(who) or who.startswith("@"):
         who = _MENTIONED_LABEL

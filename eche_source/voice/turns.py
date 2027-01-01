@@ -13,6 +13,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Literal
 
+from core.bot_identity import get_bot_name, get_extra_names, is_default_eche_name
 from voice.stt import Transcript
 
 AddressingMode = Literal["name", "auto", "always"]
@@ -370,6 +371,8 @@ _LEADING_ACTUALLY_RE = re.compile(
 
 def leading_actually_spans(text: str) -> list[tuple[int, int]]:
     """Spans of leading "Actually" words that stand in for Eche's name."""
+    if not is_default_eche_name():
+        return []
     if not text or "actually" not in text.lower():
         return []
     return [m.span("name") for m in _LEADING_ACTUALLY_RE.finditer(text)]
@@ -421,6 +424,9 @@ def _known_name(word: str) -> bool:
 
 def normalize_wake_tokens(text: str) -> str:
     """Join punctuation inside a transcribed name, e.g. "Etch.y" -> "Etchy"."""
+    if not is_default_eche_name():
+        return text or ""
+
     def join(m: re.Match) -> str:
         raw = m.group(0)
         joined = re.sub(r"[^A-Za-z]", "", raw)
@@ -450,17 +456,34 @@ def _extended_direct_address(tokens: list[str], i: int) -> bool:
 
 
 def is_bare_wake_name(text: str, aliases: tuple[str, ...] = DEFAULT_ALIASES) -> bool:
-    """True when a segment consists only of Eche's name."""
-    normalized = normalize_text(normalize_wake_tokens(text or "")).lower()
+    """True when a segment consists only of the bot's name or an active extra wake name."""
+    use_eche = is_default_eche_name() and (aliases is DEFAULT_ALIASES or aliases is None)
+    raw = text or ""
+    normalized = normalize_text(normalize_wake_tokens(raw) if use_eche else raw).lower()
     if not normalized:
         return False
     word = normalized.replace("\u2019", "'").strip(" \t\"'\u201c\u201d\u2018\u2019.,;:!?()[]{}*-\u2026\u2013\u2014")
     if not word:
         return False
+    if not use_eche:
+        bot_low = get_bot_name().strip().lower()
+        extra_set = {e.lower() for e in get_extra_names()}
+        if word == bot_low or word in extra_set:
+            return True
+        if not any(ch.isspace() for ch in word) and word.isalpha():
+            if _is_custom_bot_name_word(word, bot_low):
+                return True
+            if aliases is not None and aliases is not DEFAULT_ALIASES:
+                plain = {a.strip().lower() for a in aliases if a and a.strip()}
+                if word in plain:
+                    return True
+        return False
     if any(ch.isspace() for ch in word):
         # Whisper sometimes splits "Echelon" ("Etch a lon!").
+        if word in {e.lower() for e in get_extra_names() if " " in e}:
+            return True
         return bool(_SPLIT_ECHELON_RE.fullmatch(word)) and is_addressed_to_bot(text, aliases)
-    plain = {a.strip().lower() for a in aliases if a and a.strip()}
+    plain = {a.strip().lower() for a in (aliases or ()) if a and a.strip()}
     if word in plain:
         return is_addressed_to_bot(word, aliases)
     if word.isalpha() and (_known_name(word) or _is_nickname_wake(word)) and is_addressed_to_bot(word, aliases):
@@ -476,12 +499,51 @@ _SPLIT_ECHELON_RE = re.compile(
 )
 
 
+def _is_custom_bot_name_word(word: str, bot_name_low: str | None = None) -> bool:
+    """Match a configured non-Eche single-word bot name (with 1-edit fuzzy only for len >= 5)."""
+    target = (get_bot_name().strip().lower() if bot_name_low is None else bot_name_low)
+    if not target or " " in target or not word or not word.isalpha():
+        return False
+    if word == target:
+        return True
+    if len(target) >= 5 and target.isalpha():
+        if word == target + "s":
+            return False
+        if abs(len(word) - len(target)) <= 1 and _edit_distance(word, target) <= 1:
+            return True
+    return False
+
+
+def _extra_single_words() -> frozenset[str]:
+    return frozenset(
+        e.lower() for e in get_extra_names() if e and " " not in e
+    )
+
+
+def _multiword_phrases(*, include_primary: bool) -> list[list[str]]:
+    phrases: list[list[str]] = []
+    if include_primary:
+        primary = get_bot_name().strip().lower()
+        if " " in primary:
+            words = [w for w in _WORD_RE.findall(primary) if w.isalpha()]
+            if len(words) >= 2:
+                phrases.append(words)
+    for extra in get_extra_names():
+        low = extra.strip().lower()
+        if " " in low:
+            words = [w for w in _WORD_RE.findall(low) if w.isalpha()]
+            if len(words) >= 2:
+                phrases.append(words)
+    return phrases
+
+
 def extended_wake_spans(text: str) -> list[tuple[int, int]]:
-    """Spans of extended name spellings in direct-address positions, for music/tool gating."""
+    """Spans of wake names in direct-address positions, for music/tool gating."""
     raw = text or ""
     lower = raw.lower().replace("\u2019", "'")
     if len(lower) != len(raw):
         return []
+    use_eche = is_default_eche_name()
     tokens: list[str] = []
     spans: list[tuple[int, int]] = []
     pos = 0
@@ -491,24 +553,55 @@ def extended_wake_spans(text: str) -> list[tuple[int, int]]:
             tokens.append(m.group(0))
             spans.append((offset + m.start(), offset + m.end()))
 
-    for m in _INTERNAL_PUNCT_TOKEN_RE.finditer(lower):
-        joined = re.sub(r"[^a-z]", "", m.group(0))
-        if _known_name(joined):
-            add_plain(lower[pos:m.start()], pos)
-            tokens.append(joined)
-            spans.append(m.span())
-            pos = m.end()
+    if use_eche:
+        for m in _INTERNAL_PUNCT_TOKEN_RE.finditer(lower):
+            joined = re.sub(r"[^a-z]", "", m.group(0))
+            if _known_name(joined):
+                add_plain(lower[pos:m.start()], pos)
+                tokens.append(joined)
+                spans.append(m.span())
+                pos = m.end()
     add_plain(lower[pos:], pos)
 
-    out = []
-    for i, tok in enumerate(tokens):
-        if not tok.isalpha() or tok in _NOT_WAKE_WORDS:
+    out: list[tuple[int, int]] = []
+    multi = _multiword_phrases(include_primary=not use_eche)
+    bot_low = get_bot_name().strip().lower()
+
+    i = 0
+    while i < len(tokens):
+        matched_multi = 0
+        for phrase in multi:
+            n = len(phrase)
+            if tokens[i:i + n] == phrase and _nickname_direct_address_span(tokens, i, i + n):
+                out.append((spans[i][0], spans[i + n - 1][1]))
+                matched_multi = n
+                break
+        if matched_multi:
+            i += matched_multi
+            continue
+
+        tok = tokens[i]
+        if not tok.isalpha():
+            i += 1
+            continue
+
+        if not use_eche:
+            if _is_custom_bot_name_word(tok, bot_low) or _is_nickname_wake(tok):
+                if _nickname_direct_address(tokens, i):
+                    out.append(spans[i])
+            i += 1
+            continue
+
+        if tok in _NOT_WAKE_WORDS:
+            i += 1
             continue
         if tok == "etch" and tokens[i + 1:i + 3] == ["a", "sketch"]:
+            i += 1
             continue
         if _is_nickname_wake(tok):
             if _nickname_direct_address(tokens, i):
                 out.append(spans[i])
+            i += 1
             continue
         joined_punctuation = not raw[spans[i][0]:spans[i][1]].isalpha()
         if _use_extended_address(tok) or (
@@ -520,12 +613,15 @@ def extended_wake_spans(text: str) -> list[tuple[int, int]]:
                 matched = _extended_direct_address(tokens, i)
             if matched:
                 out.append(spans[i])
+        i += 1
     return out
 
 
-# Additional direct-address wake words. Only "echelon" allows fuzzy spellings.
-_NICKNAME_WAKE_WORDS = frozenset({"bot", "robot", "echelon", "echelin", "eschelon", "echolon"})
+# Eche-only "Echelon" spellings and exclusions (active only when bot name is Eche).
+_ECHELON_WAKE_WORDS = frozenset({"echelon", "echelin", "eschelon", "echolon"})
 _ECHELON_EXCLUDED = frozenset({"echelons", "echeloned", "echelle", "achelons"})
+# Kept for reference / backwards compatibility.
+_NICKNAME_WAKE_WORDS = frozenset({"bot", "robot"}) | _ECHELON_WAKE_WORDS
 _NICKNAME_PREVIOUS = frozenset(
     """
     a an the this that these those my your his her its our their some any every each
@@ -552,19 +648,46 @@ _NICKNAME_FOLLOWING = frozenset(
 )
 
 
-def _is_nickname_wake(word: str) -> bool:
-    if word in _NICKNAME_WAKE_WORDS:
+def _is_echelon_wake(word: str) -> bool:
+    if word in _ECHELON_WAKE_WORDS:
         return True
     if word.startswith("e") and 6 <= len(word) <= 8 and word not in _ECHELON_EXCLUDED:
         return _edit_distance(word, "echelon") <= 1
     return False
 
 
-def _nickname_direct_address(tokens: list[str], i: int) -> bool:
-    """Bot, robot and Echelon count only as a direct address, not as a third-person mention."""
-    prev = tokens[i - 1] if i > 0 else None
-    nxt = tokens[i + 1] if i + 1 < len(tokens) else None
-    after = tokens[i + 2] if i + 2 < len(tokens) else None
+def _is_nickname_wake(word: str) -> bool:
+    if not word:
+        return False
+    low = word.lower()
+    if low in _extra_single_words():
+        return True
+    if is_default_eche_name() and _is_echelon_wake(low):
+        return True
+    return False
+
+
+def is_trailing_wake_name(phrase: str) -> bool:
+    """True if phrase (from a wake span at the end of a clause) can be moved to the front."""
+    low = " ".join((phrase or "").strip().lower().split())
+    if not low:
+        return False
+    if _is_nickname_wake(low):
+        return True
+    if low in {e.lower() for e in get_extra_names()}:
+        return True
+    if not is_default_eche_name():
+        bot_low = get_bot_name().strip().lower()
+        if low == bot_low or _is_custom_bot_name_word(low, bot_low):
+            return True
+    return False
+
+
+def _nickname_direct_address_span(tokens: list[str], start: int, end: int) -> bool:
+    """Direct-address check for tokens[start:end] (not a third-person mention)."""
+    prev = tokens[start - 1] if start > 0 else None
+    nxt = tokens[end] if end < len(tokens) else None
+    after = tokens[end + 1] if end + 1 < len(tokens) else None
 
     if prev is not None:
         if prev in _NICKNAME_PREVIOUS or prev.endswith("'s"):
@@ -588,33 +711,67 @@ def _nickname_direct_address(tokens: list[str], i: int) -> bool:
     if prev in _GREETINGS:
         return True
     if nxt is None or nxt in ".!?;:":
-        return not _third_person_ending(tokens, i)
+        return not _third_person_ending(tokens, start)
     if nxt == ",":
         return prev not in punctuation
     return False
 
 
+def _nickname_direct_address(tokens: list[str], i: int) -> bool:
+    """Extra wake words and custom bot names count only as a direct address."""
+    return _nickname_direct_address_span(tokens, i, i + 1)
+
+
 def is_addressed_to_bot(
     text: str, aliases: tuple[str, ...] = DEFAULT_ALIASES
 ) -> bool:
-    """True when the utterance addresses Eche by name (case-insensitive word match).
+    """True when the utterance addresses the bot by name (case-insensitive word match).
 
-    Also accepts common Whisper spellings of the name, such as "Eshay".
-    Spellings that are also ordinary words ("edgy", "itchy", "eddy", ...) only
-    count when used as a direct address.
+    When the configured bot name is "Eche", accepts Eche's Whisper spellings,
+    leading "Actually" commands, and "Echelon" automatically. For any other
+    configured name, those Eche-specific flags switch off and generic direct-
+    address matching (plus 1-edit fuzzy for names of 5+ letters) applies.
+    Extra wake names from bot_extra_names apply in direct-address positions.
     """
-    clean = normalize_text(normalize_wake_tokens(text or "")).lower().replace("\u2019", "'")
+    use_eche = is_default_eche_name() and (aliases is DEFAULT_ALIASES or aliases is None)
+    raw = text or ""
+    clean = normalize_text(normalize_wake_tokens(raw) if use_eche else raw).lower().replace("\u2019", "'")
     if not clean:
         return False
-    if leading_actually_spans(text or ""):
+
+    tokens = _WORD_RE.findall(clean)
+
+    # Check multi-word configured name (when non-Eche) and multi-word extra names.
+    multi = _multiword_phrases(include_primary=not use_eche)
+    for phrase in multi:
+        n = len(phrase)
+        for i in range(0, len(tokens) - n + 1):
+            if tokens[i:i + n] == phrase and _nickname_direct_address_span(tokens, i, i + n):
+                return True
+
+    if not use_eche:
+        bot_low = get_bot_name().strip().lower()
+        # Explicit caller-supplied aliases (outside default) still work as whole-word matches.
+        if aliases is not None and aliases is not DEFAULT_ALIASES:
+            for alias in {a.strip().lower() for a in aliases if a and a.strip()}:
+                if re.search(rf"(?:^|\b){re.escape(alias)}(?:\b|$)", clean):
+                    return True
+        for i, tok in enumerate(tokens):
+            if not tok.isalpha():
+                continue
+            if _is_custom_bot_name_word(tok, bot_low) or _is_nickname_wake(tok):
+                if _nickname_direct_address(tokens, i):
+                    return True
+        return False
+
+    if leading_actually_spans(raw):
         return True
-    plain_aliases = {a.strip().lower() for a in aliases if a and a.strip()}
+    plain_aliases = {a.strip().lower() for a in (aliases or ()) if a and a.strip()}
     plain_aliases -= ADDRESS_ONLY_ALIASES
     plain_aliases = {a for a in plain_aliases if not _is_nickname_wake(a)}
     for alias in plain_aliases:
         if re.search(rf"(?:^|\b){re.escape(alias)}(?:\b|$)", clean):
             return True
-    tokens = _WORD_RE.findall(clean)
     for i, tok in enumerate(tokens):
         if not tok.isalpha() or tok in _NOT_WAKE_WORDS:
             continue

@@ -313,7 +313,8 @@ def _chrono_recent(user_id, username: str) -> list[tuple[float, str]] | None:
     for at, text in user_rows:
         merged.append((float(at or 0.0), 0, _named_row(speaker, text)))
     for at, text in bot_rows:
-        merged.append((float(at or 0.0), 1, _named_row(_BOT_SPEAKER, text)))
+        from core.bot_identity import get_bot_name
+        merged.append((float(at or 0.0), 1, _named_row(get_bot_name(), text)))
     merged.sort(key=lambda row: (row[0], row[1]))
     return [(at, text) for at, _side, text in merged]
 
@@ -415,7 +416,8 @@ def render_memory_prompt(
     if chrono is not None:
         kept: list[str] = []
         kept_at: list[float] = []
-        prefix = f"{_BOT_SPEAKER}:"
+        from core.bot_identity import get_bot_name
+        prefix = f"{get_bot_name()}:"
         for index, row in enumerate(chrono):
             at = chrono_at[index] if chrono_at is not None and index < len(chrono_at) else None
             if row.lower().startswith(prefix.lower()):

@@ -203,7 +203,8 @@ def _event_clause(event: _Event) -> str:
     if len(snippet) > 80:
         snippet = snippet[:79].rstrip() + "…"
     if event.kind == "r":
-        return f"Eche said {snippet}"
+        from core.bot_identity import get_bot_name
+        return f"{get_bot_name()} said {snippet}"
     who = event.speaker_name or "someone"
     return f"{who} said {snippet}"
 
@@ -236,7 +237,8 @@ def _fit_prompt(summary: str, events: list[_Event], max_chars: int) -> str:
     recent_lines = []
     for event in events:
         if event.kind == "r":
-            recent_lines.append(f"Eche: {event.text}")
+            from core.bot_identity import get_bot_name
+            recent_lines.append(f"{get_bot_name()}: {event.text}")
         else:
             recent_lines.append(f"{event.speaker_name or 'someone'}: {event.text}")
 
@@ -395,11 +397,14 @@ def _parse_legacy_lines(content: str) -> dict | None:
 
 def _event_from_legacy_line(line: str) -> dict | None:
     text = line.strip()
-    if text.lower().startswith("eche:"):
+    from core.bot_identity import get_bot_name
+    bot_name = get_bot_name()
+    low = text.lower()
+    if low.startswith("eche:") or low.startswith(bot_name.lower() + ":"):
         body = _clean_text(text.split(":", 1)[1])
         if not body:
             return None
-        return {"k": "r", "ts": 0.0, "sid": "", "name": "Eche", "text": body}
+        return {"k": "r", "ts": 0.0, "sid": "", "name": bot_name, "text": body}
     if ":" in text:
         name, body = text.split(":", 1)
         cleaned = _clean_text(body)
@@ -431,7 +436,8 @@ def _event_from_stored(item) -> _Event | None:
         return None
     speaker_id = _clean_id(item.get("sid") or item.get("speaker_id"))
     if kind == "r":
-        name = "Eche"
+        from core.bot_identity import get_bot_name
+        name = get_bot_name()
     else:
         name = _clean_name(item.get("name") or item.get("speaker_name"), speaker_id or "someone")
     return _Event(
@@ -527,7 +533,7 @@ class VoiceContextStore:
                     kind="r",
                     ts=_as_float(ts),
                     speaker_id="",
-                    speaker_name="Eche",
+                    speaker_name=__import__("core.bot_identity", fromlist=["get_bot_name"]).get_bot_name(),
                     text=cleaned,
                 )
             )

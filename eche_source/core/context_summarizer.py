@@ -203,7 +203,9 @@ def conversation_text(user_rows, bot_rows, limit: int = CONVERSATION_CHARS) -> s
         label = "Them" if at else "Earlier note"
         rows.append((float(at or 0), order, f"{label}: {text}"))
     for order, (at, text) in enumerate(bot_rows or []):
-        label = "Eche" if at else "Earlier note (Eche)"
+        from core.bot_identity import get_bot_name
+        bot_name = get_bot_name()
+        label = bot_name if at else f"Earlier note ({bot_name})"
         rows.append((float(at or 0), 10_000 + order, f"{label}: {text}"))
     rows.sort(key=lambda row: (row[0], row[1]))
     lines: list[str] = []

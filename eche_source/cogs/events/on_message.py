@@ -429,10 +429,12 @@ def backend_error_reply(detail: str, code: str = "") -> str:
         own = " ".join(str(detail or "").split())[start:start + 300].strip()
         if own:
             return own
+    from core.bot_identity import get_bot_name
+    bot_name = get_bot_name()
     for needles, reply in BACKEND_ERROR_REPLIES:
         if any(n in low for n in needles):
-            return reply
-    return BACKEND_ERROR_GENERIC
+            return reply.replace("Eche's", f"{bot_name}'s") if bot_name != "Eche" else reply
+    return BACKEND_ERROR_GENERIC.replace("Eche's", f"{bot_name}'s") if bot_name != "Eche" else BACKEND_ERROR_GENERIC
 
 
 def empty_reply_text(reason: str) -> str:
@@ -561,7 +563,8 @@ def _replied_to_block(message, bot) -> str:
         me = getattr(bot, "user", None)
         author = getattr(resolved, "author", None)
         if me is not None and getattr(author, "id", None) == getattr(me, "id", None):
-            who = "your earlier message (Eche)"
+            from core.bot_identity import get_bot_name
+            who = f"your earlier message ({get_bot_name()})"
         else:
             who = f"{getattr(author, 'name', None) or 'someone'}'s earlier message"
         if len(text) > REPLIED_TO_MAX_CHARS:

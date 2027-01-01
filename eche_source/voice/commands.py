@@ -281,7 +281,8 @@ class VoiceChat(commands.Cog):
                 "falls back to main model automatically while downloading or if unavailable)."
             )
         else:
-            await ctx.send("Voice model set to `main` (uses Eche's main chat model).")
+            from core.bot_identity import get_bot_name
+            await ctx.send(f"Voice model set to `main` (uses {get_bot_name()}'s main chat model).")
 
 
 async def setup(bot) -> None:

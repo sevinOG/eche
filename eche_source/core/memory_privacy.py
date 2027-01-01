@@ -93,7 +93,9 @@ def third_party_names(text: str, own_names=(), known_names=()) -> list[str]:
     a known member name, or follows a person word ("my friend Dale").
     """
     body = text or ""
-    mine = _own(own_names) | _ALWAYS_OK
+    from core.bot_identity import get_bot_name
+    bot_low = get_bot_name().strip().lower()
+    mine = _own(own_names) | _ALWAYS_OK | {bot_low, f"{bot_low}'s"}
     known = {n.lower() for n in _own(known_names) if len(n) >= 3} - mine
     found: list[str] = []
     for match in _PERSON_CUES.finditer(body):

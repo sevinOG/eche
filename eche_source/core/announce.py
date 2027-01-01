@@ -48,7 +48,9 @@ def display_name(name: str) -> str:
 
 
 def tool_line(name: str) -> str:
-    return f"Eche used *{display_name(name)}*!"
+    from core.bot_identity import get_bot_name
+
+    return f"{get_bot_name()} used *{display_name(name)}*!"
 
 
 def _allowed(channel_id: str, line: str, now: float) -> bool:

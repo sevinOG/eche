@@ -787,6 +787,27 @@ class SettingsWindow(QWidget):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(4, 0, 8, 8)
         layout.setSpacing(12)
+        id_body = QVBoxLayout()
+        id_body.setSpacing(12)
+        id_body.addLayout(self._field_block(
+            "Bot name",
+            "Default: Eche · Eche spellings, pronunciation hint, and Echelon turn off automatically for other names",
+            secret=False, key="bot_name", help_key="bot_name",
+        ))
+        if "bot_name" in self._public_edits:
+            self._public_edits["bot_name"].setPlaceholderText("Eche")
+        id_body.addLayout(self._field_block(
+            "Extra names",
+            "Comma-separated generic wake words (default: bot, robot). Clear to disable.",
+            secret=False, key="bot_extra_names", help_key="bot_extra_names",
+        ))
+        if "bot_extra_names" in self._public_edits:
+            self._public_edits["bot_extra_names"].setPlaceholderText("bot, robot")
+        layout.addWidget(self._card(
+            "Bot identity",
+            "Used in prompts, tool announcements, Whisper STT, and voice wake detection. Applies live on Save.",
+            id_body,
+        ))
         sum_body = QVBoxLayout()
         sum_body.setSpacing(12)
         sum_body.addLayout(self._field_block(
@@ -1917,9 +1938,18 @@ class SettingsWindow(QWidget):
             else:
                 edit.clear()
         for key, edit in self._public_edits.items():
-            if key in ("cloud_model", "openrouter_model"):
+            if key in ("cloud_model", "openrouter_model", "bot_extra_names"):
                 continue
             edit.setText(str(self.data.get(key) or ""))
+        if "bot_extra_names" in self._public_edits:
+            from core.bot_identity import DEFAULT_EXTRA_NAMES, format_extra_names, parse_extra_names
+            raw_extras = str(self.data.get("bot_extra_names") or "").strip()
+            if not raw_extras:
+                self._public_edits["bot_extra_names"].setText(format_extra_names(DEFAULT_EXTRA_NAMES))
+            elif raw_extras.lower() in ("none", "off", "-"):
+                self._public_edits["bot_extra_names"].setText("")
+            else:
+                self._public_edits["bot_extra_names"].setText(format_extra_names(parse_extra_names(raw_extras)))
 
         saved_backend = (self.data.get("provider_backend") or "cloud").strip().lower()
         cloud_m = (self.data.get("cloud_model") or "").strip()
@@ -2209,7 +2239,13 @@ class SettingsWindow(QWidget):
                 "xai_model", "meta_model", "llamacpp_model",
             ):
                 continue
-            payload[key] = edit.text().strip()
+            if key == "bot_extra_names":
+                from core.bot_identity import CLEAR_EXTRA_SENTINEL, format_extra_names, parse_extra_names
+                typed_extras = edit.text().strip()
+                parsed_extras = parse_extra_names(typed_extras)
+                payload[key] = format_extra_names(parsed_extras) if parsed_extras else CLEAR_EXTRA_SENTINEL
+            else:
+                payload[key] = edit.text().strip()
 
         backend = "cloud"
         if hasattr(self, "provider_combo"):
