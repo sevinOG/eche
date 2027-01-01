@@ -111,8 +111,9 @@ class VoiceSession:
         )
         self._segment_tasks: set[asyncio.Task] = set()
         self._in_flight_task: asyncio.Task | None = None
-        # (speaker_id, utterance ts) -> (segment end monotonic, stt ms) for timing logs.
-        self._seg_timing: dict[tuple[int, float], tuple[float, float]] = {}
+        # (speaker_id, utterance ts) -> dict of timing for that segment.
+        self._seg_timing: dict[tuple[int, float], dict[str, float]] = {}
+        self._stt_pending = 0
         self._poller_task: asyncio.Task | None = None
         self._last_flush_ts: float = time.monotonic()
 
@@ -135,6 +136,9 @@ class VoiceSession:
         if not self.active:
             stage_log.bump("segments_dropped_inactive")
             return
+        # Counted from dispatch (not from worker start) so a turn does not start
+        # while an earlier segment is still waiting for speech-to-text.
+        self._stt_pending += 1
         task = asyncio.create_task(
             self._process_segment(segment),
             name=f"eche-voice-seg-{self.guild_id}-{segment.speaker_id}",
@@ -149,9 +153,13 @@ class VoiceSession:
                 if not self.active:
                     break
                 self.receiver.poll_timeouts()
-                decision = self.coordinator.flush_ready()
-                if decision.action == "respond" and decision.utterances:
-                    self._launch_turn(decision.utterances)
+                # Don't start a turn while dispatched speech is still being
+                # transcribed: that speech belongs to this turn, and starting
+                # early answers a stale partial batch and queues the rest.
+                if self._stt_pending <= 0:
+                    decision = self.coordinator.flush_ready()
+                    if decision.action == "respond" and decision.utterances:
+                        self._launch_turn(decision.utterances)
                 now = time.monotonic()
                 if (now - self._last_flush_ts) >= _FLUSH_INTERVAL_S:
                     self._last_flush_ts = now
@@ -162,6 +170,12 @@ class VoiceSession:
             dprint(f"[voice] poll loop error guild={self.guild_id}: {type(exc).__name__}: {exc}")
 
     async def _process_segment(self, segment: SpeechSegment) -> None:
+        try:
+            await self._process_segment_inner(segment)
+        finally:
+            self._stt_pending = max(0, self._stt_pending - 1)
+
+    async def _process_segment_inner(self, segment: SpeechSegment) -> None:
         if not self.active:
             return
         stt_started = time.monotonic()
@@ -188,11 +202,28 @@ class VoiceSession:
             transcript,
         )
         stt_ms = (time.monotonic() - stt_started) * 1000.0
+        seg_ms = float(getattr(transcript, "stt_segment_ms", 0.0) or 0.0)
+        queue_ms = float(getattr(transcript, "stt_queue_ms", 0.0) or 0.0)
+        audio_s = float(getattr(transcript, "audio_s", 0.0) or getattr(segment, "duration_s", 0.0) or 0.0)
+        ended = float(getattr(segment, "ended_ts", 0.0) or 0.0)
+        lag_ms = max(0.0, (time.monotonic() - ended) * 1000.0) if ended else stt_ms
+        stage_log.event(
+            f"stt segment guild={self.guild_id} speaker={segment.speaker_id} "
+            f"stt_segment_ms={int(round(seg_ms))} stt_queue_ms={int(round(queue_ms))} "
+            f"stt_wall_ms={int(round(stt_ms))} lag_ms={int(round(lag_ms))} "
+            f"audio_s={audio_s:.2f} pending={self._stt_pending}"
+        )
+        info = {
+            "ended": ended,
+            "stt_ms": stt_ms,
+            "stt_segment_ms": seg_ms,
+            "stt_queue_ms": queue_ms,
+            "audio_s": audio_s,
+            "lag_ms": lag_ms,
+        }
         for utt in decision.utterances:
             if utt.speaker_id == int(segment.speaker_id):
-                self._seg_timing[(utt.speaker_id, utt.ts)] = (
-                    float(getattr(segment, "ended_ts", 0.0) or 0.0), stt_ms
-                )
+                self._seg_timing[(utt.speaker_id, utt.ts)] = info
         if len(self._seg_timing) > 64:
             for key in list(self._seg_timing)[:-32]:
                 self._seg_timing.pop(key, None)
@@ -251,13 +282,13 @@ class VoiceSession:
             name=f"eche-voice-turn-{self.guild_id}",
         )
 
-    def _turn_timing_base(self, utterances: tuple[Utterance, ...]) -> tuple[float | None, float | None]:
-        """(stt_ms, segment end ts) for the last utterance of the turn, if recorded."""
+    def _turn_timing_base(self, utterances: tuple[Utterance, ...]) -> dict[str, float] | None:
+        """Timing of the last utterance of the turn, if recorded."""
         for utt in reversed(utterances):
             hit = self._seg_timing.get((utt.speaker_id, utt.ts))
             if hit is not None:
-                return hit[1], hit[0]
-        return None, None
+                return hit
+        return None
 
     async def _run_turn(self, utterances: tuple[Utterance, ...], lead_speaker: int) -> None:
         spoke = False
@@ -267,9 +298,18 @@ class VoiceSession:
             "debounce_ms": None,
             "first_token_ms": None,
             "first_audio_ms": None,
+            "stt_segment_ms": None,
+            "stt_queue_ms": None,
+            "audio_s": None,
+            "stt_lag_ms": None,
         }
-        stt_ms, _ended = self._turn_timing_base(utterances)
-        timing["stt_ms"] = stt_ms
+        base = self._turn_timing_base(utterances)
+        if base is not None:
+            timing["stt_ms"] = base["stt_ms"]
+            timing["stt_segment_ms"] = base["stt_segment_ms"]
+            timing["stt_queue_ms"] = base["stt_queue_ms"]
+            timing["audio_s"] = base["audio_s"]
+            timing["stt_lag_ms"] = base["lag_ms"]
         if utterances:
             timing["debounce_ms"] = max(0.0, (t_start - utterances[-1].ts) * 1000.0)
         mode = "stream"
@@ -407,7 +447,11 @@ class VoiceSession:
                 f"debounce_ms={_fmt(timing['debounce_ms'])} first_token_ms={_fmt(timing['first_token_ms'])} "
                 f"first_audio_ms={_fmt(timing['first_audio_ms'])} "
                 f"total_ms={int(round((time.monotonic() - t_start) * 1000.0))} "
-                f"mode={mode} sentences={sentences_spoken}"
+                f"mode={mode} sentences={sentences_spoken} "
+                f"stt_segment_ms={_fmt(timing['stt_segment_ms'])} "
+                f"stt_queue_ms={_fmt(timing['stt_queue_ms'])} "
+                f"stt_lag_ms={_fmt(timing['stt_lag_ms'])} "
+                f"audio_s={('na' if timing['audio_s'] is None else format(timing['audio_s'], '.2f'))}"
             )
             self._in_flight_task = None
             self.coordinator.mark_generation_finished(

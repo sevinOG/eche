@@ -12,6 +12,7 @@ audio for voice messages in the session layer.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import gc
 import io
 import math
@@ -43,6 +44,32 @@ _load_error = ""
 _loading: threading.Thread | None = None
 _backend_native: "STTBackend | None" = None
 _backend_whisper: "STTBackend | None" = None
+_device = ""            # "cuda" or "cpu" for the loaded model
+_compute = ""
+_cuda_failed = False    # CUDA tried and failed this process; stay on CPU
+# One worker: segments are transcribed one at a time, in arrival order.
+# Concurrent Whisper calls on the CPU fight over the same cores and finish
+# later than running them back to back (and can finish out of order).
+_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_executor_lock = threading.Lock()
+
+ALLOWED_MODELS = (
+    "tiny", "tiny.en", "base", "base.en", "small", "small.en",
+    "distil-small.en", "distil-medium.en", "medium", "medium.en",
+    "large-v3", "large-v3-turbo", "turbo", "distil-large-v3",
+)
+
+
+def _executor_get() -> concurrent.futures.ThreadPoolExecutor:
+    global _executor
+    with _executor_lock:
+        if _executor is None:
+            _executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="eche-voice-stt")
+        return _executor
+
+
+def stt_status() -> dict[str, str]:
+    return {"model": _model_name, "device": _device, "compute_type": _compute}
 
 
 @dataclass
@@ -52,6 +79,12 @@ class Transcript:
     no_speech_prob: float
     language: str | None
     duration_s: float
+    # Timing for this one clip: model time only, time spent waiting for the
+    # single STT worker, and the clip length in seconds.
+    stt_segment_ms: float = 0.0
+    stt_queue_ms: float = 0.0
+    audio_s: float = 0.0
+    device: str = ""
 
 
 def reset_for_tests() -> None:
@@ -67,8 +100,92 @@ def _empty(duration_s: float = 0.0, no_speech: float = 1.0) -> Transcript:
 
 
 def _whisper_name() -> str:
-    """Voice STT always uses faster-whisper small, matching Eche's default listen model."""
+    """Voice STT model. Default stays faster-whisper small (already downloaded).
+
+    ECHE_VOICE_STT_MODEL can pick another faster-whisper model, e.g. small.en,
+    distil-small.en, base.en, or large-v3-turbo (worth it on a CUDA GPU).
+    Weights download from Hugging Face on first use into the whisper model folder.
+    """
+    name = (os.environ.get("ECHE_VOICE_STT_MODEL") or "").strip()
+    if name and name in ALLOWED_MODELS:
+        return name
     return "small"
+
+
+def _name_hint() -> dict:
+    """Bias Whisper toward the bot's name so "Eche" is not written as Edgy/Edgey/Itchy.
+
+    ECHE_VOICE_STT_HINT overrides the hint text; set it to "off" to disable.
+    """
+    raw = os.environ.get("ECHE_VOICE_STT_HINT")
+    hint = "Eche (pronounced ecchi)" if raw is None else raw.strip()
+    if not hint or hint.lower() in ("off", "none", "0"):
+        return {}
+    # initial_prompt, not hotwords: in faster-whisper hotwords switch decoding to
+    # the prompt path, which dropped or repeated words in testing.
+    return {"initial_prompt": hint}
+
+
+def _language_for(name: str) -> str | None:
+    """Language hint. Default English: skips Whisper's language-detection pass.
+
+    ECHE_VOICE_STT_LANGUAGE=auto restores detection; any other code forces it.
+    English-only models (*.en) never detect language.
+    """
+    if name.endswith(".en"):
+        return "en"
+    raw = (os.environ.get("ECHE_VOICE_STT_LANGUAGE") or "en").strip().lower()
+    if raw in ("auto", "detect", "none"):
+        return None
+    return raw or "en"
+
+
+def _requested_device() -> str:
+    raw = (os.environ.get("ECHE_VOICE_STT_DEVICE") or "auto").strip().lower()
+    return raw if raw in ("auto", "cpu", "cuda") else "auto"
+
+
+def _cuda_device_count() -> int:
+    try:
+        import ctranslate2
+
+        return int(ctranslate2.get_cuda_device_count())
+    except Exception:
+        return 0
+
+
+def _prepare_cuda_dlls() -> None:
+    """Windows: let CTranslate2 find pip-installed CUDA DLLs (nvidia-* wheels), if any."""
+    if os.name != "nt" or not hasattr(os, "add_dll_directory"):
+        return
+    try:
+        import site
+
+        roots = list(site.getsitepackages())
+    except Exception:
+        return
+    for root in roots:
+        nvidia = os.path.join(root, "nvidia")
+        if not os.path.isdir(nvidia):
+            continue
+        for dirpath, _dirs, files in os.walk(nvidia):
+            if any(f.lower().endswith(".dll") for f in files):
+                try:
+                    os.add_dll_directory(dirpath)
+                except Exception:
+                    pass
+                os.environ["PATH"] = dirpath + os.pathsep + os.environ.get("PATH", "")
+
+
+def _pick_device() -> tuple[str, str]:
+    """(device, compute_type). CUDA only when requested/available and not failed before."""
+    want = _requested_device()
+    if want == "cpu" or _cuda_failed:
+        return "cpu", _compute_type()
+    if want == "cuda" or _cuda_device_count() > 0:
+        compute = (os.environ.get("ECHE_VOICE_STT_COMPUTE") or "int8_float16").strip() or "int8_float16"
+        return "cuda", compute
+    return "cpu", _compute_type()
 
 
 def _whisper_folder() -> str:
@@ -264,30 +381,65 @@ def _is_silent(samples: list[float]) -> bool:
     return peak < 0.008 and _rms(samples) < 0.003
 
 
+def _build_model(name: str, device: str, compute: str):
+    from faster_whisper import WhisperModel
+
+    folder = _whisper_folder()
+    os.makedirs(folder, exist_ok=True)
+    kwargs = dict(
+        device=device,
+        compute_type=compute,
+        cpu_threads=_whisper_threads(),
+        num_workers=1,
+        download_root=folder,
+    )
+    model = WhisperModel(name, **kwargs)
+    if device == "cuda":
+        # Loading can succeed while the CUDA runtime DLLs are missing; the failure
+        # then shows up on the first inference. Probe with a short silent clip.
+        if _np is not None:
+            list(model.transcribe(_np.zeros(WHISPER_RATE // 2, dtype=_np.float32), beam_size=1, language="en")[0])
+    return model
+
+
 def _load_model(name: str) -> None:
-    global _model, _model_name, _load_error
+    global _model, _model_name, _load_error, _device, _compute, _cuda_failed
     try:
         os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
         os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
-        from faster_whisper import WhisperModel
-
-        folder = _whisper_folder()
-        os.makedirs(folder, exist_ok=True)
-        model = WhisperModel(
-            name,
-            device="cpu",
-            compute_type=_compute_type(),
-            cpu_threads=_whisper_threads(),
-            num_workers=1,
-            download_root=folder,
-        )
+        device, compute = _pick_device()
+        model = None
+        if device == "cuda":
+            _prepare_cuda_dlls()
+            try:
+                model = _build_model(name, "cuda", compute)
+            except Exception as exc:
+                _cuda_failed = True
+                model = None
+                _log(f"voice stt: CUDA unavailable ({type(exc).__name__}: {exc}); using CPU")
+                device, compute = "cpu", _compute_type()
+        if model is None:
+            model = _build_model(name, "cpu", compute)
+            device = "cpu"
         with _lock:
             _model, _model_name, _load_error = model, name, ""
+            _device, _compute = device, compute
+        _log(f"voice stt model ready model={name} device={device} compute_type={compute} "
+             f"language={_language_for(name) or 'auto'}")
     except Exception as exc:
         with _lock:
             _load_error = type(exc).__name__
             _model = None
             _model_name = ""
+
+
+def _log(message: str) -> None:
+    try:
+        from voice import stage_log
+
+        stage_log.event(message)
+    except Exception:
+        pass
 
 
 def _get_model(name: str, wait_s: float = LOAD_WAIT_S):
@@ -310,7 +462,8 @@ def _get_model(name: str, wait_s: float = LOAD_WAIT_S):
 
 
 def _unload_model() -> None:
-    global _model, _model_name, _load_error, _loading
+    global _model, _model_name, _load_error, _loading, _device, _compute
+    _device, _compute = "", ""
     with _lock:
         model = _model
         _model = None
@@ -347,7 +500,7 @@ def _confidence_from_logprob(avg_logprob: float) -> float:
     return max(0.0, min(1.0, value))
 
 
-def _transcribe_samples(model, samples: list[float]) -> Transcript:
+def _transcribe_samples(model, samples: list[float], language: str | None = None) -> Transcript:
     if not samples:
         return _empty()
     audio = samples
@@ -359,6 +512,8 @@ def _transcribe_samples(model, samples: list[float]) -> Transcript:
         vad_filter=True,
         condition_on_previous_text=False,
         without_timestamps=False,
+        language=language,
+        **_name_hint(),
     )
     texts: list[str] = []
     confs: list[float] = []
@@ -423,54 +578,85 @@ class STTBackend:
     async def transcribe(
         self, pcm: bytes, sample_rate: int = 48000, channels: int = 2
     ) -> Transcript:
-        raise NotImplementedError("Implemented by Rivet")
+        queued = time.monotonic()
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_executor_get(), self._transcribe_sync, pcm, sample_rate, channels, queued)
 
-    async def unload(self) -> None:
-        raise NotImplementedError("Implemented by Rivet")
-
-
-class WhisperSTTBackend(STTBackend):
-    """Local faster-whisper. Loads on first transcribe that needs it."""
-
-    def __init__(self) -> None:
-        self._loaded = False
-
-    async def transcribe(
-        self, pcm: bytes, sample_rate: int = 48000, channels: int = 2
+    def _transcribe_sync(
+        self, pcm: bytes, sample_rate: int, channels: int, queued: float | None = None
     ) -> Transcript:
-        return await asyncio.to_thread(self._transcribe_sync, pcm, sample_rate, channels)
+        started = time.monotonic()
+        queue_ms = max(0.0, (started - queued) * 1000.0) if queued is not None else 0.0
+        result = self._transcribe_inner(pcm, sample_rate, channels)
+        result.stt_queue_ms = queue_ms
+        result.stt_segment_ms = (time.monotonic() - started) * 1000.0
+        result.device = _device
+        return result
 
-    def _transcribe_sync(self, pcm: bytes, sample_rate: int, channels: int) -> Transcript:
+    def _transcribe_inner(self, pcm: bytes, sample_rate: int, channels: int) -> Transcript:
         try:
             mixed, duration, extras = pcm_to_whisper_audio(pcm or b"", sample_rate, channels)
         except Exception:
             return _empty()
         if duration < MIN_SECONDS or not mixed or _is_silent(mixed):
-            return _empty(duration_s=duration)
+            out = _empty(duration_s=duration)
+            out.audio_s = duration
+            return out
         name = _whisper_name() or "small"
         try:
             model = _get_model(name)
         except Exception:
-            return _empty(duration_s=duration)
+            model = None
         if model is None:
-            return _empty(duration_s=duration)
+            out = _empty(duration_s=duration)
+            out.audio_s = duration
+            return out
         self._loaded = True
+        language = _language_for(name)
         try:
-            parts = [_transcribe_samples(model, mixed)]
+            parts = [_transcribe_samples(model, mixed, language)]
             if extras and not parts[0].text:
                 for channel in extras:
                     if channel and not _is_silent(channel):
-                        parts.append(_transcribe_samples(model, channel))
+                        parts.append(_transcribe_samples(model, channel, language))
             result = _merge_transcripts(parts, duration)
             if not result.duration_s:
                 result.duration_s = duration
+            result.audio_s = duration
             return result
-        except Exception:
-            return _empty(duration_s=duration)
+        except Exception as exc:
+            if _device == "cuda" and _fallback_to_cpu(name, exc):
+                try:
+                    model = _get_model(name)
+                    if model is not None:
+                        parts = [_transcribe_samples(model, mixed, language)]
+                        result = _merge_transcripts(parts, duration)
+                        result.audio_s = duration
+                        return result
+                except Exception:
+                    pass
+            out = _empty(duration_s=duration)
+            out.audio_s = duration
+            return out
+
+
+
+class WhisperSTTBackend(STTBackend):
+    def __init__(self) -> None:
+        self._loaded = False
 
     async def unload(self) -> None:
         await asyncio.to_thread(_unload_model)
         self._loaded = False
+
+
+def _fallback_to_cpu(name: str, exc: Exception) -> bool:
+    """A CUDA model failed mid-run (e.g. out of memory): drop it and reload on CPU."""
+    global _cuda_failed
+    _cuda_failed = True
+    _log(f"voice stt: CUDA inference failed ({type(exc).__name__}: {exc}); reloading on CPU")
+    _unload_model()
+    return True
 
 
 class NativeSTTBackend(WhisperSTTBackend):
