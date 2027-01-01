@@ -144,6 +144,9 @@ def addressed_clause(text: str) -> str:
             rest = _ADDRESS_WAKE.sub(" ", parts[i])
             if not re.search(r"\w", rest) and i + 1 < len(parts) and not _ADDRESS_WAKE.search(parts[i + 1]):
                 return parts[i] + " " + parts[i + 1]
+            trailing = _trailing_nickname_clause(parts[i])
+            if trailing is not None:
+                return trailing
             return _from_last_wake(parts[i])
     whole = " ".join(parts)
     # No sentence break before the name ("lights or something Ecchi Play!"):
@@ -154,6 +157,28 @@ def addressed_clause(text: str) -> str:
     if last is not None and last.start() > 0:
         return whole[last.start():]
     return whole
+
+
+def _trailing_nickname_clause(clause: str) -> str | None:
+    """Move a final nickname to the front: "skip it, bot" -> "bot, skip it"."""
+    from voice.turns import _is_nickname_wake
+
+    spans = _ADDRESS_WAKE.spans(clause)
+    if not spans:
+        return None
+    start, end = spans[-1]
+    name = clause[start:end]
+    if not _is_nickname_wake(name.lower()) or re.search(r"\w", clause[end:]):
+        return None
+    before = clause[:start].strip()
+    chunks = [c.strip() for c in before.split(",") if re.search(r"\w", c)]
+    if not chunks:
+        return None
+    index = len(chunks) - 1
+    command = chunks[index]
+    if command.lower() == "please" and index > 0:
+        command = chunks[index - 1] + ", " + command
+    return f"{name}, {command}"
 
 
 def _from_last_wake(clause: str) -> str:
@@ -481,7 +506,11 @@ def named_clauses_text(utterances) -> str:
     while i < len(clauses):
         sid, clause = clauses[i]
         if is_addressed_to_bot(clause):
-            piece = _from_last_wake(clause) if _ADDRESS_WAKE.search(clause) else clause
+            trailing = _trailing_nickname_clause(clause)
+            if trailing is not None:
+                piece = trailing
+            else:
+                piece = _from_last_wake(clause) if _ADDRESS_WAKE.search(clause) else clause
             rest = _ADDRESS_WAKE.sub(" ", piece)
             if (
                 not re.search(r"\w", rest)
