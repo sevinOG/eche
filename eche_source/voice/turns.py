@@ -347,6 +347,33 @@ def _is_sentence_boundary_address(tokens: list[str], i: int) -> bool:
     return False
 
 
+# Whisper sometimes transcribes "Ecchi" as "Actually" while music is playing.
+# Only a leading "Actually" immediately followed by a command or a question
+# directed at the bot counts; ordinary conversational uses do not.
+_ACTUALLY_REQUESTS = (
+    r"play|skip|next|pause|resume|stop\s+the\s+music|queue|search|look\s+up|google|"
+    r"check|kick|ban|mute|timeout|show|draw|make|"
+    r"can\s+you|could\s+you|will\s+you|would\s+you|are\s+you|do\s+you|did\s+you|"
+    r"why\s+are\s+you|what\s+can\s+you|what\s+tools|tell\s+me|say|"
+    r"what(?:['\u2019]s|\s+is)"
+)
+_LEADING_ACTUALLY_RE = re.compile(
+    r"(?:\A|(?<=[.!?;:,\u2026\u2013\u2014\r\n]))"
+    r"\s*[\"\u201c\u2018'(]*\s*"
+    r"(?P<name>actually)"
+    r"(?:\s*,\s*|\s+)"
+    r"(?:" + _ACTUALLY_REQUESTS + r")(?![\w'\u2019-])",
+    re.I,
+)
+
+
+def leading_actually_spans(text: str) -> list[tuple[int, int]]:
+    """Spans of leading "Actually" words that stand in for Eche's name."""
+    if not text or "actually" not in text.lower():
+        return []
+    return [m.span("name") for m in _LEADING_ACTUALLY_RE.finditer(text)]
+
+
 def is_addressed_to_bot(
     text: str, aliases: tuple[str, ...] = DEFAULT_ALIASES
 ) -> bool:
@@ -359,6 +386,8 @@ def is_addressed_to_bot(
     clean = normalize_text(text).lower()
     if not clean:
         return False
+    if leading_actually_spans(text or ""):
+        return True
     plain_aliases = {a.strip().lower() for a in aliases if a and a.strip()}
     plain_aliases -= ADDRESS_ONLY_ALIASES
     for alias in plain_aliases:
