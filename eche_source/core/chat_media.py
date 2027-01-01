@@ -89,6 +89,11 @@ def is_animated(data: bytes, mime: str) -> bool:
         return data[:6] in (b"GIF87a", b"GIF89a") and data.count(b"\x21\xf9\x04") > 1
     if "webp" in kind:
         return b"ANIM" in data[:128] or b"ANMF" in data
+    if "png" in kind and data[:8] == b"\x89PNG\r\n\x1a\n":
+        # APNG: an acTL chunk before the first IDAT.
+        idat = data.find(b"IDAT")
+        actl = data.find(b"acTL")
+        return actl != -1 and (idat == -1 or actl < idat)
     return False
 
 
@@ -145,7 +150,10 @@ def shrink(data: bytes, mime: str, edge: int = IMAGE_EDGE) -> tuple[bytes, str]:
         with Image.open(io.BytesIO(data)) as opened:
             opened.seek(0)
             w, h = opened.size
-            if max(w, h) <= edge and len(data) <= 1_200_000:
+            fmt = (opened.format or "").upper()
+            apng = fmt == "PNG" and bool(getattr(opened, "is_animated", False))
+            # GIF/WebP/APNG stills are re-encoded as JPEG (see message_media._shrink_image).
+            if fmt in ("JPEG", "PNG") and not apng and max(w, h) <= edge and len(data) <= 1_200_000:
                 return data, mime
             img = opened.convert("RGB")
             if max(w, h) > edge:
@@ -175,6 +183,75 @@ def _label(index: int, total: int, animated: bool) -> str:
     return f"{index / _EXTRACT_FPS:.1f}s"
 
 
+SHEET_TILE_EDGE = 384
+
+
+def pil_animation_frames(data: bytes) -> list[bytes]:
+    """Every frame of an animated GIF / WebP / APNG as JPEG bytes (Pillow). Empty on failure."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return []
+    out: list[bytes] = []
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            n = int(getattr(im, "n_frames", 1) or 1)
+            for i in range(min(n, 600)):
+                im.seek(i)
+                frame = im.convert("RGB")
+                buf = io.BytesIO()
+                frame.save(buf, format="JPEG", quality=88)
+                out.append(buf.getvalue())
+    except Exception:
+        return out
+    return out
+
+
+def contact_sheets(picked: list[tuple[int, bytes]], total: int, animated: bool) -> list[bytes]:
+    """Pack picked frames (index, jpeg) into 2x2 contact sheets, labelled in order.
+
+    Six separate 768 px frames cost about 2000 vision tokens and, with the tool
+    schemas, overflowed the 4096-token chat context; the server then rejected
+    the prompt and the pictures were dropped (live 2026-12-31 20:24 ET). Two
+    sheets cost about half of that. Empty list if Pillow can't tile them.
+    """
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return []
+    sheets: list[bytes] = []
+    try:
+        for start in range(0, len(picked), 4):
+            chunk = picked[start : start + 4]
+            tiles = []
+            for idx, blob in chunk:
+                with Image.open(io.BytesIO(blob)) as im:
+                    rgb = im.convert("RGB")
+                    rgb.thumbnail((SHEET_TILE_EDGE, SHEET_TILE_EDGE))
+                    tiles.append((idx, rgb))
+            cols = 2 if len(tiles) > 1 else 1
+            rows = (len(tiles) + cols - 1) // cols
+            cw = max(t.width for _i, t in tiles)
+            ch = max(t.height for _i, t in tiles)
+            canvas = Image.new("RGB", (cols * cw, rows * ch), (0, 0, 0))
+            draw = ImageDraw.Draw(canvas)
+            for n, (idx, tile) in enumerate(tiles):
+                r, c = divmod(n, cols)
+                x = c * cw + (cw - tile.width) // 2
+                y = r * ch + (ch - tile.height) // 2
+                canvas.paste(tile, (x, y))
+                label = f"{start + n + 1}: {_label(idx, total, animated)}"
+                tx, ty = c * cw + 4, r * ch + 4
+                draw.rectangle((tx - 2, ty - 1, tx + 6 * len(label) + 4, ty + 12), fill=(0, 0, 0))
+                draw.text((tx, ty), label, fill=(255, 255, 255))
+            buf = io.BytesIO()
+            canvas.save(buf, format="JPEG", quality=85)
+            sheets.append(buf.getvalue())
+    except Exception:
+        return []
+    return sheets
+
+
 async def video_frames(data: bytes, mime: str) -> tuple[list[dict], str]:
     """(raw frames [{data, mime, sha256}], timestamp note). Empty on failure."""
     sha = sha256_hex(data)
@@ -183,23 +260,49 @@ async def video_frames(data: bytes, mime: str) -> tuple[list[dict], str]:
         return cached[0], cached[1]
     from core.reply_images import chat_video_frames
 
-    try:
-        frames = await asyncio.to_thread(chat_video_frames, data, mime or "video/mp4")
-    except Exception:
-        frames = []
+    kind_l = (mime or "").lower()
+    animated_image = (not is_video_mime(mime)) and (
+        "gif" in kind_l or "webp" in kind_l or "png" in kind_l
+        or data[:6] in (b"GIF87a", b"GIF89a")
+    )
+    frames = []
+    if animated_image:
+        # Pillow reads every frame of GIF, animated WebP and APNG; this
+        # ffmpeg build can't decode animated WebP, and APNG has no duration.
+        try:
+            frames = await asyncio.to_thread(pil_animation_frames, data)
+        except Exception:
+            frames = []
+    if not frames:
+        try:
+            frames = await asyncio.to_thread(chat_video_frames, data, mime or "video/mp4")
+        except Exception:
+            frames = []
     if not frames:
         return [], ""
     animated = not is_video_mime(mime)
     if not animated:
         frames = frames[: MAX_VIDEO_SECONDS * _EXTRACT_FPS + 1]
     picks = pick_frames(len(frames))
-    out = []
+    picked = []
     for i in picks:
         blob, fmime = shrink(frames[i], "image/jpeg", FRAME_EDGE)
-        out.append({"data": blob, "mime": fmime, "sha256": sha256_hex(blob)})
+        picked.append((i, blob, fmime))
     stamps = ", ".join(_label(i, len(frames), animated) for i in picks)
     kind = "GIF" if animated else "video"
     note = f"{kind} frames in order (no audio), at {stamps}."
+    out = []
+    sheets = contact_sheets([(i, blob) for i, blob, _m in picked], len(frames), animated) if animated and len(picked) > 2 else []
+    if sheets:
+        for blob in sheets:
+            out.append({"data": blob, "mime": "image/jpeg", "sha256": sha256_hex(blob)})
+        note += (
+            f" They are packed into {len(sheets)} contact sheet(s), each a grid read "
+            "left-to-right, top-to-bottom, with each frame's place written on it."
+        )
+    else:
+        for _i, blob, fmime in picked:
+            out.append({"data": blob, "mime": fmime, "sha256": sha256_hex(blob)})
     _remember(_frames_by_sha, sha, (out, note))
     return out, note
 

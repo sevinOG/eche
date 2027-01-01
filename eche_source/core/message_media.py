@@ -191,6 +191,13 @@ def _rgb_image(opened):
     return opened.convert("RGB")
 
 
+def _is_apng(opened) -> bool:
+    try:
+        return (opened.format or "").upper() == "PNG" and bool(getattr(opened, "is_animated", False))
+    except Exception:
+        return False
+
+
 def _shrink_image(data: bytes, mime: str, longest_edge: int) -> tuple[bytes, str]:
     """Scale one picture so its longest side is at most `longest_edge` pixels."""
     if _PILImage is None or not data:
@@ -201,7 +208,11 @@ def _shrink_image(data: bytes, mime: str, longest_edge: int) -> tuple[bytes, str
             width, height = opened.size
             if width < 1 or height < 1:
                 return data, mime
-            if max(width, height) <= longest_edge and len(data) <= _MAX_IMAGE_BYTES:
+            # A GIF (still or the first frame of an animated one), WebP or APNG
+            # is always re-encoded as JPEG: the vision backends are fed JPEG/PNG,
+            # and a small GIF used to go through unchanged as image/gif.
+            keep_format = (opened.format or "").upper() in ("JPEG", "PNG") and not _is_apng(opened)
+            if keep_format and max(width, height) <= longest_edge and len(data) <= _MAX_IMAGE_BYTES:
                 return data, mime
             image = _rgb_image(opened)
             if max(width, height) > longest_edge:

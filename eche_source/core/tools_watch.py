@@ -280,8 +280,82 @@ def frame_at(ffmpeg: str, path: str, t: float) -> bytes:
     return data if data.startswith(b"\xff\xd8") else b""
 
 
+def animation_kind(data: bytes) -> str:
+    """'gif', 'webp' or 'apng' when the bytes are an animated image, else ''."""
+    data = bytes(data or b"")
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif" if data.count(b"\x21\xf9\x04") > 1 else ""
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp" if (b"ANIM" in data[:128] or b"ANMF" in data) else ""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        idat, actl = data.find(b"IDAT"), data.find(b"acTL")
+        return "apng" if actl != -1 and (idat == -1 or actl < idat) else ""
+    return ""
+
+
+def image_kind(data: bytes) -> str:
+    """'gif', 'webp' or 'png' for any GIF/WebP/PNG bytes (still or animated), else ''."""
+    data = bytes(data or b"")
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    return ""
+
+
+def is_gif_like(item) -> bool:
+    """A GIF / WebP / APNG attachment, which watch_video reads frame by frame."""
+    from core.message_media import _content_type, _filename
+
+    name = (_filename(item) or "").lower().split("?")[0]
+    kind = (_content_type(item) or "").lower()
+    if _is_video_attachment(item) or _is_audio_attachment(item):
+        return False
+    return kind in ("image/gif", "image/webp", "image/apng") or name.endswith((".gif", ".webp", ".apng"))
+
+
+def sample_animation_frames(data: bytes) -> tuple[list[tuple[float, bytes]], float, bool]:
+    """Frames of an animated GIF / WebP / APNG via Pillow (ffmpeg here can't read animated WebP).
+
+    Same adaptive count as video (scales with the clip's length), picked evenly."""
+    from PIL import Image
+
+    frames_all: list[tuple[float, bytes]] = []
+    clock = 0.0
+    with Image.open(io.BytesIO(bytes(data))) as im:
+        n = int(getattr(im, "n_frames", 1) or 1)
+        for i in range(min(n, 2000)):
+            im.seek(i)
+            rgb = im.convert("RGB")
+            rgb.thumbnail((FRAME_EDGE, FRAME_EDGE))
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=85)
+            frames_all.append((round(clock, 2), buf.getvalue()))
+            clock += float(im.info.get("duration") or 100) / 1000.0
+    if not frames_all:
+        raise ValueError(NO_FRAMES)
+    duration = max(clock, 0.01)
+    want = min(len(frames_all), target_frame_count(duration))
+    if want >= len(frames_all):
+        picks = list(range(len(frames_all)))
+    elif want <= 1:
+        picks = [0]
+    else:
+        picks = sorted({round(k * (len(frames_all) - 1) / (want - 1)) for k in range(want)})
+    return [frames_all[i] for i in picks], duration, False
+
+
 def sample_frames(video: bytes, mime: str = "video/mp4") -> tuple[list[tuple[float, bytes]], float, bool]:
     """([(seconds, jpeg)], duration, has_audio). Raises ValueError with a user line."""
+    if animation_kind(video) or image_kind(video):
+        try:
+            return sample_animation_frames(video)
+        except ValueError:
+            raise
+        except Exception:
+            pass
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise ValueError(NO_FFMPEG)
@@ -384,6 +458,8 @@ def _video_refs(message) -> list[tuple[str, object]]:
                 refs.append(("attachment", item))
             elif _is_audio_attachment(item):
                 refs.append(("audio", item))
+            elif is_gif_like(item):
+                refs.append(("gif", item))
         for embed in list(getattr(source, "embeds", None) or []):
             url, is_video = _embed_media(embed)
             if not is_video and str(getattr(embed, "type", "") or "") == "gifv":
@@ -392,7 +468,7 @@ def _video_refs(message) -> list[tuple[str, object]]:
                 is_video = bool(url)
             if url and is_video:
                 refs.append(("embed", url))
-    return refs
+    return [r for r in refs if r[0] != "gif"] + [r for r in refs if r[0] == "gif"]
 
 
 def _other_files(message) -> int:
@@ -516,7 +592,7 @@ async def _download(kind: str, ref) -> tuple[bytes, str, str]:
     """(data, mime, reason). reason: "", "too_large" or "download"."""
     from core.chat_media import MAX_VIDEO_DOWNLOAD, fetch
 
-    if kind in ("attachment", "audio"):
+    if kind in ("attachment", "audio", "gif"):
         size = int(getattr(ref, "size", 0) or 0)
         if size > MAX_VIDEO_DOWNLOAD:
             return b"", "", "too_large"
@@ -532,6 +608,12 @@ async def _download(kind: str, ref) -> tuple[bytes, str, str]:
             if not mime.startswith("audio/"):
                 name = (_filename(ref) or "").lower().split("?")[0]
                 mime = next((m for suf, m in _AUDIO_MIME_BY_SUFFIX.items() if name.endswith(suf)), "audio/mpeg")
+            return data, mime, ""
+        if kind == "gif":
+            # Keep the real type; sample_frames sniffs the bytes anyway.
+            name = (_filename(ref) or "").lower()
+            if not mime.startswith("image/"):
+                mime = "image/gif" if name.endswith(".gif") else "image/webp" if name.endswith(".webp") else "image/png"
             return data, mime, ""
         if not mime.startswith("video/"):
             name = (_filename(ref) or "").lower()
