@@ -30,6 +30,56 @@ class VoiceStream:
         self.model_mode = "main"
         self.model_name = ""
         self.fast_fallback_reason = ""
+        # Tool calls seen in the stream (only when tools were offered).
+        self.tool_calls: list[dict] = []
+        self._tool_acc: dict[int, dict] = {}
+        self.tools_offered = False
+
+    def add_tool_deltas(self, obj) -> None:
+        """Collect streamed tool_calls fragments (OpenAI delta or Ollama message)."""
+        if not self.tools_offered or not isinstance(obj, dict):
+            return
+        try:
+            choices = obj.get("choices") or []
+            calls = None
+            if choices and isinstance(choices[0], dict):
+                calls = (choices[0].get("delta") or {}).get("tool_calls")
+                if calls is None:
+                    calls = (choices[0].get("message") or {}).get("tool_calls")
+            if calls is None:
+                calls = (obj.get("message") or {}).get("tool_calls")
+            for pos, tc in enumerate(calls or []):
+                if not isinstance(tc, dict):
+                    continue
+                idx = tc.get("index", pos)
+                slot = self._tool_acc.setdefault(int(idx), {"name": "", "arguments": ""})
+                fn = tc.get("function") or {}
+                if isinstance(fn, dict):
+                    if fn.get("name"):
+                        if not slot["name"]:
+                            slot["name"] = str(fn["name"])
+                    args = fn.get("arguments")
+                    if isinstance(args, dict):
+                        slot["arguments_obj"] = args
+                    elif isinstance(args, str):
+                        slot["arguments"] += args
+        except Exception:
+            return
+
+    def finish_tool_calls(self) -> None:
+        out = []
+        for idx in sorted(self._tool_acc):
+            slot = self._tool_acc[idx]
+            if not slot.get("name"):
+                continue
+            args = slot.get("arguments_obj")
+            if args is None:
+                try:
+                    args = json.loads(slot.get("arguments") or "{}")
+                except Exception:
+                    args = {}
+            out.append({"name": slot["name"], "arguments": args if isinstance(args, dict) else {}})
+        self.tool_calls = out
 
     def _fail(self, reason: str) -> None:
         if not self.emitted:
@@ -37,7 +87,7 @@ class VoiceStream:
         self.reason = reason
 
 
-def _prepare(prompt, user_id, max_completion_tokens, extra_system):
+def _prepare(prompt, user_id, max_completion_tokens, extra_system, tools=None, images=None):
     """Mirror call_groq_turn's budget and message building. Returns (messages, budget, backend, model)."""
     from core import client as c
 
@@ -62,12 +112,12 @@ def _prepare(prompt, user_id, max_completion_tokens, extra_system):
     messages = c.chat_messages(
         prompt,
         memory_block="",
-        tools=None,
+        tools=tools or None,
         extra_system=extra_system,
         include_tool_note=True,
         concise=True,
         job=None,
-        images=None,
+        images=images or None,
         reply_tokens=max_completion_tokens,
     )
     return messages, max_completion_tokens, visible_tokens, backend, model
@@ -133,6 +183,7 @@ async def _stream_http(url: str, body: dict, headers: dict, native: bool, stream
                         stream._fail("provider_error")
                         return
                     text = _native_delta(obj)
+                    stream.add_tool_deltas(obj)
                 else:
                     if line.startswith("data:"):
                         line = line[5:].strip()
@@ -148,6 +199,7 @@ async def _stream_http(url: str, body: dict, headers: dict, native: bool, stream
                         stream._fail("provider_error")
                         return
                     text = _delta_from_openai_obj(obj)
+                    stream.add_tool_deltas(obj)
                 if text:
                     stream.emitted = True
                     yield text
@@ -188,6 +240,8 @@ async def _stream_groq(messages, model, budget, stream: VoiceStream):
         kwargs["reasoning_effort"] = effort
     if parsed:
         kwargs["reasoning_format"] = parsed
+    if stream.tools_offered and getattr(stream, "_tools", None):
+        kwargs["tools"] = stream._tools
     client = AsyncGroq(api_key=key)
     try:
         completion = await client.chat.completions.create(**kwargs)
@@ -207,14 +261,22 @@ async def _stream_groq(messages, model, budget, stream: VoiceStream):
             delta = chunk.choices[0].delta.content if chunk.choices else None
         except Exception:
             delta = None
+        if stream.tools_offered:
+            try:
+                stream.add_tool_deltas(chunk.model_dump())
+            except Exception:
+                pass
         if delta:
             stream.emitted = True
             yield delta
 
 
-def _llamacpp_stream_sync(payload: dict, timeout: float, loop, queue: asyncio.Queue, target) -> None:
+def _llamacpp_stream_sync(payload: dict, timeout: float, loop, queue: asyncio.Queue, target, stream=None) -> None:
     """Worker thread: POST stream=true to a llama-server and push deltas to queue."""
     from core.providers import llamacpp as lc
+
+    if stream is None:
+        stream = VoiceStream()
 
     def put(item):
         loop.call_soon_threadsafe(queue.put_nowait, item)
@@ -240,6 +302,8 @@ def _llamacpp_stream_sync(payload: dict, timeout: float, loop, queue: asyncio.Qu
             except Exception:
                 continue
             text = _delta_from_openai_obj(obj)
+            if stream.tools_offered:
+                put(("tool", obj))
             if text:
                 put(("delta", text))
     except Exception as exc:
@@ -277,9 +341,9 @@ async def _stream_llamacpp(payload: dict, stream: VoiceStream):
         return
     if target is not None:
         worker = asyncio.ensure_future(
-            asyncio.to_thread(_llamacpp_stream_sync, payload, STREAM_TIMEOUT_S, loop, queue, target)
+            asyncio.to_thread(_llamacpp_stream_sync, payload, STREAM_TIMEOUT_S, loop, queue, target, stream)
         )
-        async for item in _drain(queue):
+        async for item in _drain(queue, stream=stream):
             yield item
         await worker
         return
@@ -358,7 +422,7 @@ async def _stream_llamacpp(payload: dict, stream: VoiceStream):
         }
         await asyncio.to_thread(
             _llamacpp_stream_sync, payload, STREAM_TIMEOUT_S, loop, queue,
-            (url, headers, loopback_session(), alias, ()),
+            (url, headers, loopback_session(), alias, ()), stream,
         )
         return {}
 
@@ -377,14 +441,14 @@ async def _stream_llamacpp(payload: dict, stream: VoiceStream):
 
     job_task = asyncio.ensure_future(_voice_stream_job())
     fails: list[str] = []
-    async for item in _drain(queue, fails):
+    async for item in _drain(queue, fails, stream=stream):
         yield item
     await job_task
     if fails and not stream.emitted:
         stream._fail(fails[0])
 
 
-async def _drain(queue: asyncio.Queue, fails: list[str] | None = None):
+async def _drain(queue: asyncio.Queue, fails: list[str] | None = None, stream: VoiceStream | None = None):
     while True:
         kind, value = await queue.get()
         if kind == "done":
@@ -392,6 +456,10 @@ async def _drain(queue: asyncio.Queue, fails: list[str] | None = None):
         if kind == "fail":
             if fails is not None:
                 fails.append(str(value))
+            continue
+        if kind == "tool":
+            if stream is not None:
+                stream.add_tool_deltas(value)
             continue
         yield value
 
@@ -474,7 +542,7 @@ async def _try_stream_fast(messages: list[dict], max_tokens: int, stream: VoiceS
     fails: list[str] = []
     emitted_local = False
     try:
-        async for item in _drain(queue, fails):
+        async for item in _drain(queue, fails, stream=stream):
             emitted_local = True
             stream.emitted = True
             stream.model_mode = "fast"
@@ -501,15 +569,21 @@ async def stream_voice_reply(
     extra_system: str | None = None,
     state: VoiceStream | None = None,
     voice_model: str = "main",
+    tools: list | None = None,
+    images: list | None = None,
 ) -> AsyncIterator[str]:
-    """Yield reply text deltas from the dedicated fast voice model or the main backend."""
+    """Yield reply text deltas from the dedicated fast voice model or the main backend.
+
+    `tools` is only passed on a gated voice turn (voice.voice_tools). With no
+    tools and no images the request is built exactly as before.
+    """
     stream = state if state is not None else VoiceStream()
     from core import client as c
     from core.safety import MinorsBlocked
 
     try:
         messages, budget, visible, backend, model = _prepare(
-            prompt, user_id, max_completion_tokens, extra_system
+            prompt, user_id, max_completion_tokens, extra_system, tools=tools, images=images
         )
     except MinorsBlocked:
         stream._fail("blocked")
@@ -518,7 +592,28 @@ async def stream_voice_reply(
         stream._fail(f"prepare_{type(exc).__name__}")
         return
 
-    if str(voice_model or "").strip().lower() == "fast":
+    if tools:
+        stream.tools_offered = True
+        stream._tools = list(tools)
+    try:
+        async for d in _stream_body(
+            prompt, messages, budget, visible, backend, model, stream, voice_model, tools, images
+        ):
+            yield d
+    finally:
+        if stream.tools_offered:
+            stream.finish_tool_calls()
+
+
+async def _stream_body(prompt, messages, budget, visible, backend, model, stream, voice_model, tools, images):
+    from core import client as c
+
+    if images:
+        # The streaming transports do not carry pictures; the caller uses the
+        # non-streaming generate_voice_reply, which does.
+        stream._fail("media")
+        return
+    if str(voice_model or "").strip().lower() == "fast" and not tools:
         fast_messages = await c._outgoing_messages_async(messages)
         async for d in _try_stream_fast(fast_messages, visible, stream):
             yield d
@@ -532,7 +627,7 @@ async def stream_voice_reply(
         async for d in _dispatch(prompt, messages, budget, backend, model, stream):
             yield d
     finally:
-        if not stream.emitted and not stream.fallback:
+        if not stream.emitted and not stream.fallback and not (stream.tools_offered and stream._tool_acc):
             stream.fallback = True
             stream.reason = stream.reason or "no_tokens"
 
@@ -557,6 +652,8 @@ async def _dispatch(prompt, messages, budget, backend, model, stream):
         except MinorsBlocked:
             stream._fail("blocked")
             return
+        if stream.tools_offered and getattr(stream, "_tools", None):
+            payload["tools"] = list(stream._tools)
         if backend == "llamacpp" and not c._reasoning_for(payload) and c._thinks_anyway(model):
             c._think_in_tags(payload)
         if backend == "llamacpp":
