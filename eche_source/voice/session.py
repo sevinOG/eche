@@ -24,12 +24,13 @@ from voice.voices import default_voice_id
 
 _VOICE_SYSTEM_HINT = (
     "You are speaking live in a Discord voice channel. "
-    "Reply in 1 to 3 short, natural spoken sentences. "
+    "Reply in 1 or 2 short, natural spoken sentences, unless the speaker asks for detail. "
+    "Start with a short sentence. "
     "Do not use markdown, bullet points, code blocks, links, or emojis. "
     "Keep it conversational and concise."
 )
 
-_POLL_INTERVAL_S = 0.10
+_POLL_INTERVAL_S = 0.05
 _FLUSH_INTERVAL_S = 15.0
 _VOICE_MAX_TOKENS = 160
 _SETTINGS_SAVE_TIMEOUT_S = 20.0
@@ -110,6 +111,8 @@ class VoiceSession:
         )
         self._segment_tasks: set[asyncio.Task] = set()
         self._in_flight_task: asyncio.Task | None = None
+        # (speaker_id, utterance ts) -> (segment end monotonic, stt ms) for timing logs.
+        self._seg_timing: dict[tuple[int, float], tuple[float, float]] = {}
         self._poller_task: asyncio.Task | None = None
         self._last_flush_ts: float = time.monotonic()
 
@@ -161,6 +164,7 @@ class VoiceSession:
     async def _process_segment(self, segment: SpeechSegment) -> None:
         if not self.active:
             return
+        stt_started = time.monotonic()
         try:
             stt = self.manager.ensure_stt(self.caps)
             transcript = await stt.transcribe(
@@ -183,6 +187,15 @@ class VoiceSession:
             segment.speaker_name,
             transcript,
         )
+        stt_ms = (time.monotonic() - stt_started) * 1000.0
+        for utt in decision.utterances:
+            if utt.speaker_id == int(segment.speaker_id):
+                self._seg_timing[(utt.speaker_id, utt.ts)] = (
+                    float(getattr(segment, "ended_ts", 0.0) or 0.0), stt_ms
+                )
+        if len(self._seg_timing) > 64:
+            for key in list(self._seg_timing)[:-32]:
+                self._seg_timing.pop(key, None)
         stage_log.bump("stt_segments")
         stage_log.decision(
             self.guild_id,
@@ -238,31 +251,142 @@ class VoiceSession:
             name=f"eche-voice-turn-{self.guild_id}",
         )
 
+    def _turn_timing_base(self, utterances: tuple[Utterance, ...]) -> tuple[float | None, float | None]:
+        """(stt_ms, segment end ts) for the last utterance of the turn, if recorded."""
+        for utt in reversed(utterances):
+            hit = self._seg_timing.get((utt.speaker_id, utt.ts))
+            if hit is not None:
+                return hit[1], hit[0]
+        return None, None
+
     async def _run_turn(self, utterances: tuple[Utterance, ...], lead_speaker: int) -> None:
         spoke = False
+        t_start = time.monotonic()
+        timing: dict[str, float | None] = {
+            "stt_ms": None,
+            "debounce_ms": None,
+            "first_token_ms": None,
+            "first_audio_ms": None,
+        }
+        stt_ms, _ended = self._turn_timing_base(utterances)
+        timing["stt_ms"] = stt_ms
+        if utterances:
+            timing["debounce_ms"] = max(0.0, (t_start - utterances[-1].ts) * 1000.0)
+        mode = "stream"
+        sentences_spoken = 0
+        spoken_parts: list[str] = []
+        play_futs: list = []
+        pcm_total = 0
+        before_stats = self.mixer.playback_stats() if self.mixer is not None else None
         try:
-            reply_text = await self.manager.generate_voice_reply(
-                self.guild_id,
-                utterances,
-                caps=self.caps,
-            )
-            reply_text = " ".join((reply_text or "").strip().split())
-            if not reply_text or not self.active:
-                stage_log.event(f"turn produced no reply guild={self.guild_id} active={self.active}")
-                return
-            stage_log.event(f"turn reply generated guild={self.guild_id} chars={len(reply_text)}")
-
             voice_id = self.settings.voice_id or self.manager.resolve_default_voice_id()
-            tts = self.manager.ensure_tts(self.caps)
-            pcm = await tts.synthesize(reply_text, voice_id)
-            if not pcm or not self.active:
-                return
+            tts = None
 
-            stage_log.event(f"tts synthesized guild={self.guild_id} pcm_bytes={len(pcm)}")
-            stats = await self._play_pcm(pcm)
-            spoke = True
+            async def speak(sentence: str) -> None:
+                nonlocal tts, pcm_total, sentences_spoken, spoke
+                sentence = " ".join((sentence or "").split())
+                if not sentence or not self.active:
+                    return
+                if tts is None:
+                    tts = self.manager.ensure_tts(self.caps)
+                pcm = await tts.synthesize(sentence, voice_id)
+                if not pcm or not self.active:
+                    return
+                if self.mixer is None:
+                    # No mixer: play sentences one after another on the voice client.
+                    if timing["first_audio_ms"] is None:
+                        timing["first_audio_ms"] = (time.monotonic() - t_start) * 1000.0
+                    await self._play_pcm(pcm)
+                    pcm_total += len(pcm)
+                    sentences_spoken += 1
+                    spoken_parts.append(sentence)
+                    spoke = True
+                    return
+                fut = self._queue_pcm(pcm)
+                if timing["first_audio_ms"] is None:
+                    timing["first_audio_ms"] = (time.monotonic() - t_start) * 1000.0
+                    stage_log.event(
+                        f"tts first sentence queued guild={self.guild_id} chars={len(sentence)} pcm_bytes={len(pcm)}"
+                    )
+                pcm_total += len(pcm)
+                sentences_spoken += 1
+                spoken_parts.append(sentence)
+                spoke = True
+                if fut is not None:
+                    play_futs.append(fut)
+
+            from voice.sentences import SentenceSplitter, VisibleText
+
+            splitter = SentenceSplitter()
+            visible = VisibleText()
+            streamed_any = False
+            gen = self.manager.stream_voice_reply(self.guild_id, utterances, caps=self.caps)
+            state = gen[0]
+            try:
+                async for delta in gen[1]:
+                    if not streamed_any:
+                        streamed_any = True
+                        timing["first_token_ms"] = (time.monotonic() - t_start) * 1000.0
+                    new_text = visible.feed(delta)
+                    if visible.native:
+                        continue
+                    for sentence in splitter.feed(new_text):
+                        await speak(sentence)
+            finally:
+                aclose = getattr(gen[1], "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
+
+            if state.fallback and not streamed_any:
+                mode = "fallback"
+                reply_text = await self.manager.generate_voice_reply(
+                    self.guild_id, utterances, caps=self.caps
+                )
+                timing["first_token_ms"] = (time.monotonic() - t_start) * 1000.0
+                reply_text = " ".join((reply_text or "").strip().split())
+                stage_log.event(
+                    f"turn reply generated guild={self.guild_id} chars={len(reply_text)} "
+                    f"stream=fallback reason={state.reason or 'none'}"
+                )
+                from voice.sentences import split_sentences
+
+                for sentence in split_sentences(reply_text):
+                    await speak(sentence)
+            elif visible.native:
+                mode = "stream_native"
+                from core.client import _finalize_sections
+                from voice.sentences import split_sentences
+
+                reply_text = _finalize_sections(visible.raw)[0]
+                reply_text = " ".join((reply_text or "").strip().split())
+                if reply_text == "...":
+                    reply_text = ""
+                stage_log.event(f"turn reply generated guild={self.guild_id} chars={len(reply_text)} stream=native")
+                for sentence in split_sentences(reply_text):
+                    await speak(sentence)
+            else:
+                tail = visible.finish()
+                for sentence in splitter.feed(tail) + splitter.finish():
+                    await speak(sentence)
+                reply_text = " ".join(" ".join(spoken_parts).split())
+                stage_log.event(
+                    f"turn reply generated guild={self.guild_id} chars={len(reply_text)} stream=yes"
+                    + (f" cut_reason={state.reason}" if state.reason else "")
+                )
+
+            if not spoke:
+                if not spoken_parts:
+                    stage_log.event(f"turn produced no reply guild={self.guild_id} active={self.active}")
+                return
+            stage_log.event(
+                f"tts synthesized guild={self.guild_id} pcm_bytes={pcm_total} sentences={sentences_spoken}"
+            )
+            stats = await self._finish_playback(play_futs, pcm_total, before_stats)
             stage_log.event(f"playback finished guild={self.guild_id} {stats}")
-            self.manager._safe_add_reply(self.guild_id, reply_text, time.time())
+            self.manager._safe_add_reply(self.guild_id, " ".join(spoken_parts), time.time())
         except asyncio.CancelledError:
             if self.mixer is not None:
                 try:
@@ -275,10 +399,49 @@ class VoiceSession:
         except Exception as exc:
             stage_log.event(f"turn error guild={self.guild_id}: {type(exc).__name__}: {exc}")
         finally:
+            def _fmt(v):
+                return "na" if v is None else str(int(round(v)))
+
+            stage_log.event(
+                f"voice timing guild={self.guild_id} stt_ms={_fmt(timing['stt_ms'])} "
+                f"debounce_ms={_fmt(timing['debounce_ms'])} first_token_ms={_fmt(timing['first_token_ms'])} "
+                f"first_audio_ms={_fmt(timing['first_audio_ms'])} "
+                f"total_ms={int(round((time.monotonic() - t_start) * 1000.0))} "
+                f"mode={mode} sentences={sentences_spoken}"
+            )
             self._in_flight_task = None
             self.coordinator.mark_generation_finished(
                 spoke=spoke, speaker_id=lead_speaker
             )
+
+    def _queue_pcm(self, pcm: bytes):
+        """Queue speech on the mixer without waiting. Returns a future, or None for the direct path."""
+        if self.mixer is not None:
+            return self.mixer.play_speech(pcm)
+        return None
+
+    async def _finish_playback(self, play_futs: list, pcm_total: int, before_stats) -> str:
+        if self.mixer is not None:
+            expected_s = pcm_total / float(PCM_FRAME_BYTES * 50)
+            started = time.monotonic()
+            for fut in play_futs:
+                if fut is not None and not fut.done():
+                    await fut
+                elif fut is not None:
+                    await fut
+            after = self.mixer.playback_stats()
+            before = before_stats or after
+            frames = after["frames"] - before["frames"]
+            speech_frames = after["speech_frames"] - before["speech_frames"]
+            return (
+                f"path=mixer elapsed_s={time.monotonic() - started:.2f} "
+                f"expected_s={expected_s:.2f} played_s={frames * 0.02:.2f} "
+                f"frames={frames} speech_frames={speech_frames} "
+                f"player_runs={before['player_runs']}->{after['player_runs']} "
+                f"closed={after['closed']} playing={after['playing']} "
+                f"after_error={after['after_error']}"
+            )
+        return "path=direct queued=0"
 
     async def _play_pcm(self, pcm: bytes) -> str:
         """Play ``pcm`` and return a short stats string for the log.
@@ -646,14 +809,7 @@ class VoiceManager:
     ) -> str:
         from core.client import call_groq_turn
 
-        ctx_block = self._safe_prompt_context(guild_id, max_chars=1500)
-        lines = [f"{u.speaker_name}: {u.text}" for u in utterances if u.text]
-        transcript_block = "\n".join(lines) if lines else "(spoken audio)"
-        prompt = transcript_block
-        if ctx_block:
-            prompt = f"Recent voice channel context:\n{ctx_block}\n\nLatest speech:\n{transcript_block}"
-
-        lead_uid = utterances[-1].speaker_id if utterances else None
+        prompt, lead_uid = self._voice_prompt(guild_id, utterances)
         turn = await call_groq_turn(
             prompt,
             user_id=lead_uid,
@@ -664,6 +820,37 @@ class VoiceManager:
             images=media_parts or None,
         )
         return (getattr(turn, "reply", "") or "").strip()
+
+    def _voice_prompt(self, guild_id: int, utterances: tuple[Utterance, ...]) -> tuple[str, int | None]:
+        ctx_block = self._safe_prompt_context(guild_id, max_chars=1500)
+        lines = [f"{u.speaker_name}: {u.text}" for u in utterances if u.text]
+        transcript_block = "\n".join(lines) if lines else "(spoken audio)"
+        prompt = transcript_block
+        if ctx_block:
+            prompt = f"Recent voice channel context:\n{ctx_block}\n\nLatest speech:\n{transcript_block}"
+        lead_uid = utterances[-1].speaker_id if utterances else None
+        return prompt, lead_uid
+
+    def stream_voice_reply(
+        self,
+        guild_id: int,
+        utterances: tuple[Utterance, ...],
+        *,
+        caps: VoiceCaps | None = None,
+    ):
+        """Return (VoiceStream state, async iterator of text deltas) for a live VC turn."""
+        from voice.llm_stream import VoiceStream, stream_voice_reply
+
+        prompt, lead_uid = self._voice_prompt(guild_id, utterances)
+        state = VoiceStream()
+        gen = stream_voice_reply(
+            prompt,
+            user_id=lead_uid,
+            max_completion_tokens=_VOICE_MAX_TOKENS,
+            extra_system=_VOICE_SYSTEM_HINT,
+            state=state,
+        )
+        return state, gen
 
     async def handle_voice_message(self, message) -> bool:
         """Handle a Discord voice message with a voice-message reply when voice is ON.

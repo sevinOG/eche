@@ -65,7 +65,7 @@ class VADConfig:
     energy_threshold: float = 450.0     # s16le RMS threshold for speech frame
     min_mean_rms: float = 350.0         # reject very quiet hum / background bleed
     min_speech_frames: int = 3          # consecutive loud frames (~60ms) to trigger onset
-    silence_timeout_s: float = 0.75     # silence / packet gap to end utterance
+    silence_timeout_s: float = 0.60     # silence / packet gap to end utterance (was 0.75)
     min_utterance_s: float = 0.35       # drop clicks, pops, single coughs
     max_utterance_s: float = 12.0       # hard cap per utterance so long monologues flush
     pre_roll_frames: int = 3            # keep ~60ms before speech onset
