@@ -168,7 +168,11 @@ def best_tools(g: Gate, limit: int = 2) -> set:
 
 
 def latest_text(utterances) -> str:
-    return " ".join(u.text for u in (utterances or ()) if getattr(u, "text", ""))
+    return " ".join(
+        ("Eche, " + u.text) if getattr(u, "followup_to_name", False) else u.text
+        for u in (utterances or ())
+        if getattr(u, "text", "")
+    )
 
 
 # --- tool call detection in a stream -------------------------------------

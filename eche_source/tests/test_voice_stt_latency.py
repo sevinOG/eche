@@ -113,7 +113,7 @@ def test_wake_variants_do_not_match_ordinary_use():
 
 def test_core_name_still_matches_anywhere():
     assert is_addressed_to_bot("what do you think eche")
-    assert is_addressed_to_bot("Echo, what time is it?")
+    assert not is_addressed_to_bot("Echo, what time is it?")
 
 
 # --- STT settings ------------------------------------------------------------

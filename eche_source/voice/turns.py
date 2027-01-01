@@ -82,6 +82,8 @@ class Utterance:
     ts: float
     addressed: bool = False
     is_stop: bool = False
+    # This segment followed a segment from the same speaker that was only the name.
+    followup_to_name: bool = False
 
 
 @dataclass(frozen=True)
@@ -145,7 +147,6 @@ def is_intelligible_transcript(
 # Spellings Whisper commonly produces for "Eche" that are not real words on their own.
 FUZZY_WAKE_FORMS: tuple[str, ...] = (
     "eche",
-    "echo",
     "eshe",
     "eshay",
     "etche",
@@ -374,16 +375,147 @@ def leading_actually_spans(text: str) -> list[tuple[int, int]]:
     return [m.span("name") for m in _LEADING_ACTUALLY_RE.finditer(text)]
 
 
+# Next segment from the same speaker after a segment containing only the name.
+BARE_NAME_WINDOW_S = 8.0
+
+_NOT_WAKE_WORDS = frozenset({"each", "etc", "itch", "ash", "echo", "echoes", "echos"})
+_EXTENDED_NAME_EXCLUDED = _NOT_WAKE_WORDS | frozenset(
+    {"ach", "ache", "aches", "achy", "ashy", "att", "atte", "atty", "eddie", "eddy"}
+)
+_EXTENDED_EXPLICIT = frozenset(
+    {"ech", "etch", "etchy", "ettie", "etty", "echi", "echeh", "echeheh", "eshay"}
+)
+# 3-7 letters starting with e/a, with a ch/tch/sh/tt core and an optional
+# ending or trailing laughter ("Echeheh").
+_EXTENDED_PHONETIC_RE = re.compile(
+    r"(?:e|a|eh|ee)"
+    r"(?:tch|cch|ch|sh|tt)"
+    r"(?:y|i|ii|ie|ee|e|ey|ay)?"
+    r"(?:h|he|(?:heh)+|(?:eh)+)?"
+)
+_INTERNAL_PUNCT_TOKEN_RE = re.compile(
+    r"(?<![\w'\u2019])[A-Za-z]+(?:[.\-_,:;!?\u2026/]+[A-Za-z]+)+(?![\w'\u2019])"
+)
+
+
+def _extended_phonetic_name(word: str) -> bool:
+    if word in _EXTENDED_NAME_EXCLUDED:
+        return False
+    if word in _EXTENDED_EXPLICIT:
+        return True
+    return 3 <= len(word) <= 7 and bool(_EXTENDED_PHONETIC_RE.fullmatch(word))
+
+
+def _known_name(word: str) -> bool:
+    if not word or word in _NOT_WAKE_WORDS:
+        return False
+    return (
+        word in DEFAULT_ALIASES
+        or word in ADDRESS_ONLY_ALIASES
+        or word in NEW_WHISPER_ALIASES
+        or _extended_phonetic_name(word)
+        or (word not in _FUZZY_EXCLUDED and _sounds_like_eche(word))
+        or _fuzzy_address_name(word)
+    )
+
+
+def normalize_wake_tokens(text: str) -> str:
+    """Join punctuation inside a transcribed name, e.g. "Etch.y" -> "Etchy"."""
+    def join(m: re.Match) -> str:
+        raw = m.group(0)
+        joined = re.sub(r"[^A-Za-z]", "", raw)
+        return joined if _known_name(joined.lower()) else raw
+
+    return _INTERNAL_PUNCT_TOKEN_RE.sub(join, text or "")
+
+
+def _use_extended_address(word: str) -> bool:
+    """Whether this word uses the extended direct-address matcher."""
+    if word in {"ech", "etch", "etchy", "ettie", "etty"}:
+        return True
+    if word in _STRICT_ADDRESS_ALIASES or word in ADDRESS_ONLY_ALIASES:
+        return False
+    if not _extended_phonetic_name(word):
+        return False
+    # Preserve existing plain and fuzzy aliases that already match anywhere.
+    if word in DEFAULT_ALIASES:
+        return False
+    if word not in _FUZZY_EXCLUDED and _sounds_like_eche(word):
+        return False
+    return True
+
+
+def _extended_direct_address(tokens: list[str], i: int) -> bool:
+    return _is_direct_address(tokens, i) or _is_sentence_boundary_address(tokens, i)
+
+
+def is_bare_wake_name(text: str, aliases: tuple[str, ...] = DEFAULT_ALIASES) -> bool:
+    """True when a segment consists only of Eche's name."""
+    normalized = normalize_text(normalize_wake_tokens(text or "")).lower()
+    if not normalized:
+        return False
+    word = normalized.strip(" \t\"'\u201c\u201d\u2018\u2019.,;:!?()[]{}*-\u2026\u2013\u2014")
+    if not word or any(ch.isspace() for ch in word):
+        return False
+    plain = {a.strip().lower() for a in aliases if a and a.strip()}
+    if word in plain:
+        return is_addressed_to_bot(word, aliases)
+    return word.isalpha() and _known_name(word) and is_addressed_to_bot(word, aliases)
+
+
+def extended_wake_spans(text: str) -> list[tuple[int, int]]:
+    """Spans of extended name spellings in direct-address positions, for music/tool gating."""
+    raw = text or ""
+    lower = raw.lower()
+    if len(lower) != len(raw):
+        return []
+    tokens: list[str] = []
+    spans: list[tuple[int, int]] = []
+    pos = 0
+
+    def add_plain(segment: str, offset: int) -> None:
+        for m in _WORD_RE.finditer(segment):
+            tokens.append(m.group(0))
+            spans.append((offset + m.start(), offset + m.end()))
+
+    for m in _INTERNAL_PUNCT_TOKEN_RE.finditer(lower):
+        joined = re.sub(r"[^a-z]", "", m.group(0))
+        if _known_name(joined):
+            add_plain(lower[pos:m.start()], pos)
+            tokens.append(joined)
+            spans.append(m.span())
+            pos = m.end()
+    add_plain(lower[pos:], pos)
+
+    out = []
+    for i, tok in enumerate(tokens):
+        if not tok.isalpha() or tok in _NOT_WAKE_WORDS:
+            continue
+        if tok == "etch" and tokens[i + 1:i + 3] == ["a", "sketch"]:
+            continue
+        joined_punctuation = not raw[spans[i][0]:spans[i][1]].isalpha()
+        if _use_extended_address(tok) or (
+            joined_punctuation and _known_name(tok) and tok not in _VOCATIVE_ONLY
+        ):
+            if tok in _STRICT_ADDRESS_ALIASES and tok != "etchy":
+                matched = _is_direct_address(tokens, i)
+            else:
+                matched = _extended_direct_address(tokens, i)
+            if matched:
+                out.append(spans[i])
+    return out
+
+
 def is_addressed_to_bot(
     text: str, aliases: tuple[str, ...] = DEFAULT_ALIASES
 ) -> bool:
     """True when the utterance addresses Eche by name (case-insensitive word match).
 
-    Also accepts common Whisper spellings of the name, such as "Echo" or "Eshay".
+    Also accepts common Whisper spellings of the name, such as "Eshay".
     Spellings that are also ordinary words ("edgy", "itchy", "eddy", ...) only
     count when used as a direct address.
     """
-    clean = normalize_text(text).lower()
+    clean = normalize_text(normalize_wake_tokens(text or "")).lower()
     if not clean:
         return False
     if leading_actually_spans(text or ""):
@@ -395,7 +527,13 @@ def is_addressed_to_bot(
             return True
     tokens = _WORD_RE.findall(clean)
     for i, tok in enumerate(tokens):
-        if not tok.isalpha():
+        if not tok.isalpha() or tok in _NOT_WAKE_WORDS:
+            continue
+        if _use_extended_address(tok):
+            if tok == "etch" and tokens[i + 1:i + 3] == ["a", "sketch"]:
+                continue
+            if _extended_direct_address(tokens, i):
+                return True
             continue
         address_only = tok in ADDRESS_ONLY_ALIASES
         fuzzy = (
@@ -448,6 +586,7 @@ class TurnCoordinator:
         self._last_reply_speaker_id: int | None = None
         self._reply_times: deque[float] = deque()
         self._active_speakers: dict[int, float] = {}
+        self._bare_name_at: dict[int, float] = {}
         # True when pending speech was queued while a reply was in flight.
         self._pending_waited_for_reply = False
 
@@ -558,6 +697,14 @@ class TurnCoordinator:
 
         text = normalize_text(transcript.text)
         addressed = is_addressed_to_bot(text, self.config.aliases)
+        sid = int(speaker_id)
+        named_at = self._bare_name_at.pop(sid, None)
+        followup = False
+        if is_bare_wake_name(text, self.config.aliases):
+            self._bare_name_at[sid] = ts
+        elif named_at is not None and 0 <= ts - named_at <= BARE_NAME_WINDOW_S:
+            followup = not addressed
+            addressed = True
         stop_cmd = is_stop_command(text, addressed)
         utt = Utterance(
             speaker_id=int(speaker_id),
@@ -569,6 +716,7 @@ class TurnCoordinator:
             ts=ts,
             addressed=addressed,
             is_stop=stop_cmd,
+            followup_to_name=followup,
         )
 
         self._active_speakers[utt.speaker_id] = ts
@@ -697,6 +845,7 @@ class TurnCoordinator:
 
     def reset(self) -> None:
         self._in_flight = False
+        self._bare_name_at.clear()
         self._pending.clear()
         self._last_pending_ts = None
         self._pending_waited_for_reply = False
