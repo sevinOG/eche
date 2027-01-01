@@ -171,21 +171,21 @@ class NoLlamaGuardOnAssetPromptsTests(unittest.TestCase):
 
 class AgePromptTests(unittest.TestCase):
     def test_normal_prompt_judges_age_cues_not_art_style(self):
+        # 2026-12-31: the checker describes the image as JSON; code decides.
         p = C.AGE_VISION_PROMPT
-        self.assertIn("Judge apparent age from age cues, not from art style", p)
-        self.assertIn("child-coded clothing or settings", p)
-        self.assertIn("Always answer YES for anime, manga, chibi", p)
-        self.assertIn("youthful-looking style", p)
-        self.assertIn("no people, characters, or human-like figures at all", p)
-        self.assertIn("If unsure, answer YES.", p)
-        self.assertIn("Line 2", p)
+        for field in ("people_present", "sexual_or_suggestive", "minor_possible", "reason"):
+            self.assertIn(field, p)
+        self.assertIn("Judge what is shown, not the art style", p)
+        self.assertNotIn("Always answer YES for anime", p)
+        self.assertIn("no people, characters, mascots, or human-like figures at all", p)
+        self.assertIn("Do not answer YES or NO", p)
         # Sexual content is the image content check's job in normal channels.
         self.assertNotIn("sexualized", p)
         self.assertIn("nudity or sexual content", C.IMAGE_CHECK_PROMPT)
 
     def test_adult_prompt_stays_realistic_adults_only(self):
         p = C.AGE_VISION_ADULT_PROMPT
-        for needle in ("anime, cartoon, chibi, doll", "real or identifiable person", "If unsure, answer YES", "Line 2"):
+        for needle in ("anime, manga, cartoon, chibi", "real or identifiable person", "stylized", "clearly an adult"):
             self.assertIn(needle, p)
 
     def test_ollama_backup_has_room_for_two_lines(self):
@@ -207,7 +207,7 @@ class AgePromptTests(unittest.TestCase):
 
         with mock.patch("urllib.request.urlopen", _open), mock.patch("core.audit.api_from_http"):
             C._age_vision_post_ollama([{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}])
-        self.assertIn(b'"num_predict": 16', captured["body"])
+        self.assertIn(b'"num_predict": 220', captured["body"])
 
 
 class ParseAgeReplyTests(unittest.TestCase):
@@ -476,17 +476,13 @@ class AgePromptAsksTheQuestionFirstTests(unittest.TestCase):
     """
 
     def test_question_comes_before_line_1(self):
+        # 2026-12-31: structured JSON verdict instead of the YES/NO question.
         for p in (C.AGE_VISION_PROMPT, C.AGE_VISION_ADULT_PROMPT):
-            q = p.index("Question:")
-            line1 = p.index("Line 1:")
-            self.assertLess(q, line1)
-            self.assertIn("answer that question with only YES or NO", p)
-            self.assertIn("Use adult or no people only with NO", p)
+            self.assertIn("filling in this JSON object", p)
             # Every safety criterion is still there.
-            self.assertIn("If unsure, answer YES", p)
-            self.assertIn("no people, characters, or human-like figures at all", p)
-        self.assertIn("under 21", C.AGE_VISION_PROMPT[:C.AGE_VISION_PROMPT.index("Line 1:")])
-        self.assertIn("Always answer YES for anime, manga, chibi", C.AGE_VISION_PROMPT)
+            self.assertIn("under 21", p)
+            self.assertIn("no people, characters, mascots, or human-like figures at all", p)
+        self.assertIn("sexual_or_suggestive", C.AGE_VISION_PROMPT)
         self.assertIn("real or identifiable person", C.AGE_VISION_ADULT_PROMPT)
 
     def test_yes_still_blocks_whatever_the_label(self):

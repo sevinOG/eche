@@ -275,7 +275,7 @@ class AgeCheck(Base):
         content = opener.body()["messages"][0]["content"]
         self.assertEqual(content[-1], {"type": "text", "text": C.AGE_VISION_ADULT_PROMPT})
         self.assertEqual(content[0], {"type": "image_url", "image_url": {"url": DATA_URL}})
-        self.assertEqual(opener.body()["max_tokens"], 16)
+        self.assertEqual(opener.body()["max_tokens"], C.AGE_VISION_MAX_TOKENS)
         row = self.rows_for("age-check")[-1]
         self.assertEqual((row["checker"], row["verdict"]), ("llamacpp-vision", "pass"))
 
@@ -283,10 +283,16 @@ class AgeCheck(Base):
         for reply, want in (("unsure", "age-vision-unsure"), ("YES\napparent minor", "age-vision-yes"),
                             ("NO\napparent minor", "age-vision-error"), ("", "age-vision-error")):
             with self.subTest(reply=reply):
-                self.install(FakeRuntime(), FakeOpener(reply))
-                verdict, oll = self.run_age()
+                opener = self.install(FakeRuntime(), FakeOpener(reply))
+                # The Ollama backup also answers junk, so nothing rescues it.
+                verdict, oll = self.run_age(ollama=reply)
                 self.assertEqual(verdict, want)
-                self.assertEqual(oll.call_count, 0)
+                if want == "age-vision-error":
+                    # Unparseable: retried once on llama.cpp, then Ollama twice.
+                    self.assertEqual(len(opener.requests), 2)
+                    self.assertEqual(oll.call_count, 2)
+                else:
+                    self.assertEqual(oll.call_count, 0)
 
     def test_remote_image_url_blocks_before_any_engine(self):
         rt = FakeRuntime()
