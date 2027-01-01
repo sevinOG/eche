@@ -584,6 +584,9 @@ class VoiceSession:
 
             from voice.sentences import SentenceSplitter, VisibleText
 
+            self.manager._caps_lines[int(self.guild_id)] = await self.manager._capabilities_line(
+                self.guild_id, utterances[-1].speaker_id if utterances else None
+            )
             tool_done = await self._maybe_tool_turn(utterances, speak, timing, t_start)
             if tool_done is not None:
                 mode = tool_done
@@ -985,6 +988,8 @@ class VoiceManager:
         self._stt: STTBackend | None = None
         self._tts: TTSBackend | None = None
         self._guild_locks: dict[int, asyncio.Lock] = {}
+        # guild_id -> capabilities line for the turn being generated (set by _run_turn).
+        self._caps_lines: dict[int, str] = {}
 
     def _lock_for(self, guild_id: int) -> asyncio.Lock:
         gid = int(guild_id)
@@ -1319,12 +1324,13 @@ class VoiceManager:
         prompt, lead_uid = self._voice_prompt(guild_id, utterances)
         if prompt_override is not None:
             prompt = prompt_override
+        caps_line = await self._capabilities_line(guild_id, lead_uid)
         turn = await call_groq_turn(
             prompt,
             user_id=lead_uid,
             max_completion_tokens=_VOICE_MAX_TOKENS,
             tools=tools or None,
-            extra_system=_VOICE_SYSTEM_HINT + (extra_system_suffix or ""),
+            extra_system=_VOICE_SYSTEM_HINT + caps_line + (extra_system_suffix or ""),
             # call_groq_turn takes native media (including input_audio) through images.
             images=media_parts or None,
         )
@@ -1358,6 +1364,16 @@ class VoiceManager:
         lead_uid = utterances[-1].speaker_id if utterances else None
         return prompt, lead_uid
 
+    async def _capabilities_line(self, guild_id: int, speaker_id) -> str:
+        """Short line listing the tools this speaker can use (cached). Empty on any error."""
+        try:
+            from voice.voice_tools import capabilities_for
+
+            return await capabilities_for(self, guild_id, speaker_id)
+        except Exception as exc:
+            dprint(f"[voice] capabilities line skipped: {type(exc).__name__}")
+            return ""
+
     def _guild_voice_model(self, guild_id: int) -> str:
         sess = self._sessions.get(int(guild_id))
         if sess is not None and getattr(sess, "settings", None) is not None:
@@ -1383,6 +1399,7 @@ class VoiceManager:
         prompt, lead_uid = self._voice_prompt(guild_id, utterances)
         if prompt_override is not None:
             prompt = prompt_override
+        caps_line = self._caps_lines.get(int(guild_id), "")
         voice_model = self._guild_voice_model(guild_id)
         state = VoiceStream()
         extra = {}
@@ -1392,7 +1409,7 @@ class VoiceManager:
             prompt,
             user_id=lead_uid,
             max_completion_tokens=_VOICE_MAX_TOKENS,
-            extra_system=_VOICE_SYSTEM_HINT + (extra_system_suffix or ""),
+            extra_system=_VOICE_SYSTEM_HINT + caps_line + (extra_system_suffix or ""),
             state=state,
             voice_model=voice_model,
             **extra,

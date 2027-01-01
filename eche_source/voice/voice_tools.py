@@ -49,7 +49,8 @@ _GATES: tuple[tuple[str, re.Pattern], ...] = (
         r"|\bimagine (?:a|an|me)\b|\basset\b",
         re.I)),
     ("web_search", re.compile(
-        r"\b(?:search|look up|look it up|lookup|google)\b"
+        r"\b(?:search|searches|searching|look up|look it up|lookup|google)\b"
+        r"|\bcheck\b(?!\s+(?:in|out)\b)"
         r"|\b(?:latest|recent) (?:news|scores?|results?)\b"
         r"|\bnews\b|\bweather\b|\bwho won\b|\bwhat" + _AP + r"s the score\b"
         r"|\bcurrent (?:price|score|president|weather)\b"
@@ -66,7 +67,15 @@ _GATES: tuple[tuple[str, re.Pattern], ...] = (
     ("thread", re.compile(r"\bthreads?\b", re.I)),
     ("admin", re.compile(
         r"\b(?:kick|ban|unban|timeout|time out)\s+(?!the\s+(?:ball|bucket|can))\S+"
-        r"|\b(?:mute|unmute)\s+(?!the\s+(?:music|song|volume|sound|audio)\b)(?:<@!?\d+>|him|her|them|@?\w+)",
+        r"|\b(?:mute|unmute)\s+(?!the\s+(?:music|song|volume|sound|audio)\b)(?:<@!?\d+>|him|her|them|@?\w+)"
+        r"|\b(?:kick|ban|unban|timeout|time out|mute|unmute)\b[^.?!]{0,30}\b(?:from|in) (?:the |this )?(?:server|voice|call|vc)\b",
+        re.I)),
+    # Questions about tools themselves: offer every tool this speaker can use,
+    # so the answer can come from the tool list instead of a denial.
+    ("tools_question", re.compile(
+        r"\btools?\b"
+        r"|\bwhat can you do\b|\bwhat are you able to do\b"
+        r"|\b(?:can|could) you (?:use|access|run)\b",
         re.I)),
     ("waerhouse", re.compile(r"\bwaer\s?house\b", re.I)),
 )
@@ -115,6 +124,8 @@ def gate(text: str) -> Gate:
         out.tools.update({"kick", "ban", "timeout", "mute"})
     if "waerhouse" in hits:
         out.tools.update({"waerhouse_channels", "waerhouse_send", "waerhouse_read"})
+    if "tools_question" in hits:
+        out.tools.update(VOICE_TOOLS)
     return out
 
 
@@ -427,3 +438,55 @@ def notes_prompt(prompt: str, notes: str, tool: str) -> str:
     if len(body) > 1500:
         body = body[:1499].rstrip() + "\u2026"
     return f"{prompt}\n\n{label}:\n{body}"
+
+
+# --- capabilities line -----------------------------------------------------
+
+# One short line on every voice turn so the model knows it has tools even when
+# the gate did not fire (live 2026-12-31: voice Eche said it could not use tools).
+_CAP_TTL_S = 60.0
+_cap_cache: dict = {}
+
+def capabilities_line(names) -> str:
+    """Short line naming the tools this speaker can use (about 40 tokens max)."""
+    names = set(names or ())
+    parts = []
+    if "web_search" in names:
+        parts.append("web search")
+    if names & {"mem_search", "context_raw"}:
+        parts.append("memory search")
+    parts.append("recent images/videos" if "watch_video" in names else "recent images")
+    if "asset" in names:
+        parts.append("making pictures")
+    if names & {"kick", "ban", "timeout", "mute"}:
+        parts.append("owner moderation")
+    listed = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+    return f" Your tools: {listed}. Never say you lack tools."
+
+
+def clear_capabilities_cache() -> None:
+    _cap_cache.clear()
+
+
+async def capabilities_for(manager, guild_id: int, speaker_id) -> str:
+    """Capabilities line for this speaker, cached per guild and speaker for a minute."""
+    key = (int(guild_id), int(speaker_id or 0))
+    now = time.monotonic()
+    hit = _cap_cache.get(key)
+    if hit is not None and now - hit[0] < _CAP_TTL_S:
+        return hit[1]
+    line = ""
+    try:
+        session = manager.get_session(guild_id)
+        if session is None:
+            session = SimpleNamespace(manager=manager, guild_id=int(guild_id), voice_channel=None)
+        _guild, member = speaker_member(session, int(speaker_id or 0))
+        specs = await offered_specs(session, Gate(tools=set(VOICE_TOOLS)), member)
+        line = capabilities_line(str((s.get("function") or {}).get("name") or "") for s in specs)
+    except Exception as exc:
+        dprint(f"[voice tools] capabilities line failed: {type(exc).__name__}")
+        line = ""
+    if len(_cap_cache) > 256:
+        _cap_cache.clear()
+    _cap_cache[key] = (now, line)
+    return line
