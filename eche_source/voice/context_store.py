@@ -29,7 +29,7 @@ _NAME_CHARS = 40
 _DEFAULT_PROMPT_CHARS = 1500
 _DEFAULT_ADDRESSING = "name"
 _DEFAULT_BARGE_IN = "addressed_clear"
-_DEFAULT_VOICE_MODEL = "fast"
+_DEFAULT_VOICE_MODEL = "main"
 VALID_VOICE_MODELS = ("fast", "main")
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -50,7 +50,7 @@ class VoiceSettings:
     voice_id: str | None = None
     addressing: str = "name"
     barge_in: str = "addressed_clear"
-    voice_model: str = "fast"
+    voice_model: str = "main"
 
 
 @dataclass

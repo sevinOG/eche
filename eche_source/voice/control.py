@@ -116,7 +116,7 @@ async def _guild_row(manager, guild) -> dict[str, Any]:
         "voice_id": settings.voice_id or _default_voice(),
         "addressing": settings.addressing or "name",
         "barge_in": settings.barge_in or "addressed_clear",
-        "voice_model": settings.voice_model or "fast",
+        "voice_model": settings.voice_model or "main",
     }
 
 
