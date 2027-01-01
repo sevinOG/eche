@@ -98,7 +98,7 @@ class TurnConfig:
     barge_in_min_confidence: float = 0.55
     barge_in_min_chars: int = 4
     # Turn-taking & anti-spam timing.
-    debounce_s: float = 0.65
+    debounce_s: float = 0.45     # was 0.65; poll loop checks every 50 ms
     min_reply_interval_s: float = 2.5
     max_replies_per_minute: int = 12
     # "auto" addressing windows.

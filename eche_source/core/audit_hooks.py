@@ -38,6 +38,8 @@ BACKGROUND_ALLOWLIST: dict[str, str] = {
     "_poll_loop": "voice.session VAD/debounce poller; turns it launches call call_groq_turn which writes its own api audit row",
     "_process_segment": "voice.session speech-segment worker; transcribes audio and feeds TurnCoordinator; replies write api audit rows",
     "_run_turn": "voice.session spoken-reply worker; generates via call_groq_turn (which writes its own api audit row) and plays TTS",
+    "_voice_stream_job": "voice.llm_stream managed llama.cpp streaming job for a spoken reply; same local-queue chat job as call_groq_turn",
+    "_voice_ollama_stream_job": "voice.llm_stream Ollama streaming job for a spoken reply; same local-queue chat call as call_groq_turn",
 }
 
 # Qt slots that are UI chrome only. Operator slots must be reviewed and probed
