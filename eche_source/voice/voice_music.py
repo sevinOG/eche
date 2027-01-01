@@ -81,6 +81,42 @@ _BARE_PLAY = re.compile(
 _BARE_RESUME = re.compile(r"\bresume\b", re.I)
 
 
+class _WakeSpan:
+    def __init__(self, span: tuple[int, int]):
+        self._span = span
+
+    def start(self) -> int:
+        return self._span[0]
+
+
+class _ContextualWake:
+    """Existing wake names plus a leading "Actually" that starts a request."""
+
+    @staticmethod
+    def spans(text: str) -> list[tuple[int, int]]:
+        from voice.turns import leading_actually_spans
+
+        return sorted([m.span() for m in _WAKE.finditer(text)] + leading_actually_spans(text))
+
+    def finditer(self, text: str):
+        return iter(_WakeSpan(span) for span in self.spans(text))
+
+    def search(self, text: str):
+        return next(self.finditer(text), None)
+
+    def sub(self, replacement: str, text: str) -> str:
+        out = []
+        pos = 0
+        for start, end in self.spans(text):
+            out.extend((text[pos:start], replacement))
+            pos = end
+        out.append(text[pos:])
+        return "".join(out)
+
+
+_ADDRESS_WAKE = _ContextualWake()
+
+
 def addressed_clause(text: str) -> str:
     """The clause spoken to Eche, for a buffered/merged utterance.
 
@@ -93,16 +129,16 @@ def addressed_clause(text: str) -> str:
     if not parts:
         return " "
     for i in range(len(parts) - 1, -1, -1):
-        if _WAKE.search(parts[i]):
-            rest = _WAKE.sub(" ", parts[i])
-            if not re.search(r"\w", rest) and i + 1 < len(parts) and not _WAKE.search(parts[i + 1]):
+        if _ADDRESS_WAKE.search(parts[i]):
+            rest = _ADDRESS_WAKE.sub(" ", parts[i])
+            if not re.search(r"\w", rest) and i + 1 < len(parts) and not _ADDRESS_WAKE.search(parts[i + 1]):
                 return parts[i] + " " + parts[i + 1]
             return _from_last_wake(parts[i])
     whole = " ".join(parts)
     # No sentence break before the name ("lights or something Ecchi Play!"):
     # the addressed clause starts at the last wake name.
     last = None
-    for last in _WAKE.finditer(whole):
+    for last in _ADDRESS_WAKE.finditer(whole):
         pass
     if last is not None and last.start() > 0:
         return whole[last.start():]
@@ -111,7 +147,7 @@ def addressed_clause(text: str) -> str:
 
 def _from_last_wake(clause: str) -> str:
     last = None
-    for last in _WAKE.finditer(clause):
+    for last in _ADDRESS_WAKE.finditer(clause):
         pass
     if last is not None and last.start() > 0 and clause[:last.start()].strip():
         return clause[last.start():]
@@ -120,7 +156,7 @@ def _from_last_wake(clause: str) -> str:
 
 def _bare_body(clause: str) -> str:
     """Lowercase words of a clause, wake name and punctuation removed."""
-    body = _WAKE.sub(" ", clause or "")
+    body = _ADDRESS_WAKE.sub(" ", clause or "")
     body = re.sub(r"[^\w\s']+", " ", body)
     return " ".join(body.lower().split())
 
@@ -431,8 +467,8 @@ def named_clauses_text(utterances) -> str:
     while i < len(clauses):
         sid, clause = clauses[i]
         if is_addressed_to_bot(clause):
-            piece = _from_last_wake(clause) if _WAKE.search(clause) else clause
-            rest = _WAKE.sub(" ", piece)
+            piece = _from_last_wake(clause) if _ADDRESS_WAKE.search(clause) else clause
+            rest = _ADDRESS_WAKE.sub(" ", piece)
             if (
                 not re.search(r"\w", rest)
                 and i + 1 < len(clauses)
