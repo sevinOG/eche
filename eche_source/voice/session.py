@@ -217,6 +217,7 @@ class VoiceSession:
         self._fast_since: float | None = None
         self._poller_task: asyncio.Task | None = None
         self._last_flush_ts: float = time.monotonic()
+        self.text_channel: Any = None
 
     def start_listening(self) -> bool:
         ok = self.receiver.start(self.voice_client)
@@ -583,6 +584,24 @@ class VoiceSession:
 
             from voice.sentences import SentenceSplitter, VisibleText
 
+            tool_done = await self._maybe_tool_turn(utterances, speak, timing, t_start)
+            if tool_done is not None:
+                mode = tool_done
+                reply_text = " ".join(" ".join(spoken_parts).split())
+                if not spoke:
+                    if not spoken_parts:
+                        stage_log.event(
+                            f"turn produced no reply guild={self.guild_id} active={self.active}"
+                        )
+                    return
+                stage_log.event(
+                    f"tts synthesized guild={self.guild_id} pcm_bytes={pcm_total} sentences={sentences_spoken}"
+                )
+                stats = await self._finish_playback(play_futs, pcm_total, before_stats)
+                stage_log.event(f"playback finished guild={self.guild_id} {stats}")
+                self.manager._safe_add_reply(self.guild_id, " ".join(spoken_parts), time.time())
+                return
+
             splitter = SentenceSplitter()
             visible = VisibleText()
             streamed_any = False
@@ -686,6 +705,173 @@ class VoiceSession:
             self.coordinator.mark_generation_finished(
                 spoke=spoke, speaker_id=lead_speaker
             )
+
+    async def _maybe_tool_turn(self, utterances, speak, timing, t_start) -> str | None:
+        """Handle a gated voice turn that may use a tool.
+
+        Returns None when the gate does not fire (or nothing it matched is
+        available), so the caller runs the normal no-tool stream unchanged.
+        Otherwise returns the mode label after speaking the reply.
+        """
+        from voice import voice_tools as vt
+
+        said = vt.latest_text(utterances)
+        g = vt.gate(said)
+        if not g.fired:
+            return None
+        try:
+            guild, member = vt.speaker_member(self, utterances[-1].speaker_id)
+            specs = await vt.offered_specs(self, g, member) if g.tools else []
+        except Exception as exc:
+            stage_log.event(f"voice tools gate failed guild={self.guild_id}: {type(exc).__name__}")
+            return None
+        channel = vt.text_channel_for(self)
+        images: list = []
+        if g.image and channel is not None:
+            try:
+                images = await vt.recent_images(channel)
+            except Exception as exc:
+                stage_log.event(f"voice tools image scan failed guild={self.guild_id}: {type(exc).__name__}")
+                images = []
+        if not specs and not images:
+            return None
+        offered = {str((s.get("function") or {}).get("name") or "") for s in specs}
+        stage_log.event(
+            f"voice tools gate guild={self.guild_id} tools={','.join(sorted(offered)) or 'none'} "
+            f"images={len(images)}"
+        )
+
+        from voice.sentences import SentenceSplitter, VisibleText, split_sentences
+
+        prompt, _lead = self.manager._voice_prompt(self.guild_id, utterances)
+        if images:
+            prompt = prompt + "\n\n(The newest picture posted in the text chat is attached.)"
+
+        held = ""
+        decided = "maybe"
+        streamed_any = False
+        splitter = SentenceSplitter()
+        visible = VisibleText()
+        state = None
+        calls: list = []
+        if images:
+            # Pictures ride on the non-streaming call, which carries media.
+            turns: list = []
+            reply = await self.manager.generate_voice_reply(
+                self.guild_id, utterances, caps=self.caps, media_parts=images,
+                tools=specs or None, prompt_override=prompt, turn_out=turns,
+            )
+            timing["first_token_ms"] = (time.monotonic() - t_start) * 1000.0
+            turn = turns[0] if turns else None
+            calls = list(getattr(turn, "tool_calls", None) or [])
+            held = reply or ""
+            decided = "done"
+        else:
+            gen = self.manager.stream_voice_reply(
+                self.guild_id, utterances, caps=self.caps, tools=specs,
+            )
+            state = gen[0]
+            try:
+                async for delta in gen[1]:
+                    if not streamed_any:
+                        streamed_any = True
+                        timing["first_token_ms"] = (time.monotonic() - t_start) * 1000.0
+                    if decided == "speech":
+                        for sentence in splitter.feed(visible.feed(delta)):
+                            await speak(sentence)
+                        continue
+                    held += delta
+                    decided = vt.call_state(held)
+                    if decided == "speech":
+                        for sentence in splitter.feed(visible.feed(held)):
+                            await speak(sentence)
+            finally:
+                aclose = getattr(gen[1], "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
+            calls = list(getattr(state, "tool_calls", None) or [])
+            if state.fallback and not streamed_any:
+                turns = []
+                held = await self.manager.generate_voice_reply(
+                    self.guild_id, utterances, caps=self.caps, tools=specs, turn_out=turns,
+                )
+                timing["first_token_ms"] = (time.monotonic() - t_start) * 1000.0
+                if turns:
+                    calls = list(getattr(turns[0], "tool_calls", None) or [])
+                decided = "done"
+
+        if not calls and offered:
+            from core.tools import calls_from_model_text
+
+            calls = calls_from_model_text(held if decided != "speech" else "", offered)
+            if not calls and decided == "speech":
+                calls = []
+        chosen = None
+        for call in calls:
+            if isinstance(call, dict) and str(call.get("name") or "").casefold() in {n.casefold() for n in offered}:
+                chosen = call
+                break
+
+        if chosen is None:
+            # No tool: speak whatever was held back, as a normal reply.
+            if decided == "speech":
+                tail = visible.finish()
+                for sentence in splitter.feed(tail) + splitter.finish():
+                    await speak(sentence)
+            else:
+                from core.tools import without_tool_calls
+
+                text = without_tool_calls(held, offered) if offered else held
+                if vt.call_state(text, final=True) == "call":
+                    text = ""
+                text = vt.speakable(text, max_sentences=4)
+                for sentence in split_sentences(text):
+                    await speak(sentence)
+            stage_log.event(f"voice tools no call guild={self.guild_id}")
+            return "tools_none"
+
+        name = str(chosen.get("name") or "")
+        await speak(vt.filler_for(name))
+        message = vt.VoiceTurnMessage(
+            channel=channel, author=member, guild=guild, content=said,
+        )
+        t_tool = time.monotonic()
+        try:
+            outcome = await vt.run_tool(self, chosen, message, offered)
+        except Exception as exc:
+            stage_log.event(f"voice tool error guild={self.guild_id} tool={name}: {type(exc).__name__}")
+            await speak("Sorry, that didn't work.")
+            return "tools_error"
+        tool_ms = (time.monotonic() - t_tool) * 1000.0
+        stage_log.event(
+            f"voice tool guild={self.guild_id} tool={name} ran={outcome.ran} "
+            f"declined={outcome.declined} tool_ms={int(round(tool_ms))}"
+        )
+        if not outcome.ran:
+            # Declined or refused before running: answer normally, no tools.
+            reply = await self.manager.generate_voice_reply(self.guild_id, utterances, caps=self.caps)
+            for sentence in split_sentences(vt.speakable(reply, max_sentences=4)):
+                await speak(sentence)
+            return "tools_declined"
+        if outcome.notes or outcome.media_parts:
+            follow = vt.notes_prompt(prompt, outcome.notes, outcome.name)
+            reply = await self.manager.generate_voice_reply(
+                self.guild_id, utterances, caps=self.caps,
+                media_parts=outcome.media_parts or None,
+                prompt_override=follow,
+                extra_system_suffix=vt.NOTES_HINT,
+            )
+            text = vt.speakable(reply)
+            if not text:
+                text = vt.speakable(outcome.notes) or "I couldn't find anything for that."
+        else:
+            text = vt.speakable(outcome.spoken) or "Done."
+        for sentence in split_sentences(text):
+            await speak(sentence)
+        return "tools_" + (outcome.name or name)
 
     def _queue_pcm(self, pcm: bytes):
         """Queue speech on the mixer without waiting. Returns a future, or None for the direct path."""
@@ -969,6 +1155,8 @@ class VoiceManager:
                 settings=settings,
                 mixer=mixer,
             )
+            # Tool lines and files from voice turns go to the channel ?voice on ran in.
+            session.text_channel = getattr(ctx, "channel", None)
             receiving = session.start_listening()
             self._sessions[gid] = session
             try:
@@ -1121,19 +1309,27 @@ class VoiceManager:
         *,
         caps: VoiceCaps | None = None,
         media_parts: list[dict] | None = None,
+        tools: list | None = None,
+        prompt_override: str | None = None,
+        extra_system_suffix: str = "",
+        turn_out: list | None = None,
     ) -> str:
         from core.client import call_groq_turn
 
         prompt, lead_uid = self._voice_prompt(guild_id, utterances)
+        if prompt_override is not None:
+            prompt = prompt_override
         turn = await call_groq_turn(
             prompt,
             user_id=lead_uid,
             max_completion_tokens=_VOICE_MAX_TOKENS,
-            tools=None,
-            extra_system=_VOICE_SYSTEM_HINT,
+            tools=tools or None,
+            extra_system=_VOICE_SYSTEM_HINT + (extra_system_suffix or ""),
             # call_groq_turn takes native media (including input_audio) through images.
             images=media_parts or None,
         )
+        if turn_out is not None:
+            turn_out.append(turn)
         return (getattr(turn, "reply", "") or "").strip()
 
     def _voice_prompt(self, guild_id: int, utterances: tuple[Utterance, ...]) -> tuple[str, int | None]:
@@ -1177,20 +1373,29 @@ class VoiceManager:
         utterances: tuple[Utterance, ...],
         *,
         caps: VoiceCaps | None = None,
+        tools: list | None = None,
+        prompt_override: str | None = None,
+        extra_system_suffix: str = "",
     ):
         """Return (VoiceStream state, async iterator of text deltas) for a live VC turn."""
         from voice.llm_stream import VoiceStream, stream_voice_reply
 
         prompt, lead_uid = self._voice_prompt(guild_id, utterances)
+        if prompt_override is not None:
+            prompt = prompt_override
         voice_model = self._guild_voice_model(guild_id)
         state = VoiceStream()
+        extra = {}
+        if tools:
+            extra["tools"] = tools
         gen = stream_voice_reply(
             prompt,
             user_id=lead_uid,
             max_completion_tokens=_VOICE_MAX_TOKENS,
-            extra_system=_VOICE_SYSTEM_HINT,
+            extra_system=_VOICE_SYSTEM_HINT + (extra_system_suffix or ""),
             state=state,
             voice_model=voice_model,
+            **extra,
         )
         return state, gen
 
