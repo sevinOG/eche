@@ -29,6 +29,8 @@ _NAME_CHARS = 40
 _DEFAULT_PROMPT_CHARS = 1500
 _DEFAULT_ADDRESSING = "name"
 _DEFAULT_BARGE_IN = "addressed_clear"
+_DEFAULT_VOICE_MODEL = "fast"
+VALID_VOICE_MODELS = ("fast", "main")
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _SPACE = re.compile(r"\s+")
@@ -48,6 +50,7 @@ class VoiceSettings:
     voice_id: str | None = None
     addressing: str = "name"
     barge_in: str = "addressed_clear"
+    voice_model: str = "fast"
 
 
 @dataclass
@@ -153,16 +156,23 @@ def _clean_voice_id(value) -> str | None:
     return text or None
 
 
+def _clean_voice_model(value) -> str:
+    clean = _clean_setting_str(value, _DEFAULT_VOICE_MODEL).lower()
+    return clean if clean in VALID_VOICE_MODELS else _DEFAULT_VOICE_MODEL
+
+
 def normalize_settings(settings) -> VoiceSettings:
     """Coerce anything settings-shaped into VoiceSettings with safe defaults."""
     if isinstance(settings, VoiceSettings):
         voice_id = settings.voice_id
         addressing = settings.addressing
         barge_in = settings.barge_in
+        voice_model = settings.voice_model
     elif isinstance(settings, dict):
         voice_id = settings.get("voice_id")
         addressing = settings.get("addressing", _DEFAULT_ADDRESSING)
         barge_in = settings.get("barge_in", _DEFAULT_BARGE_IN)
+        voice_model = settings.get("voice_model", _DEFAULT_VOICE_MODEL)
     else:
         voice_id = getattr(settings, "voice_id", None) if settings is not None else None
         addressing = (
@@ -175,10 +185,16 @@ def normalize_settings(settings) -> VoiceSettings:
             if settings is not None
             else _DEFAULT_BARGE_IN
         )
+        voice_model = (
+            getattr(settings, "voice_model", _DEFAULT_VOICE_MODEL)
+            if settings is not None
+            else _DEFAULT_VOICE_MODEL
+        )
     return VoiceSettings(
         voice_id=_clean_voice_id(voice_id),
         addressing=_clean_setting_str(addressing, _DEFAULT_ADDRESSING),
         barge_in=_clean_setting_str(barge_in, _DEFAULT_BARGE_IN),
+        voice_model=_clean_voice_model(voice_model),
     )
 
 
@@ -263,6 +279,7 @@ def serialize_record(guild_id, state: _GuildState) -> str:
         "voice_id": settings.voice_id,
         "addressing": settings.addressing,
         "barge_in": settings.barge_in,
+        "voice_model": settings.voice_model,
         "summary": _clip_summary(state.summary),
         "recent": [
             {
@@ -352,6 +369,9 @@ def _parse_legacy_lines(content: str) -> dict | None:
             continue
         if lower.startswith("barge_in:"):
             data["barge_in"] = stripped.split(":", 1)[1].strip()
+            continue
+        if lower.startswith("voice_model:"):
+            data["voice_model"] = stripped.split(":", 1)[1].strip()
             continue
         if lower in ("summary:", "earlier:"):
             mode = "summary"
