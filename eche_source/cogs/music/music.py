@@ -1814,11 +1814,17 @@ class Music(commands.Cog):
 
         try:
             _active_src = getattr(self.vc, "source", None)
+            # Music volume ("Eche, volume 5") scales only the music, per guild.
+            from voice.music_volume import MusicVolumeSource
+
+            volume_guild = getattr(getattr(ctx, "guild", None), "id", None)
+            if volume_guild is None:
+                volume_guild = getattr(getattr(self.vc, "guild", None), "id", None)
             if _active_src is not None and callable(getattr(_active_src, "set_music", None)):
-                _active_src.set_music(_AfterMusicSource(source, after_playback))
+                _active_src.set_music(MusicVolumeSource(_AfterMusicSource(source, after_playback), volume_guild))
                 path = "mixer"
             else:
-                self.vc.play(source, after=after_playback)
+                self.vc.play(MusicVolumeSource(source, volume_guild), after=after_playback)
                 path = "vc"
             self._log_start(ctx, current, path)
         except Exception as exc:

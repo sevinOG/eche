@@ -36,6 +36,26 @@ def _scale_pcm(frame: bytes, gain: float) -> bytes:
     return audioop.mul(frame, 2, gain)
 
 
+def _has_volume_wrapper(source) -> bool:
+    seen = 0
+    while source is not None and seen < 8:
+        if getattr(source, "music_volume_wrapper", False):
+            return True
+        source = getattr(source, "_inner", None)
+        seen += 1
+    return False
+
+
+def _scale_music_volume(frame: bytes, voice_client) -> bytes:
+    try:
+        from voice.music_volume import scale_music
+
+        guild_id = getattr(getattr(voice_client, "guild", None), "id", None)
+        return scale_music(frame, guild_id)
+    except Exception:
+        return frame
+
+
 def _mix_pcm(music: bytes, speech: bytes) -> bytes:
     """Add two s16le frames. audioop.add saturates at the int16 limits."""
     return audioop.add(music, speech, 2)
@@ -213,6 +233,10 @@ class MixingAudioSource(discord.AudioSource):
                 if music_frame is None:
                     music_frame = _SILENCE
                 ducked = _scale_pcm(music_frame, self._gain)
+                if music_before is not None and not _has_volume_wrapper(music_before):
+                    # A track that was already playing when voice chat wrapped
+                    # it has no volume wrapper; scale it here instead.
+                    ducked = _scale_music_volume(ducked, self._voice_client)
                 result = ducked if speech_frame is None else _mix_pcm(ducked, speech_frame)
 
         for utterance in finished:

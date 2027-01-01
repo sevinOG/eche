@@ -58,6 +58,75 @@ _NOT_A_QUERY = re.compile(
 )
 
 
+# --- music volume ----------------------------------------------------------
+# "volume" and likely Whisper mishearings ("voluke", "volum", "valume", ...).
+_VOLW = (
+    r"(?:volumes?|volumn|volume|volum|voluke|voluem|volyume|vollume|volim|volome|volme|"
+    r"valume|voulme|voulume|bolume|wolume)"
+)
+_NUM_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4,
+    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+_NUM = r"(?P<num>\d{1,3}|" + "|".join(sorted(_NUM_WORDS, key=len, reverse=True)) + r")"
+_VOL_SET = re.compile(
+    r"\b" + _VOLW + r"\b[\s,]*(?:(?:level|to|at|on|of|is)\s+)*" + _NUM + r"(?:\s*(?:%|percent))?\b"
+    r"|\b(?:set|put|change|make|turn)\b[^.?!]{0,12}\b" + _VOLW + r"\b[\s,]*(?:(?:level|to|at|on)\s+)*" + _NUM.replace("num>", "num2>") + r"\b"
+    r"|\b" + _NUM.replace("num>", "num3>") + r"\s+(?:on|for)\s+(?:the\s+)?" + _VOLW + r"\b",
+    re.I,
+)
+_VOL_UP = re.compile(
+    r"\b" + _VOLW + r"\s+up\b|\b(?:turn|crank|bump|bring|raise)\s+(?:the\s+|it\s+)?(?:music\s+)?" + _VOLW + r"\s+up\b"
+    r"|\b(?:raise|increase)\s+(?:the\s+)?(?:music\s+)?" + _VOLW + r"\b"
+    r"|\b(?:turn|crank)\s+(?:it|the music)\s+up\b|\bmusic\s+(?:up|louder)\b|\blouder\s+music\b",
+    re.I,
+)
+_VOL_DOWN = re.compile(
+    r"\b" + _VOLW + r"\s+down\b|\b(?:turn|bring|bring)\s+(?:the\s+|it\s+)?(?:music\s+)?" + _VOLW + r"\s+down\b"
+    r"|\b(?:lower|decrease|reduce)\s+(?:the\s+)?(?:music\s+)?" + _VOLW + r"\b"
+    r"|\bturn\s+(?:it|the music)\s+down\b|\bmusic\s+(?:down|quieter|softer)\b|\bquieter\s+music\b",
+    re.I,
+)
+_VOL_ASK = re.compile(
+    r"\b(?:what|which)(?:['\u2019]?s| is)?\s+(?:the\s+)?(?:music\s+)?" + _VOLW + r"\b"
+    r"|\b" + _VOLW + r"\s+(?:level|check)\b|^\s*(?:the\s+)?(?:music\s+)?" + _VOLW + r"\s*$",
+    re.I,
+)
+# Talking about someone's voice, not the music.
+_VOL_NOT_MUSIC = re.compile(r"\b(?:your|voice|speech|speaking|mic|microphone)\b", re.I)
+
+
+def _volume_number(word: str) -> int | None:
+    word = (word or "").lower()
+    if word.isdigit():
+        return int(word)
+    return _NUM_WORDS.get(word)
+
+
+def volume_intent(text: str) -> MusicIntent | None:
+    """Music volume request in an addressed clause, or None."""
+    clause = addressed_clause(text)
+    body = _ADDRESS_WAKE.sub(" ", clause)
+    body = " ".join(re.sub(r"[^\w\s'%\u2019]+", " ", body).lower().split())
+    if not body or not re.search(r"\b" + _VOLW + r"\b|\bmusic\b|\bturn (?:it|the music) (?:up|down)\b", body):
+        return None
+    if _VOL_NOT_MUSIC.search(body) and not re.search(r"\bmusic\b", body):
+        return None
+    m = _VOL_SET.search(body)
+    if m:
+        word = m.group("num") or m.group("num2") or m.group("num3")
+        n = _volume_number(word)
+        if n is not None:
+            return MusicIntent("volume", direct=True, query=str(n))
+    if _VOL_UP.search(body):
+        return MusicIntent("volume", direct=True, query="up")
+    if _VOL_DOWN.search(body):
+        return MusicIntent("volume", direct=True, query="down")
+    if _VOL_ASK.search(body):
+        return MusicIntent("volume", direct=True, query="show")
+    return None
+
+
 @dataclass
 class MusicIntent:
     action: str = ""        # skip, stop, pause, resume, queue, play
@@ -203,6 +272,9 @@ def music_intent(text: str) -> MusicIntent:
     if not line and not (text or "").strip():
         return MusicIntent()
     clause = addressed_clause(text)
+    vol = volume_intent(text)
+    if vol is not None:
+        return vol
     bare = _bare_body(clause)
     if bare and _BARE_PLAY.match(bare):
         if _BARE_RESUME.search(bare):
@@ -388,6 +460,8 @@ async def run_music(session, action: str, member, guild, channel, query: str = "
     ctx = _Ctx(author=member, guild=guild, channel=channel, voice_client=vc_session)
     action = (action or "").lower()
     try:
+        if action == "volume":
+            return _run_volume(guild, session, query)
         if action == "resume":
             vc = getattr(cog, "vc", None) or vc_session
             if vc is not None and getattr(vc, "is_paused", lambda: False)():
@@ -457,6 +531,35 @@ async def run_music(session, action: str, member, guild, channel, query: str = "
         dprint(f"[voice music] {action} failed: {type(exc).__name__}: {exc}")
         return MusicResult(False, "Sorry, that didn't work.")
     return MusicResult(False, "")
+
+
+def _run_volume(guild, session, query: str) -> MusicResult:
+    """Set, step or report the guild's music volume (1-10). Speech is untouched."""
+    from voice import music_volume as mv
+
+    gid = getattr(guild, "id", None)
+    if gid is None:
+        gid = getattr(session, "guild_id", None)
+    current = mv.get_level(gid)
+    query = (query or "").strip().lower()
+    if query == "show":
+        return MusicResult(True, f"The music volume is {current} out of 10.")
+    if query in ("up", "down"):
+        target = current + (1 if query == "up" else -1)
+        if target > mv.MAX_LEVEL:
+            return MusicResult(True, "The music is already at volume 10, the loudest.")
+        if target < mv.MIN_LEVEL:
+            return MusicResult(True, "The music is already at volume 1, the quietest.")
+        level = mv.set_level(gid, target)
+        return MusicResult(True, f"Music volume {level}.")
+    try:
+        wanted = int(query)
+    except ValueError:
+        return MusicResult(False, "Tell me a music volume from 1 to 10.")
+    if not mv.MIN_LEVEL <= wanted <= mv.MAX_LEVEL:
+        return MusicResult(False, "Music volume goes from 1 to 10.")
+    level = mv.set_level(gid, wanted)
+    return MusicResult(True, f"Music volume set to {level}.")
 
 
 def queue_summary(cog) -> str:

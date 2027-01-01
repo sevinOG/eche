@@ -744,7 +744,7 @@ class VoiceSession:
         music = getattr(g, "music", None)
         if music is not None and music.matched and music.direct:
             t_music = time.monotonic()
-            result = await vm.run_music(self, music.action, member, guild, channel)
+            result = await vm.run_music(self, music.action, member, guild, channel, music.query)
             await speak(result.spoken)
             stage_log.event(
                 f"voice music direct guild={self.guild_id} action={music.action} "
