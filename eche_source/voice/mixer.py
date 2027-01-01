@@ -90,6 +90,10 @@ class MixingAudioSource(discord.AudioSource):
         self._player_runs = 0
         self._last_after_error: str | None = None
         self._last_player_end: float | None = None
+        # Music sources whose natural end the mixer has already reported.
+        self._music_end_reported: set[int] = set()
+        self._last_music_frame: float | None = None
+        self._music_started: float | None = None
         if music is not None:
             self.set_music(music)
 
@@ -101,10 +105,14 @@ class MixingAudioSource(discord.AudioSource):
             raise TypeError(
                 "MixingAudioSource needs a PCM music source; Opus passthrough cannot be mixed with speech"
             )
+        import time
+
         with self._lock:
             previous = self._music
             self._music = source
             self._music_ended = False
+            self._music_started = time.monotonic() if source is not None else None
+            self._last_music_frame = None
         if previous is not None and previous is not source:
             try:
                 previous.cleanup()
@@ -112,6 +120,47 @@ class MixingAudioSource(discord.AudioSource):
                 pass
         if source is not None:
             self._ensure_playing()
+
+    def music_state(self) -> dict:
+        """Snapshot for the music player: is a track loaded, has it ended, and
+        how long since the mixer last got a music frame (seconds, or None)."""
+        import time
+
+        with self._lock:
+            music = self._music
+            ended = self._music_ended
+            last = self._last_music_frame if self._last_music_frame is not None else self._music_started
+        since = None if last is None else max(0.0, time.monotonic() - last)
+        return {
+            "has_music": music is not None,
+            "ended": bool(music is not None and ended),
+            "since_frame_s": since,
+            "source": music,
+        }
+
+    def _notify_music_end(self, music) -> None:
+        """Tell a wrapped music source that it ended, once per source.
+
+        Sources the music player starts through ``set_music`` report their own
+        end. A track that was already playing when voice chat wrapped it does
+        not, and the player's own ``after`` only runs when the mixer stops,
+        which speech can hold off. So the mixer reports that end itself.
+        """
+        notify = getattr(music, "notify_mixer_end", None)
+        if not callable(notify):
+            return
+        key = id(music)
+        with self._lock:
+            if key in self._music_end_reported:
+                return
+            self._music_end_reported.add(key)
+            if len(self._music_end_reported) > 64:
+                self._music_end_reported.clear()
+                self._music_end_reported.add(key)
+        try:
+            notify(None)
+        except Exception:
+            pass
 
     def play_speech(self, pcm: bytes) -> asyncio.Future:
         try:
@@ -139,6 +188,7 @@ class MixingAudioSource(discord.AudioSource):
 
     def read(self) -> bytes:
         finished: list[_Utterance] = []
+        newly_ended = None
         with self._lock:
             if self._cleaned:
                 return b""
@@ -147,7 +197,14 @@ class MixingAudioSource(discord.AudioSource):
             speaking = speech_frame is not None
             self._step_gain_locked(speaking)
 
+            music_before = self._music
+            was_ended = self._music_ended
             music_frame, music_eof = self._take_music_frame_locked()
+            newly_ended = (
+                music_before
+                if (music_eof and not was_ended and music_before is not None and self._music is music_before)
+                else None
+            )
             music_idle = self._music is None or music_eof
             if music_idle and not speaking and not self._speech:
                 result = b""
@@ -159,6 +216,8 @@ class MixingAudioSource(discord.AudioSource):
 
         for utterance in finished:
             self._resolve_future(utterance)
+        if newly_ended is not None:
+            self._notify_music_end(newly_ended)
         if result:
             self._frames_out += 1
             if speaking:
@@ -300,6 +359,9 @@ class MixingAudioSource(discord.AudioSource):
         if not data:
             self._music_ended = True
             return None, True
+        import time
+
+        self._last_music_frame = time.monotonic()
         return _pad_frame(data), False
 
     def _take_speech_frame_locked(self) -> tuple[bytes | None, list[_Utterance]]:
@@ -360,6 +422,7 @@ def attach_or_wrap(voice_client) -> MixingAudioSource:
     mixer = MixingAudioSource()
     mixer._voice_client = voice_client
     if current is not None:
+        current = _adopt_player_after(voice_client, current)
         mixer.set_music(current)
         _swap_player_source(voice_client, mixer)
     else:
@@ -380,3 +443,71 @@ def _swap_player_source(voice_client, mixer: MixingAudioSource) -> None:
     player = getattr(voice_client, "_player", None)
     if player is not None:
         player.source = mixer
+
+
+class _AdoptedMusicSource(discord.AudioSource):
+    """A track that was playing before voice chat wrapped it in the mixer.
+
+    Reports its end (or its cleanup, e.g. ?skip via ``set_music(None)``) to the
+    ``after`` callback the track was started with, once.
+    """
+
+    reports_music_end = True
+
+    def __init__(self, inner: discord.AudioSource, after) -> None:
+        self._inner = inner
+        self._after = after
+        self._fired = False
+        self._lock = threading.Lock()
+        self._process = getattr(inner, "_process", None)
+
+    def _fire(self, err=None) -> None:
+        with self._lock:
+            if self._fired:
+                return
+            self._fired = True
+        if callable(self._after):
+            try:
+                self._after(err)
+            except Exception:
+                pass
+
+    def notify_mixer_end(self, err=None) -> None:
+        self._fire(err)
+
+    def read(self) -> bytes:
+        try:
+            data = self._inner.read()
+        except Exception as exc:
+            self._fire(exc)
+            return b""
+        if not data:
+            self._fire(None)
+        return data
+
+    def is_opus(self) -> bool:
+        return bool(getattr(self._inner, "is_opus", lambda: False)())
+
+    def cleanup(self) -> None:
+        try:
+            self._inner.cleanup()
+        finally:
+            self._fire(None)
+
+
+def _adopt_player_after(voice_client, music):
+    """Wrap a track started with ``vc.play(source, after=...)`` so its end is
+    reported by the source itself, and stop the player thread from calling the
+    same ``after`` again when the mixer goes idle."""
+    if getattr(music, "reports_music_end", False):
+        return music
+    player = getattr(voice_client, "_player", None)
+    after = getattr(player, "after", None) if player is not None else None
+    if after is None or not callable(after):
+        return music
+    wrapped = _AdoptedMusicSource(music, after)
+    try:
+        player.after = None
+    except Exception:
+        pass
+    return wrapped

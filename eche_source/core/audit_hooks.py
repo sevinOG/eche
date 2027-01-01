@@ -20,6 +20,7 @@ LISTENER_SUCCESS_ALLOWLIST: dict[str, str] = {
 # loop. Each entry must have a reason. Names with a probe in
 # BACKGROUND_PROBES are checked by calling the probe instead.
 BACKGROUND_ALLOWLIST: dict[str, str] = {
+    "_watchdog_loop": "music queue watchdog; only re-runs the player's own advance, which writes the music-after-playback audit row and a music advance log line",
     "_watch_asset_mode": "polls read_asset_mode; toggle changes are audited and probed via save_all",
     "_work": "core.local_queue worker; every job it runs is a chat or watch call that writes its own api/tool audit row",
     "_run": "core.turn_order summary wrapper; the LLM posts it makes write their own api audit rows",
