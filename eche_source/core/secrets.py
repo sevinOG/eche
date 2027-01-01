@@ -34,6 +34,8 @@ SECRET_KEYS = (
 
 PUBLIC_KEYS = (
     "home_server_id",
+    "bot_name",            # display/wake name; blank uses "Eche"
+    "bot_extra_names",     # comma-separated generic wake names; blank uses "bot, robot", "none" clears
     "groq_model",          # active model → GROQ_MODEL env (for client.py)
     "cloud_model",         # Cloud (Groq) model id
     "ollama_model",        # Local Ollama model id
@@ -1089,6 +1091,11 @@ def save_all(data: dict[str, Any], root: str | None = None, *, allow_runtime_pat
 
     _save_public(root, public)
     _save_encrypted_secrets(root, secrets)
+    try:
+        from core.bot_identity import reset_identity_cache
+        reset_identity_cache()
+    except Exception:
+        pass
     try:
         from core.audit import record, safe_activity
         fields = {}

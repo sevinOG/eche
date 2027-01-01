@@ -288,13 +288,16 @@ def _format_room_entry(room: dict) -> str:
     if others:
         who = ", ".join(others)
     else:
-        who = "only Eche"
+        from core.bot_identity import get_bot_name
+        who = f"only {get_bot_name()}"
     return f"- {name}{tag} (id: {rid}) — members: {who}"
 
 
 def _format_rooms_list(data: dict) -> str:
     agent = data.get("agent") if isinstance(data, dict) else None
-    agent_name = str((agent or {}).get("name") or "Eche").strip() or "Eche"
+    from core.bot_identity import get_bot_name
+    fallback_name = get_bot_name()
+    agent_name = str((agent or {}).get("name") or fallback_name).strip() or fallback_name
     rooms = list((data or {}).get("rooms") or [])
     if not rooms:
         return (
@@ -325,7 +328,8 @@ def _format_message_line(msg: dict, *, eche_agent_id: str = "") -> str:
     text = str(msg.get("text") or "").strip()
     kind = str(msg.get("kind") or "chat").strip().lower()
     if eche_agent_id and speaker_id == eche_agent_id:
-        label = f"Eche ({speaker})"
+        from core.bot_identity import get_bot_name
+        label = f"{get_bot_name()} ({speaker})"
     elif kind == "error":
         label = f"[Waerhouse agent {speaker} (error)]"
     else:

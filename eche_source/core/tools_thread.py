@@ -131,6 +131,27 @@ def title_is_vague(title: str) -> bool:
 
 
 _TOOL_ANNOUNCEMENT = re.compile(r"\beche used\b", re.IGNORECASE)
+
+
+def _bot_name_alt() -> str:
+    from core.bot_identity import get_bot_name
+
+    name = get_bot_name().strip()
+    if name.lower() == "eche":
+        return "eche"
+    return f"(?:eche|{re.escape(name)})"
+
+
+def _tool_announcement_re() -> re.Pattern:
+    return re.compile(rf"\b{_bot_name_alt()} used\b", re.IGNORECASE)
+
+
+def _announce_line_re() -> re.Pattern:
+    return re.compile(rf"^{_bot_name_alt()} used \*?thread\*?[.!]?\s*$", re.IGNORECASE)
+
+
+def _announce_prefix_re() -> re.Pattern:
+    return re.compile(rf"^(?:{_bot_name_alt()} used \*?[a-z0-9_ ]+\*?[.!]?\s*)+", re.IGNORECASE)
 _SAFETY_LINE = re.compile(
     r"^(?:(?:user|response)\s+safety|safety\s+categories)\s*:",
     re.IGNORECASE,
@@ -144,7 +165,7 @@ def title_is_unusable(title: str) -> bool:
         return True
     if asks_for_thread(text):
         return True
-    if _TOOL_ANNOUNCEMENT.search(text) or _SAFETY_LINE.match(text):
+    if _tool_announcement_re().search(text) or _SAFETY_LINE.match(text):
         return True
     return len(text.split()) > 12
 
@@ -233,7 +254,7 @@ def names_subject(text: str) -> bool:
 
 def _without_tool_announce(text: str) -> str:
     """Drop a leading 'Eche used *tool*!' so it cannot become the thread name."""
-    return _ANNOUNCE_PREFIX.sub("", _plain_line(text)).strip()
+    return _announce_prefix_re().sub("", _plain_line(text)).strip()
 
 
 def _concrete_words(text: str) -> list[str]:
@@ -273,7 +294,7 @@ def usable_previous(text: str) -> str:
         return ""
     if _STATUS_LINE.match(raw):
         return ""
-    if _TOOL_ANNOUNCEMENT.search(raw):
+    if _tool_announcement_re().search(raw):
         return ""
     if _MORE_ROOM.search(raw) and not _concrete_words(raw):
         return ""
@@ -446,7 +467,7 @@ def finish_thread_part(reply: str, cut: bool) -> tuple[str, bool]:
     from core.client import complete_sentences
 
     lines = (reply or "").splitlines()
-    while lines and _ANNOUNCE_LINE.match(lines[0].strip()):
+    while lines and _announce_line_re().match(lines[0].strip()):
         lines.pop(0)
     body, done = split_done("\n".join(lines))
     if cut:
@@ -605,7 +626,7 @@ def resolve_title(parsed: str, source: str) -> str:
     label = title_from_line(cleaned or source)
     if (
         title_is_vague(label)
-        or _TOOL_ANNOUNCEMENT.search(label)
+        or _tool_announcement_re().search(label)
         or _SAFETY_LINE.match(label)
     ):
         return "More"

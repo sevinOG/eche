@@ -148,8 +148,10 @@ def _name_hint() -> dict:
 
     ECHE_VOICE_STT_HINT overrides the hint text; set it to "off" to disable.
     """
+    from core.bot_identity import whisper_initial_prompt
+
     raw = os.environ.get("ECHE_VOICE_STT_HINT")
-    hint = "Eche (pronounced ecchi)" if raw is None else raw.strip()
+    hint = whisper_initial_prompt() if raw is None else raw.strip()
     if not hint or hint.lower() in ("off", "none", "0"):
         return {}
     # initial_prompt, not hotwords: in faster-whisper hotwords switch decoding to

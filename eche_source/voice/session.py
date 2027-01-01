@@ -26,10 +26,8 @@ from voice.turns import TurnConfig, TurnCoordinator, Utterance
 from voice.voice_message import fetch_voice_audio, is_voice_message, send_voice_reply
 from voice.voices import default_voice_id
 
-_VOICE_SYSTEM_HINT = (
-    "You are speaking live in a Discord voice channel. "
-    "Your name is Eche. People may also address you as bot, robot, or Echelon; "
-    "those refer to you, but your name remains Eche. "
+_VOICE_SYSTEM_PREFIX = "You are speaking live in a Discord voice channel. "
+_VOICE_SYSTEM_SUFFIX = (
     "Reply in 1 or 2 short, natural spoken sentences, unless the speaker asks for detail. "
     "Start with a short sentence. "
     "Do not use markdown, bullet points, code blocks, links, or emojis. "
@@ -39,6 +37,18 @@ _VOICE_SYSTEM_HINT = (
     "unless the speaker asks about them. "
     "Earlier lines are labeled by speaker; use them only to understand what the latest speech refers to."
 )
+_VOICE_SYSTEM_HINT = (
+    _VOICE_SYSTEM_PREFIX
+    + "Your name is Eche. People may also address you as bot, robot, or Echelon; "
+    + "those refer to you, but your name remains Eche. "
+    + _VOICE_SYSTEM_SUFFIX
+)
+
+
+def voice_system_hint() -> str:
+    from core.bot_identity import voice_identity_prompt
+
+    return _VOICE_SYSTEM_PREFIX + voice_identity_prompt() + _VOICE_SYSTEM_SUFFIX
 
 # Voice context caps. The live exchange right before the latest speech comes
 # first; the compacted "Earlier:" summary only rides along when it shares a
@@ -67,9 +77,12 @@ _WORD = re.compile(r"[0-9a-zÀ-ɏ]+")
 
 
 def _topic_words(text: str) -> set[str]:
+    from core.bot_identity import get_bot_name
+
+    bot_low = get_bot_name().strip().lower()
     return {
         w for w in _WORD.findall((text or "").lower())
-        if len(w) >= 4 and w not in _TOPIC_STOPWORDS
+        if len(w) >= 4 and w not in _TOPIC_STOPWORDS and w != bot_low
     }
 
 
@@ -1384,6 +1397,7 @@ class VoiceManager:
         if prompt_override is not None:
             prompt = prompt_override
         caps_line = await self._capabilities_line(guild_id, lead_uid)
+        _VOICE_SYSTEM_HINT = voice_system_hint()
         turn = await call_groq_turn(
             prompt,
             user_id=lead_uid,
@@ -1467,6 +1481,7 @@ class VoiceManager:
         if tools:
             extra["tools"] = tools
             extra["include_tool_note"] = include_tool_note
+        _VOICE_SYSTEM_HINT = voice_system_hint()
         gen = stream_voice_reply(
             prompt,
             user_id=lead_uid,

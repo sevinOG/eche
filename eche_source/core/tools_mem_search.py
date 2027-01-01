@@ -151,7 +151,10 @@ def mentioned_targets(message, bot=None) -> list:
             if key in seen:
                 continue
             # "@Eche" typed by name is Eche itself.
+            from core.bot_identity import get_bot_name
             bot_user = getattr(bot, "user", None)
+            if key[1:] == get_bot_name().casefold():
+                continue
             if bot_user is not None and key[1:] in _names_of(bot_user):
                 continue
             seen.add(key)
@@ -202,8 +205,14 @@ def wants_mem_search(text: str) -> bool:
     someone something, or a reply that asks about nobody, is not one."""
     raw = " ".join((text or "").split())
     raw = re.sub(r"^(?:<@!?\d+>\s*)+", "", raw)
+    from core.bot_identity import get_bot_name
+    bot_low = get_bot_name().strip().lower()
     if _ADDRESS_THEM.search(raw):
         return False
+    if bot_low != "eche":
+        stripped = re.sub(rf"^(?:(?:please|pls|hey|yo|ok|okay|now|and|also|{re.escape(bot_low)})[,\s]+)+", "", raw, flags=re.IGNORECASE)
+        if stripped != raw and _ADDRESS_THEM.search(stripped):
+            return False
     return asks_about_mentions(raw)
 
 

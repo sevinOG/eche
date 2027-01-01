@@ -168,8 +168,11 @@ def best_tools(g: Gate, limit: int = 2) -> set:
 
 
 def latest_text(utterances) -> str:
+    from core.bot_identity import get_bot_name
+
+    prefix = f"{get_bot_name()}, "
     return " ".join(
-        ("Eche, " + u.text) if getattr(u, "followup_to_name", False) else u.text
+        (prefix + u.text) if getattr(u, "followup_to_name", False) else u.text
         for u in (utterances or ())
         if getattr(u, "text", "")
     )

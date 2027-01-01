@@ -163,16 +163,18 @@ async def handle(bot, line: str) -> dict[str, Any]:
     if action in ("set", "leave"):
         gid = int(args[0])
         guild = bot.get_guild(gid) if hasattr(bot, "get_guild") else None
+        from core.bot_identity import get_bot_name
+        bot_name = get_bot_name()
         if guild is None:
-            error = "Eche is not in that server."
+            error = f"{bot_name} is not in that server."
         elif action == "leave":
             res = await manager.stop_session(gid)
             if not getattr(res, "was_active", False):
                 note = "Voice chat was already off."
             elif getattr(res, "stayed_for_music", False):
-                note = "Voice chat off. Eche stays in the channel while music plays."
+                note = f"Voice chat off. {bot_name} stays in the channel while music plays."
             else:
-                note = "Voice chat off. Eche left the voice channel."
+                note = f"Voice chat off. {bot_name} left the voice channel."
         else:
             voice_id, addressing, barge_in = args[1:4]
             voice_model = args[4] if len(args) == 5 else KEEP

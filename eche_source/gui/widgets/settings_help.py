@@ -4,6 +4,25 @@
 from __future__ import annotations
 
 FIELD_HELP: dict[str, tuple[str, str]] = {
+    "bot_name": (
+        "Bot name",
+        "### What is this?\n"
+        "The name the bot uses in its persona, voice system prompt, tool announcements "
+        "(`*name* used *tool*!`), Whisper speech-to-text hint, and voice wake detection.\n\n"
+        "### Automatic Eche mode\n"
+        "When set to **Eche** (or left blank), all Eche-specific Whisper spelling rules, "
+        "the pronunciation hint, and **Echelon** as a wake word are active automatically. "
+        "When set to any other name (like **Dave**), those Eche-specific rules switch off "
+        "automatically and generic direct-address matching applies instead. Changes apply live on Save.",
+    ),
+    "bot_extra_names": (
+        "Extra names (generic wake words)",
+        "### What is this?\n"
+        "Optional comma-separated generic wake words the bot also answers to in voice chat "
+        "(default: `bot, robot`). They only count when used as a direct address, not in "
+        "third-person sentences like `the bot is broken`.\n\n"
+        "Clear the field and click **Save Settings** to disable all extra wake words.",
+    ),
     "discord_token": (
         "Discord Bot Token (the bot’s password)",
         "### What is this?\n"

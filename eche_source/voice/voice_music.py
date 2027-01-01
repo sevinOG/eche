@@ -19,7 +19,20 @@ from core.debuglog import dprint
 
 _AP = r"['\u2019]?"
 _TAIL = r"[\s,.!?]*(?:please[\s,.!?]*)?$"
-_LEAD = r"^(?:(?:hey|ok|okay|yo|so|and|now|please|eche|ecchi|can you|could you|would you|will you)\s+)*"
+_LEAD_BASE = r"hey|ok|okay|yo|so|and|now|please|can you|could you|would you|will you"
+
+
+def _lead_pattern() -> str:
+    from core.bot_identity import get_bot_name, get_extra_names, is_default_eche_name
+
+    parts = [_LEAD_BASE]
+    if is_default_eche_name():
+        parts.extend(["eche", "ecchi"])
+    else:
+        parts.append(re.escape(get_bot_name()))
+    for extra in get_extra_names():
+        parts.append(re.escape(extra))
+    return r"^(?:(?:" + "|".join(parts) + r")[,\s]+)*"
 
 # "next song", "play the next one", "skip this track" -> skip the current track.
 _NEXT = re.compile(
@@ -163,13 +176,14 @@ class _ContextualWake:
 
     @staticmethod
     def spans(text: str) -> list[tuple[int, int]]:
+        from core.bot_identity import is_default_eche_name
         from voice.turns import extended_wake_spans, leading_actually_spans
 
-        spans = sorted(
-            [m.span() for m in _WAKE.finditer(text)]
-            + leading_actually_spans(text)
-            + extended_wake_spans(text)
-        )
+        raw_spans = list(extended_wake_spans(text))
+        if is_default_eche_name():
+            raw_spans.extend(m.span() for m in _WAKE.finditer(text))
+            raw_spans.extend(leading_actually_spans(text))
+        spans = sorted(raw_spans)
         out: list[tuple[int, int]] = []
         for start, end in spans:
             if out and start < out[-1][1]:
@@ -229,15 +243,15 @@ def addressed_clause(text: str) -> str:
 
 
 def _trailing_nickname_clause(clause: str) -> str | None:
-    """Move a final nickname to the front: "skip it, bot" -> "bot, skip it"."""
-    from voice.turns import _is_nickname_wake
+    """Move a final wake name to the front: "skip it, bot" -> "bot, skip it"."""
+    from voice.turns import is_trailing_wake_name
 
     spans = _ADDRESS_WAKE.spans(clause)
     if not spans:
         return None
     start, end = spans[-1]
     name = clause[start:end]
-    if not _is_nickname_wake(name.lower()) or re.search(r"\w", clause[end:]):
+    if not is_trailing_wake_name(name) or re.search(r"\w", clause[end:]):
         return None
     before = clause[:start].strip()
     chunks = [c.strip() for c in before.split(",") if re.search(r"\w", c)]
@@ -281,7 +295,7 @@ def music_intent(text: str) -> MusicIntent:
             return MusicIntent("resume", direct=True)
         return MusicIntent("play", direct=True)
     line = " ".join(clause.split())
-    body = re.sub(_LEAD, "", line, flags=re.I)
+    body = re.sub(_lead_pattern(), "", line, flags=re.I)
     if _NEXT.search(body):
         return MusicIntent("skip", direct=True)
     if _STOP.search(body):
@@ -606,7 +620,8 @@ def named_clauses_text(utterances) -> str:
             part = part.strip()
             if part:
                 if first and not is_addressed_to_bot(part):
-                    part = "Eche, " + part
+                    from core.bot_identity import get_bot_name
+                    part = f"{get_bot_name()}, " + part
                 first = False
                 clauses.append((sid, part))
     kept: list[str] = []

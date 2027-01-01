@@ -42,6 +42,19 @@ def is_old_default(text: str) -> bool:
     return any(body == " ".join(old.split()) for old in _OLD_DEFAULTS)
 
 
+def default_personality(name: str | None = None) -> str:
+    from core.bot_identity import get_bot_name
+
+    actual = (get_bot_name() if name is None else str(name or "")).strip() or "Eche"
+    if actual == "Eche":
+        return DEFAULT_PERSONALITY
+    return DEFAULT_PERSONALITY.replace("You are Eche,", f"You are {actual},", 1)
+
+
+def _is_current_default(text: str) -> bool:
+    return " ".join((text or "").split()) == " ".join(DEFAULT_PERSONALITY.split())
+
+
 def get_personality_prompt() -> str:
     path = personality_path()
     try:
@@ -53,12 +66,14 @@ def get_personality_prompt() -> str:
                     save_personality_prompt(DEFAULT_PERSONALITY)
                 except Exception:
                     pass
-                return DEFAULT_PERSONALITY
+                return default_personality()
+            if text and _is_current_default(text):
+                return default_personality()
             if text:
                 return text
     except Exception:
         pass
-    return DEFAULT_PERSONALITY
+    return default_personality()
 
 
 def save_personality_prompt(text: str) -> str:

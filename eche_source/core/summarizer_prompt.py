@@ -363,6 +363,15 @@ def live_user_template() -> str:
     return DEFAULT_SUMMARIZER_PROMPT.strip()
 
 
+def _apply_bot_name(template: str) -> str:
+    from core.bot_identity import get_bot_name
+
+    name = get_bot_name()
+    if name == "Eche":
+        return template
+    return template.replace("Eche", name)
+
+
 def _fill(template: str, values: dict[str, str]) -> str:
     """One pass, so text inside a value is never treated as a placeholder."""
     import re
@@ -382,7 +391,7 @@ def build_user_fold_prompt(existing_memory: str, conversation: str) -> str:
     from core.content_filter import slur_rule
 
     body = _fill(
-        slur_rule(live_user_template()),
+        slur_rule(_apply_bot_name(live_user_template())),
         {
             "existing_memory": (existing_memory or "").strip() or "(none yet)",
             "conversation": (conversation or "").strip() or "(none)",
@@ -394,7 +403,7 @@ def build_user_fold_prompt(existing_memory: str, conversation: str) -> str:
 def build_self_fold_prompt(existing_memory: str, conversation: str) -> str:
     """Eche's memory of its own outputs with this person."""
     body = _fill(
-        SELF_MEMORY_PROMPT,
+        _apply_bot_name(SELF_MEMORY_PROMPT),
         {
             "existing_memory": (existing_memory or "").strip() or "(none yet)",
             "conversation": (conversation or "").strip() or "(none)",
@@ -413,7 +422,7 @@ def build_migration_prompt(side: str, legacy_text: str) -> str:
 
 def build_episode_prompt(transcript: str, when: str, turns: int) -> str:
     body = _fill(
-        EPISODE_PROMPT,
+        _apply_bot_name(EPISODE_PROMPT),
         {"transcript": (transcript or "").strip() or "(none)", "when": when, "turns": str(int(turns))},
     )
     return f"{memory_rules()}\n\n{body}"

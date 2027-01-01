@@ -188,7 +188,7 @@ def notes_fallback(notes: str, limit: int = 600) -> str:
 # Bracketed records the model types in imitation of the real tool notes:
 # "[Watched the video from this message]", "[I used watch_video]".
 _MARKER = re.compile(
-    r"\[\s*(?:I\s+|Eche\s+)?(?:used|watched|watching|listened|listening|looked|viewed|saw|heard|"
+    r"\[\s*(?:I\s+|[A-Za-z0-9_]+\s+)?(?:used|watched|watching|listened|listening|looked|viewed|saw|heard|"
     r"searched|opened|ran|called|played|posted|checked|analy[sz]ed|transcribed)\b[^\[\]\n]{0,200}\]",
     re.I,
 )
@@ -234,7 +234,7 @@ NOT_WATCHED = (
 
 
 _WATCH_MARKER = re.compile(
-    r"\[\s*(?:I\s+|Eche\s+)?(?:watched|watching|listened|listening|used\s+watch_video)", re.I
+    r"\[\s*(?:I\s+|[A-Za-z0-9_]+\s+)?(?:watched|watching|listened|listening|used\s+watch_video)", re.I
 )
 
 

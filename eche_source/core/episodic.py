@@ -585,10 +585,12 @@ def _transcript(episode: dict) -> str:
             rows.append(f"{who}: {text}")
         tools = [str(t) for t in (turn.get("tools") or []) if str(t).strip()]
         if tools:
-            rows.append(f"[Eche used {', '.join(tools)}]")
+            from core.bot_identity import get_bot_name
+            rows.append(f"[{get_bot_name()} used {', '.join(tools)}]")
         reply = clean_memory_text(_clip_text(turn.get("reply") or "", _TURN_CHARS))
         if reply:
-            rows.append(f"Eche: {reply}")
+            from core.bot_identity import get_bot_name
+            rows.append(f"{get_bot_name()}: {reply}")
     return "\n".join(rows)
 
 
