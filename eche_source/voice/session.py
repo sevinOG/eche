@@ -502,7 +502,7 @@ class VoiceSession:
         if self._in_flight_task is not None and not self._in_flight_task.done():
             return
         lead_speaker = utterances[-1].speaker_id
-        self.coordinator.mark_generation_started(speaker_id=lead_speaker)
+        self.coordinator.mark_generation_started(speaker_id=lead_speaker, utterances=tuple(utterances))
         self._in_flight_task = asyncio.create_task(
             self._run_turn(utterances, lead_speaker),
             name=f"eche-voice-turn-{self.guild_id}",
@@ -566,6 +566,9 @@ class VoiceSession:
                     # No mixer: play sentences one after another on the voice client.
                     if timing["first_audio_ms"] is None:
                         timing["first_audio_ms"] = (time.monotonic() - t_start) * 1000.0
+                        note = getattr(self.coordinator, "note_reply_audio_started", None)
+                        if note is not None:
+                            note()
                     await self._play_pcm(pcm)
                     pcm_total += len(pcm)
                     sentences_spoken += 1
@@ -575,6 +578,9 @@ class VoiceSession:
                 fut = self._queue_pcm(pcm)
                 if timing["first_audio_ms"] is None:
                     timing["first_audio_ms"] = (time.monotonic() - t_start) * 1000.0
+                    note = getattr(self.coordinator, "note_reply_audio_started", None)
+                    if note is not None:
+                        note()
                     stage_log.event(
                         f"tts first sentence queued guild={self.guild_id} chars={len(sentence)} pcm_bytes={len(pcm)}"
                     )
