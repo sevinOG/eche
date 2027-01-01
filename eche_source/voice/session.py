@@ -16,6 +16,7 @@ from voice import PCM_CHANNELS, PCM_FRAME_BYTES, PCM_SAMPLE_RATE, PCM_SAMPLE_WID
 from voice.capabilities import VoiceCaps, probe_voice_caps
 from voice.context_store import VoiceContextStore, VoiceSettings
 from voice.mixer import MixingAudioSource, attach_or_wrap
+from voice.speech_gain import amplify_speech
 from voice.receiver import SpeechSegment, VADConfig, VoiceReceiver, voice_recv_available
 from voice import stt_backlog
 from voice.stt_backlog import QueuedSegment
@@ -987,7 +988,7 @@ class VoiceSession:
         import discord
 
         done = asyncio.get_running_loop().create_future()
-        src = discord.PCMAudio(io.BytesIO(pcm))
+        src = discord.PCMAudio(io.BytesIO(amplify_speech(pcm)))
         errors: list[str] = []
 
         def _after(_err):

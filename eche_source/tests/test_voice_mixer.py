@@ -11,6 +11,7 @@ import discord
 
 from voice import PCM_CHANNELS, PCM_FRAME_BYTES, PCM_SAMPLE_RATE
 from voice.mixer import ATTACK_FRAMES, RELEASE_FRAMES, MixingAudioSource, attach_or_wrap
+from voice.speech_gain import amplify_speech
 
 SAMPLES_PER_FRAME = PCM_FRAME_BYTES // 2  # stereo int16
 
@@ -137,7 +138,7 @@ def test_speech_only_plays_queued_pcm():
         return frames
 
     frames = asyncio.run(body())
-    assert b"".join(frames) == speech
+    assert b"".join(frames) == amplify_speech(speech)
     assert mixer.read() == b""
 
 
@@ -310,7 +311,7 @@ def test_play_speech_restarts_idle_player():
 
     frame = asyncio.run(body())
     assert vc.play_calls == 2
-    assert frame == speech
+    assert frame == amplify_speech(speech)
 
 
 def test_attach_or_wrap_rejects_opus_passthrough():
@@ -338,7 +339,7 @@ def test_partial_speech_frame_is_padded():
 
     frame = asyncio.run(body())
     assert len(frame) == PCM_FRAME_BYTES
-    assert frame[:100] == pcm
+    assert frame[:100] == amplify_speech(pcm)
     assert frame[100:] == b"\x00" * (PCM_FRAME_BYTES - 100)
 
 
@@ -477,4 +478,4 @@ def test_player_cleanup_keeps_speech_queued_during_exit():
         await asyncio.wait_for(fut, 1)
         return first
 
-    assert asyncio.run(body()) == speech[:PCM_FRAME_BYTES]
+    assert asyncio.run(body()) == amplify_speech(speech)[:PCM_FRAME_BYTES]

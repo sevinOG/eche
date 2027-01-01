@@ -11,6 +11,7 @@ import discord
 
 from voice import PCM_FRAME_BYTES
 from voice import stage_log
+from voice.speech_gain import amplify_speech
 
 # 20 ms Discord frames. Attack is short so speech is intelligible quickly;
 # release is a little longer so music does not jump back.
@@ -63,7 +64,7 @@ class _Utterance:
 class MixingAudioSource(discord.AudioSource):
     """Mix optional music PCM with queued speech, ducking music under speech."""
 
-    duck_level: float = 0.25
+    duck_level: float = 0.18
 
     def __init__(
         self,
@@ -169,7 +170,7 @@ class MixingAudioSource(discord.AudioSource):
         except RuntimeError:
             loop = None
             future = asyncio.Future()
-        payload = bytes(pcm or b"")
+        payload = amplify_speech(bytes(pcm or b""))
         utterance = _Utterance(payload, future, loop)
         with self._lock:
             if self._cleaned or not payload:
