@@ -17,6 +17,8 @@ from voice.capabilities import VoiceCaps, probe_voice_caps
 from voice.context_store import VoiceContextStore, VoiceSettings
 from voice.mixer import MixingAudioSource, attach_or_wrap
 from voice.receiver import SpeechSegment, VADConfig, VoiceReceiver, voice_recv_available
+from voice import stt_backlog
+from voice.stt_backlog import QueuedSegment
 from voice.stt import STTBackend, Transcript, get_stt
 from voice.tts import TTSBackend, get_tts
 from voice.turns import TurnConfig, TurnCoordinator, Utterance
@@ -198,6 +200,21 @@ class VoiceSession:
         # (speaker_id, utterance ts) -> dict of timing for that segment.
         self._seg_timing: dict[tuple[int, float], dict[str, float]] = {}
         self._stt_pending = 0
+        # Segments waiting for speech-to-text, in arrival order. One worker
+        # drains it, joining and dropping as the backlog needs.
+        self._stt_queue: list[QueuedSegment] = []
+        self._stt_running: list[QueuedSegment] = []
+        self._stt_seq = 0
+        self._stt_wake: asyncio.Event | None = None
+        self._stt_worker_task: asyncio.Task | None = None
+        # speaker_id -> monotonic time they last addressed Eche.
+        self._addressed_at: dict[int, float] = {}
+        # speaker_id -> monotonic time of their last finished transcript.
+        self._speaker_done_at: dict[int, float] = {}
+        # Fast path: speaker of the latest transcript that wants a reply, and
+        # when that transcript finished.
+        self._fast_speaker: int | None = None
+        self._fast_since: float | None = None
         self._poller_task: asyncio.Task | None = None
         self._last_flush_ts: float = time.monotonic()
 
@@ -220,15 +237,88 @@ class VoiceSession:
         if not self.active:
             stage_log.bump("segments_dropped_inactive")
             return
+        why = stt_backlog.skip_reason(
+            segment, energy_threshold=float(getattr(self.receiver.tracker.config, "energy_threshold", 450.0))
+        )
+        if why:
+            stage_log.bump("dropped")
+            stage_log.event(
+                f"stt skip guild={self.guild_id} speaker={segment.speaker_id} reason={why} "
+                f"audio_s={float(getattr(segment, 'duration_s', 0.0) or 0.0):.2f}"
+            )
+            return
         # Counted from dispatch (not from worker start) so a turn does not start
         # while an earlier segment is still waiting for speech-to-text.
         self._stt_pending += 1
-        task = asyncio.create_task(
-            self._process_segment(segment),
-            name=f"eche-voice-seg-{self.guild_id}-{segment.speaker_id}",
+        self._stt_seq += 1
+        self._stt_queue.append(QueuedSegment(segment=segment, queued_ts=time.monotonic(), seq=self._stt_seq))
+        self._ensure_stt_worker()
+        if self._stt_wake is not None:
+            self._stt_wake.set()
+
+    def _ensure_stt_worker(self) -> None:
+        if self._stt_wake is None:
+            self._stt_wake = asyncio.Event()
+        if self._stt_worker_task is None or self._stt_worker_task.done():
+            self._stt_worker_task = asyncio.create_task(
+                self._stt_worker(), name=f"eche-voice-stt-worker-{self.guild_id}"
+            )
+            self._segment_tasks.add(self._stt_worker_task)
+            self._stt_worker_task.add_done_callback(self._segment_tasks.discard)
+
+    def _same_speaker_stt_pending(self, speaker_id: int) -> int:
+        return (
+            stt_backlog.count_speaker(self._stt_queue, speaker_id)
+            + stt_backlog.count_speaker(self._stt_running, speaker_id)
         )
-        self._segment_tasks.add(task)
-        task.add_done_callback(self._segment_tasks.discard)
+
+    def _drop_stale(self) -> None:
+        now = time.monotonic()
+        dropped = stt_backlog.stale_drops(self._stt_queue, now, self._addressed_at)
+        for q in dropped:
+            self._stt_pending = max(0, self._stt_pending - 1)
+            stage_log.bump("dropped")
+            stage_log.event(
+                f"stt drop stale guild={self.guild_id} speaker={q.segment.speaker_id} "
+                f"age_s={now - q.queued_ts:.1f} audio_s={float(getattr(q.segment, 'duration_s', 0.0) or 0.0):.2f} "
+                f"queued={len(self._stt_queue)}"
+            )
+
+    async def _stt_worker(self) -> None:
+        try:
+            while self.active:
+                if not self._stt_queue:
+                    assert self._stt_wake is not None
+                    self._stt_wake.clear()
+                    try:
+                        await asyncio.wait_for(self._stt_wake.wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                self._drop_stale()
+                if not self._stt_queue:
+                    continue
+                batch = stt_backlog.plan_batch(self._stt_queue, self._addressed_at, time.monotonic())
+                if batch is None:
+                    continue
+                self._stt_running = list(batch.items)
+                if batch.merged:
+                    stage_log.bump("merged", batch.merged)
+                    stage_log.event(
+                        f"stt merge guild={self.guild_id} speaker={batch.speaker_id} "
+                        f"parts={len(batch.items)} audio_s={batch.audio_s:.2f}"
+                    )
+                try:
+                    await self._process_segment_inner(batch)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    dprint(f"[voice] stt worker error guild={self.guild_id}: {type(exc).__name__}: {exc}")
+                finally:
+                    self._stt_running = []
+                    self._stt_pending = max(0, self._stt_pending - len(batch.items))
+        except asyncio.CancelledError:
+            return
 
     async def _poll_loop(self) -> None:
         try:
@@ -244,6 +334,29 @@ class VoiceSession:
                     decision = self.coordinator.flush_ready()
                     if decision.action == "respond" and decision.utterances:
                         self._launch_turn(decision.utterances)
+                        self._fast_speaker = None
+                elif self._fast_speaker is not None and self._fast_since is not None:
+                    # Fast path: an addressed transcript does not wait for other
+                    # speakers' pending segments. Wait only for the same speaker's
+                    # pending segments, and no longer than the cap.
+                    self._drop_stale()
+                    now_fp = time.monotonic()
+                    since = now_fp - self._fast_since
+                    same = self._same_speaker_stt_pending(self._fast_speaker)
+                    last_same = self._speaker_done_at.get(self._fast_speaker, self._fast_since)
+                    if since >= stt_backlog.SAME_SPEAKER_WAIT_CAP_S or (
+                        same <= 0 and (now_fp - last_same) >= self.coordinator.config.debounce_s
+                    ):
+                        decision = self.coordinator.flush_ready(ignore_debounce=True)
+                        if decision.action == "respond" and decision.utterances:
+                            stage_log.event(
+                                f"stt fast path guild={self.guild_id} speaker={self._fast_speaker} "
+                                f"waited_ms={int(round(since * 1000.0))} pending={self._stt_pending}"
+                            )
+                            self._launch_turn(decision.utterances)
+                            self._fast_speaker = None
+                        elif decision.reason not in ("rate_limited", "already_in_flight"):
+                            self._fast_speaker = None
                 now = time.monotonic()
                 if (now - self._last_flush_ts) >= _FLUSH_INTERVAL_S:
                     self._last_flush_ts = now
@@ -253,22 +366,17 @@ class VoiceSession:
         except Exception as exc:
             dprint(f"[voice] poll loop error guild={self.guild_id}: {type(exc).__name__}: {exc}")
 
-    async def _process_segment(self, segment: SpeechSegment) -> None:
-        try:
-            await self._process_segment_inner(segment)
-        finally:
-            self._stt_pending = max(0, self._stt_pending - 1)
-
-    async def _process_segment_inner(self, segment: SpeechSegment) -> None:
+    async def _process_segment_inner(self, batch) -> None:
+        # Transcribe one batch (one segment, or joined same-speaker segments).
         if not self.active:
             return
         stt_started = time.monotonic()
         try:
             stt = self.manager.ensure_stt(self.caps)
             transcript = await stt.transcribe(
-                segment.pcm,
-                sample_rate=segment.sample_rate,
-                channels=segment.channels,
+                batch.pcm,
+                sample_rate=batch.sample_rate,
+                channels=batch.channels,
             )
         except NotImplementedError:
             stage_log.event(f"STT backend not implemented guild={self.guild_id}")
@@ -281,21 +389,27 @@ class VoiceSession:
             return
 
         decision = self.coordinator.on_transcript(
-            segment.speaker_id,
-            segment.speaker_name,
+            batch.speaker_id,
+            batch.speaker_name,
             transcript,
         )
+        done_at = time.monotonic()
+        self._speaker_done_at[int(batch.speaker_id)] = done_at
+        self._note_addressed(batch, decision, done_at)
         stt_ms = (time.monotonic() - stt_started) * 1000.0
         seg_ms = float(getattr(transcript, "stt_segment_ms", 0.0) or 0.0)
         queue_ms = float(getattr(transcript, "stt_queue_ms", 0.0) or 0.0)
-        audio_s = float(getattr(transcript, "audio_s", 0.0) or getattr(segment, "duration_s", 0.0) or 0.0)
-        ended = float(getattr(segment, "ended_ts", 0.0) or 0.0)
+        # Include time the batch waited in the session queue before transcription began.
+        if batch.items:
+            queue_ms += max(0.0, (stt_started - min(q.queued_ts for q in batch.items)) * 1000.0)
+        audio_s = float(getattr(transcript, "audio_s", 0.0) or batch.audio_s or 0.0)
+        ended = float(batch.ended_ts or 0.0)
         lag_ms = max(0.0, (time.monotonic() - ended) * 1000.0) if ended else stt_ms
         stage_log.event(
-            f"stt segment guild={self.guild_id} speaker={segment.speaker_id} "
+            f"stt segment guild={self.guild_id} speaker={batch.speaker_id} "
             f"stt_segment_ms={int(round(seg_ms))} stt_queue_ms={int(round(queue_ms))} "
             f"stt_wall_ms={int(round(stt_ms))} lag_ms={int(round(lag_ms))} "
-            f"audio_s={audio_s:.2f} pending={self._stt_pending}"
+            f"audio_s={audio_s:.2f} pending={self._stt_pending} parts={len(batch.items)}"
         )
         info = {
             "ended": ended,
@@ -306,7 +420,7 @@ class VoiceSession:
             "lag_ms": lag_ms,
         }
         for utt in decision.utterances:
-            if utt.speaker_id == int(segment.speaker_id):
+            if utt.speaker_id == int(batch.speaker_id):
                 self._seg_timing[(utt.speaker_id, utt.ts)] = info
         if len(self._seg_timing) > 64:
             for key in list(self._seg_timing)[:-32]:
@@ -314,7 +428,7 @@ class VoiceSession:
         stage_log.bump("stt_segments")
         stage_log.decision(
             self.guild_id,
-            segment.speaker_id,
+            batch.speaker_id,
             getattr(transcript, "text", ""),
             getattr(transcript, "confidence", 0.0),
             getattr(transcript, "no_speech_prob", 0.0),
@@ -341,6 +455,27 @@ class VoiceSession:
 
         if decision.action == "respond":
             self._launch_turn(decision.utterances)
+
+    def _note_addressed(self, batch, decision, done_at: float) -> None:
+        utts = tuple(getattr(decision, "utterances", ()) or ())
+        speaker = int(batch.speaker_id)
+        named = any(getattr(u, "addressed", False) for u in utts)
+        if named:
+            self._addressed_at[speaker] = done_at
+        action = getattr(decision, "action", "")
+        reason = getattr(decision, "reason", "")
+        wants_reply = action == "respond" or (action == "buffer" and reason in ("debouncing", "rate_limited"))
+        mode = self.coordinator.config.addressing
+        # This speaker's own line asks for a reply: by name, or because the
+        # addressing mode (auto/always) answers without the name.
+        mine = named or (wants_reply and mode in ("auto", "always"))
+        if mine and wants_reply and self.coordinator.pending_count > 0:
+            self._addressed_at.setdefault(speaker, done_at)
+            self._fast_speaker = speaker
+            self._fast_since = done_at
+        elif self._fast_speaker is not None and speaker == self._fast_speaker:
+            # Same speaker kept talking; restart the short same-speaker wait.
+            self._fast_since = done_at
 
     def _cancel_in_flight(self) -> None:
         if self.mixer is not None:
@@ -638,6 +773,8 @@ class VoiceSession:
             if not task.done():
                 task.cancel()
         self._segment_tasks.clear()
+        self._stt_queue.clear()
+        self._stt_running = []
         self._cancel_in_flight()
 
 
