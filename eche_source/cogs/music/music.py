@@ -127,7 +127,17 @@ import asyncio
 import re
 import shlex
 import time
+import logging
+import threading
 from cogs.music.music_queue_storage import load_queue, save_queue
+
+log = logging.getLogger("eche.music")
+
+# Watchdog: if a track should be followed by another but the player has gone
+# quiet (its source ended, stopped delivering audio, or the voice player is
+# gone) for this long, start the next track anyway.
+WATCHDOG_INTERVAL_S = 2.0
+WATCHDOG_STALL_S = 6.0
 
 try:
     import yt_dlp
@@ -997,6 +1007,15 @@ class Music(commands.Cog):
         self._starting = False
         # Set by ?skip / ?stop so the ended track is not counted as a failure.
         self._user_stopped = False
+        # One advance per finished track: the end callback, ?skip and the
+        # watchdog can all notice the same end.
+        self._advance_lock = threading.Lock()
+        self._advanced_tracks: set[int] = set()
+        self._track_seq = 0
+        self._last_ctx = None
+        self._watchdog_task = None
+        # Why the next play_next call is happening (for the advance log line).
+        self._advance_reason = None
 
     # ---------------------------------------------------------
     # ALWAYS build a valid search query
@@ -1201,23 +1220,170 @@ class Music(commands.Cog):
             # while this start is still resolving the current one.
             if self._starting:
                 return
-            voice = self.vc
-            if voice is not None and getattr(voice, "is_playing", lambda: False)():
+            if self._music_busy():
                 return
+            reason = self._advance_reason
+            self._advance_reason = None
             if not self.queue:
                 self.playing = False
                 self.current = None
                 await self.update_queue_message(ctx)
+                if reason:
+                    self._log_advance(ctx, reason, None)
                 return
             self._starting = True
             self.playing = True
             self.current = self.queue.pop(0)
+            if reason:
+                self._log_advance(ctx, reason, self.current)
             await self.update_queue_message(ctx)
 
         try:
             await self._start_current(ctx)
         finally:
             self._starting = False
+
+    def _mixer(self):
+        src = getattr(self.vc, "source", None) if self.vc is not None else None
+        if src is not None and callable(getattr(src, "set_music", None)): 
+            return src
+        return None
+
+    def _music_busy(self) -> bool:
+        """True while a music track is still being played.
+
+        With voice chat on, the voice client plays the mixer, which keeps
+        running while Eche speaks even after the song ended. So ask the mixer
+        about its music instead of trusting ``vc.is_playing()``.
+        """
+        voice = self.vc
+        if voice is None:
+            return False
+        mixer = self._mixer()
+        if mixer is not None and callable(getattr(mixer, "music_state", None)):
+            try:
+                state = mixer.music_state()
+            except Exception:
+                state = None
+            if state is not None:
+                if getattr(voice, "is_paused", lambda: False)():
+                    return bool(state.get("has_music")) and not state.get("ended")
+                return bool(state.get("has_music")) and not state.get("ended")
+        return bool(getattr(voice, "is_playing", lambda: False)())
+
+    def _log_advance(self, ctx, reason: str, nxt) -> None:
+        guild = getattr(ctx, "guild", None) or getattr(self.vc, "guild", None)
+        gid = getattr(guild, "id", None)
+        if nxt is None:
+            label = "none"
+        else:
+            label = (nxt.get("title") or nxt.get("url") or "?") if isinstance(nxt, dict) else str(nxt)
+            label = str(label).replace(chr(10), " ")[:120]
+        line = f"music advance guild={gid} reason={reason} next={label}"
+        log.info(line)
+        print(line, flush=True)
+
+    def _claim_advance(self, token) -> bool:
+        """Return True once per playback, so one finished track advances only once.
+
+        The token identifies one playback, not the queue entry: a track that
+        fails early is retried with the same entry and must be able to advance
+        again when the retry ends.
+        """
+        if token is None:
+            return True
+        with self._advance_lock:
+            if token in self._advanced_tracks:
+                return False
+            self._advanced_tracks.add(token)
+            if len(self._advanced_tracks) > 256:
+                self._advanced_tracks.clear()
+                self._advanced_tracks.add(token)
+        return True
+
+    async def _advance(self, ctx, track, token, reason: str):
+        if track is not None and self.current is not track:
+            return
+        if not self._claim_advance(token):
+            return
+        self._advance_reason = reason
+        return await self.play_next(ctx)
+
+    def _ensure_watchdog(self) -> None:
+        task = self._watchdog_task
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._watchdog_task = loop.create_task(self._watchdog_loop())
+
+    async def _watchdog_loop(self) -> None:
+        while True:
+            await asyncio.sleep(WATCHDOG_INTERVAL_S)
+            try:
+                await self._watchdog_check()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"music watchdog error: {type(exc).__name__}: {exc}", flush=True)
+
+    def _stall_reason(self) -> str | None:
+        """Why the queue looks stalled ("ended"/"silent"/"stopped"), or None."""
+        if not self.playing or self._starting or not self.queue or self.current is None:
+            return None
+        vc = self.vc
+        if vc is None or not getattr(vc, "is_connected", lambda: True)():
+            return None
+        if getattr(vc, "is_paused", lambda: False)():
+            return None
+        mixer = self._mixer()
+        if mixer is not None and callable(getattr(mixer, "music_state", None)):
+            state = mixer.music_state()
+            if not state.get("has_music") or state.get("ended"):
+                return "ended"
+            since = state.get("since_frame_s")
+            if since is not None and since > WATCHDOG_STALL_S:
+                if not getattr(vc, "is_playing", lambda: False)():
+                    return "stopped"
+                return "silent"
+            return None
+        # Voice chat off: discord.py calls after_playback when the player ends.
+        # If the player is gone while a track is marked playing, recover.
+        if not getattr(vc, "is_playing", lambda: False)():
+            return "stopped"
+        return None
+
+    async def _watchdog_check(self) -> None:
+        why = self._stall_reason()
+        token = getattr(self, "_playback_token", None)
+        if why is None:
+            self._stall_seen = None
+            return
+        now = time.monotonic()
+        seen = getattr(self, "_stall_seen", None)
+        if seen is None or seen[0] != token or seen[2] != why:
+            # Only act once the same stall has lasted WATCHDOG_STALL_S, so a
+            # normal end callback that is about to run gets there first.
+            self._stall_seen = (token, now, why)
+            return
+        if now - seen[1] < WATCHDOG_STALL_S:
+            return
+        ctx = self._last_ctx
+        if ctx is None:
+            return
+        track = self.current
+        self._stall_seen = None
+        mixer = self._mixer()
+        if mixer is not None and why != "ended":
+            # Drop the stuck source (its cleanup reports the end, which the
+            # claim below turns into a no-op) so the next track can replace it.
+            try:
+                mixer.set_music(None)
+            except Exception:
+                pass
+        await self._advance(ctx, track, token, "watchdog")
 
     async def _start_current(self, ctx):
         ffmpeg_path = await self._resolve_ffmpeg(ctx)
@@ -1347,7 +1513,13 @@ class Music(commands.Cog):
             return
 
         started = time.monotonic()
+        self._track_started_at = started
+        self._track_seq += 1
+        token = self._track_seq
+        self._playback_token = token
+        self._last_ctx = ctx
         self._user_stopped = False
+        self._ensure_watchdog()
 
         def after_playback(error):
             stopped = bool(self._user_stopped)
@@ -1368,7 +1540,10 @@ class Music(commands.Cog):
                 mode=mode,
             )
             early = bool(reason) and elapsed < EARLY_EXIT_S
-            nxt = self._track_failed(ctx, current, reason) if early else self.play_next(ctx)
+            if early:
+                nxt = self._advance_failed(ctx, current, token, reason)
+            else:
+                nxt = self._advance(ctx, current, token, "skip" if stopped else "eof")
             asyncio.run_coroutine_threadsafe(nxt, self.bot.loop)
 
         try:
@@ -1385,6 +1560,12 @@ class Music(commands.Cog):
                     self.current = None
                     self.playing = False
                     await self.update_queue_message(ctx)
+
+    async def _advance_failed(self, ctx, entry, token, reason: str):
+        if not self._claim_advance(token):
+            return
+        self._advance_reason = "error"
+        return await self._track_failed(ctx, entry, reason)
 
     async def _track_failed(self, ctx, entry, reason: str):
         """A track failed right away: re-extract once with cookies and another
@@ -1554,16 +1735,20 @@ class Music(commands.Cog):
 class _AfterMusicSource(discord.AudioSource):
     """Wraps a music AudioSource so MixingAudioSource triggers Music's after callback on EOF/stop."""
 
+    reports_music_end = True
+
     def __init__(self, inner: discord.AudioSource, after):
         self._inner = inner
         self._after = after
         self._fired = False
+        self._fire_lock = threading.Lock()
         self._process = getattr(inner, "_process", None)
 
     def _fire(self, err=None):
-        if self._fired:
-            return
-        self._fired = True
+        with self._fire_lock:
+            if self._fired:
+                return
+            self._fired = True
         if callable(self._after):
             try:
                 self._after(err)
