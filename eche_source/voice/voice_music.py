@@ -94,9 +94,20 @@ class _ContextualWake:
 
     @staticmethod
     def spans(text: str) -> list[tuple[int, int]]:
-        from voice.turns import leading_actually_spans
+        from voice.turns import extended_wake_spans, leading_actually_spans
 
-        return sorted([m.span() for m in _WAKE.finditer(text)] + leading_actually_spans(text))
+        spans = sorted(
+            [m.span() for m in _WAKE.finditer(text)]
+            + leading_actually_spans(text)
+            + extended_wake_spans(text)
+        )
+        out: list[tuple[int, int]] = []
+        for start, end in spans:
+            if out and start < out[-1][1]:
+                out[-1] = (out[-1][0], max(out[-1][1], end))
+            else:
+                out.append((start, end))
+        return out
 
     def finditer(self, text: str):
         return iter(_WakeSpan(span) for span in self.spans(text))
@@ -458,9 +469,12 @@ def named_clauses_text(utterances) -> str:
     for u in utterances or ():
         text = (getattr(u, "text", "") or "").replace("\r", "\n")
         sid = int(getattr(u, "speaker_id", 0) or 0)
+        followup = bool(getattr(u, "followup_to_name", False))
         for part in re.split(r"(?<=[.!?])\s+|\n+", text):
             part = part.strip()
             if part:
+                if followup and not is_addressed_to_bot(part):
+                    part = "Eche, " + part
                 clauses.append((sid, part))
     kept: list[str] = []
     i = 0

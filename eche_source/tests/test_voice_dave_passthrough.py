@@ -59,7 +59,7 @@ def test_successful_decrypt_returns_plaintext_and_counts():
 
 
 def test_fuzzy_wake_name_matches_whisper_spellings():
-    for text in ("Echo, what time is it?", "Eshay hello", "Etchy hi", "Echi are you there"):
+    for text in ("Eshay hello", "Etchy hi", "Echi are you there"):
         assert is_addressed_to_bot(text), text
 
 

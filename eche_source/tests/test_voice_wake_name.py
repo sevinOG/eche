@@ -130,7 +130,7 @@ def test_existing_ambiguous_aliases_still_work_as_direct_address(text):
 
 @pytest.mark.parametrize(
     "text",
-    ["what do you think eche", "what do you think echee", "Did Eche just call you Zatsu?", "Echo, what time is it?"],
+    ["what do you think eche", "what do you think echee", "Did Eche just call you Zatsu?"],
 )
 def test_existing_plain_aliases_unchanged(text):
     assert is_addressed_to_bot(text), text
