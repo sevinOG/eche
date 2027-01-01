@@ -218,8 +218,8 @@ def test_call_groq_turn_text_only_model_still_flattens_images(monkeypatch):
 
 
 def test_call_groq_turn_double_overflow_falls_back_to_flattened_text(monkeypatch):
-    """If even the condensed overflow retry still overflows, degrade gracefully
-    to flattened text with IMAGES_DROPPED_NOTE rather than returning a raw error."""
+    """If even the condensed overflow retry still overflows, send a smaller
+    picture rather than dropping it or returning a raw error."""
     monkeypatch.setattr(budget, "chat_ctx", lambda: 4096)
     budget.clear_state()
 
@@ -255,8 +255,10 @@ def test_call_groq_turn_double_overflow_falls_back_to_flattened_text(monkeypatch
     assert len(posted) == 3
     assert client._messages_have_images(posted[0]["messages"])
     assert client._messages_have_images(posted[1]["messages"])
-    assert not client._messages_have_images(posted[2]["messages"])
-    assert client.IMAGES_DROPPED_NOTE in _user_text(posted[2]["messages"])
+    # Since 2027-01-01 the third call sends a smaller copy of the picture
+    # instead of dropping it (tests/test_vision_overflow_shrink.py).
+    assert client._messages_have_images(posted[2]["messages"])
+    assert client.IMAGES_DROPPED_NOTE not in _user_text(posted[2]["messages"])
     assert turn.reply == "Couldn't fit the image."
 
 
