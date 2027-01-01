@@ -721,6 +721,13 @@ class VoiceSession:
         from voice import voice_music as vm
 
         said = vt.latest_text(utterances)
+        addressing = getattr(getattr(self.coordinator, "config", None), "addressing", "name")
+        if addressing == "name":
+            # Name-only addressing: music commands and tools only act on a
+            # clause that says Eche's name. Other buffered lines are ignored.
+            said = vm.named_clauses_text(utterances)
+            if not said:
+                return None
         g = vt.gate(said)
         if not g.fired:
             return None

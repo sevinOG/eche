@@ -405,3 +405,42 @@ def queue_summary(cog) -> str:
     else:
         parts.append("Nothing else is queued.")
     return " ".join(parts)
+
+
+def named_clauses_text(utterances) -> str:
+    """Text of only the clauses that address Eche by name, for name-only addressing.
+
+    Each utterance is split into clauses. A clause counts when it addresses
+    Eche by name (same check the turn-taking uses). Text before the name in
+    that clause is dropped. A clause that is only the name ("Ecchi.") also
+    takes the next clause from the same speaker ("Ecchi. Play.").
+    Returns "" when no clause names Eche.
+    """
+    from voice.turns import is_addressed_to_bot
+
+    clauses: list[tuple[int, str]] = []
+    for u in utterances or ():
+        text = (getattr(u, "text", "") or "").replace("\r", "\n")
+        sid = int(getattr(u, "speaker_id", 0) or 0)
+        for part in re.split(r"(?<=[.!?])\s+|\n+", text):
+            part = part.strip()
+            if part:
+                clauses.append((sid, part))
+    kept: list[str] = []
+    i = 0
+    while i < len(clauses):
+        sid, clause = clauses[i]
+        if is_addressed_to_bot(clause):
+            piece = _from_last_wake(clause) if _WAKE.search(clause) else clause
+            rest = _WAKE.sub(" ", piece)
+            if (
+                not re.search(r"\w", rest)
+                and i + 1 < len(clauses)
+                and clauses[i + 1][0] == sid
+                and not is_addressed_to_bot(clauses[i + 1][1])
+            ):
+                piece = piece + " " + clauses[i + 1][1]
+                i += 1
+            kept.append(piece)
+        i += 1
+    return " ".join(kept)
