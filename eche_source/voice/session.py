@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import re
 import time
 import wave
 from dataclasses import dataclass
@@ -27,8 +28,91 @@ _VOICE_SYSTEM_HINT = (
     "Reply in 1 or 2 short, natural spoken sentences, unless the speaker asks for detail. "
     "Start with a short sentence. "
     "Do not use markdown, bullet points, code blocks, links, or emojis. "
-    "Keep it conversational and concise."
+    "Keep it conversational and concise. "
+    "Respond only to the latest addressed utterance, the speech under MOST RECENT MESSAGE. "
+    "Do not recap, summarize, or bring up background context, memory, or earlier topics "
+    "unless the speaker asks about them. "
+    "Earlier lines are labeled by speaker; use them only to understand what the latest speech refers to."
 )
+
+# Voice context caps. The live exchange right before the latest speech comes
+# first; the compacted "Earlier:" summary only rides along when it shares a
+# topic word with the latest speech.
+_VOICE_CONTEXT_CHARS = 1500
+_VOICE_RECENT_LINES = 6
+_VOICE_RECENT_CHARS = 700
+_VOICE_EARLIER_CHARS = 300
+
+_LATEST_HEADER = "=== MOST RECENT MESSAGE ==="
+_VOICE_BACKGROUND_HEADER = (
+    "=== BACKGROUND MEMORY (earlier voice chat; often not relevant, "
+    "use only if the latest speech needs it, never recite it) ==="
+)
+_VOICE_RECENT_HEADER = "=== RECENT CONVERSATION (live, in order, before the latest speech) ==="
+
+_TOPIC_STOPWORDS = frozenset(
+    """about after again also because been before being could does doing done eche each
+    even ever from have having here into just know like make more most much only other
+    really said says should some such than that their them then there these they thing
+    things think this those very want well were what when where which while will with
+    would your yours yeah okay right going gonna gotta kinda sorta stuff actually
+    something anything nothing everyone someone""".split()
+)
+_WORD = re.compile(r"[0-9a-zÀ-ɏ]+")
+
+
+def _topic_words(text: str) -> set[str]:
+    return {
+        w for w in _WORD.findall((text or "").lower())
+        if len(w) >= 4 and w not in _TOPIC_STOPWORDS
+    }
+
+
+def _split_voice_context(ctx: str) -> tuple[str, list[str]]:
+    """Split ``prompt_context`` output into (earlier summary, recent lines)."""
+    earlier = ""
+    recent: list[str] = []
+    in_recent = False
+    for raw in (ctx or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("Earlier:"):
+            earlier = line[len("Earlier:"):].strip()
+            in_recent = False
+            continue
+        if line == "Recent:":
+            in_recent = True
+            continue
+        if in_recent:
+            recent.append(line)
+        elif not earlier:
+            recent.append(line)
+    return earlier, recent
+
+
+def _norm_line(line: str) -> str:
+    return " ".join((line or "").split()).casefold()
+
+
+def _drop_latest_from_recent(recent: list[str], latest_lines: list[str]) -> list[str]:
+    """The latest speech is recorded before the prompt is built; show it once."""
+    kept = list(recent)
+    for line in reversed(latest_lines):
+        target = _norm_line(line)
+        for idx in range(len(kept) - 1, -1, -1):
+            if _norm_line(kept[idx]) == target:
+                del kept[idx]
+                break
+    return kept
+
+
+def _cap_recent(lines: list[str], max_lines: int, max_chars: int) -> list[str]:
+    kept = list(lines)[-max_lines:] if max_lines > 0 else []
+    while kept and sum(len(x) + 1 for x in kept) > max_chars:
+        kept.pop(0)
+    return kept
+
 
 _POLL_INTERVAL_S = 0.05
 _FLUSH_INTERVAL_S = 15.0
@@ -872,7 +956,7 @@ class VoiceManager:
     async def _unload_fast_model_if_unused(self) -> None:
         if any(
             getattr(s, "active", False)
-            and getattr(getattr(s, "settings", None), "voice_model", "fast") == "fast"
+            and getattr(getattr(s, "settings", None), "voice_model", "main") == "fast"
             for s in self._sessions.values()
         ):
             return
@@ -906,23 +990,39 @@ class VoiceManager:
         return (getattr(turn, "reply", "") or "").strip()
 
     def _voice_prompt(self, guild_id: int, utterances: tuple[Utterance, ...]) -> tuple[str, int | None]:
-        ctx_block = self._safe_prompt_context(guild_id, max_chars=1500)
+        """User turn laid out like the text path: background, recent, then the latest.
+
+        The latest speech sits under ``=== MOST RECENT MESSAGE ===`` so the
+        shared system rule "Answer the message under MOST RECENT MESSAGE"
+        points at it, and so the context budget keeps it when trimming.
+        """
         lines = [f"{u.speaker_name}: {u.text}" for u in utterances if u.text]
         transcript_block = "\n".join(lines) if lines else "(spoken audio)"
-        prompt = transcript_block
-        if ctx_block:
-            prompt = f"Recent voice channel context:\n{ctx_block}\n\nLatest speech:\n{transcript_block}"
+        ctx_block = self._safe_prompt_context(guild_id, max_chars=_VOICE_CONTEXT_CHARS)
+        earlier, recent = _split_voice_context(ctx_block)
+        recent = _drop_latest_from_recent(recent, lines)
+        recent = _cap_recent(recent, _VOICE_RECENT_LINES, _VOICE_RECENT_CHARS)
+
+        parts: list[str] = []
+        if earlier and (_topic_words(earlier) & _topic_words(transcript_block)):
+            if len(earlier) > _VOICE_EARLIER_CHARS:
+                earlier = earlier[-_VOICE_EARLIER_CHARS:].strip()
+            parts.append(f"{_VOICE_BACKGROUND_HEADER}\n{earlier}")
+        if recent:
+            parts.append(_VOICE_RECENT_HEADER + "\n" + "\n".join(recent))
+        parts.append(f"{_LATEST_HEADER}\n{transcript_block}")
+        prompt = "\n\n".join(parts)
         lead_uid = utterances[-1].speaker_id if utterances else None
         return prompt, lead_uid
 
     def _guild_voice_model(self, guild_id: int) -> str:
         sess = self._sessions.get(int(guild_id))
         if sess is not None and getattr(sess, "settings", None) is not None:
-            return str(getattr(sess.settings, "voice_model", "fast") or "fast")
+            return str(getattr(sess.settings, "voice_model", "main") or "main")
         try:
-            return str(self.context_store.get_settings(guild_id).voice_model or "fast")
+            return str(self.context_store.get_settings(guild_id).voice_model or "main")
         except Exception:
-            return "fast"
+            return "main"
 
     def stream_voice_reply(
         self,

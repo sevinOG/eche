@@ -307,8 +307,8 @@ def test_settings_persistence_control_and_timing_log():
     assert parsed.settings.voice_model == "main"
 
     legacy = "Voice 42:\n{\"v\":1,\"voice_id\":\"af_sky\",\"addressing\":\"auto\",\"barge_in\":\"never\"}\n"
-    assert parse_record(legacy, 42).settings.voice_model == "fast"
-    assert normalize_settings({"voice_model": "bogus"}).voice_model == "fast"
+    assert parse_record(legacy, 42).settings.voice_model == "main"
+    assert normalize_settings({"voice_model": "bogus"}).voice_model == "main"
 
     # Control protocol supports both 4-arg (backward-compat) and 5-arg VOICE_SET.
     assert control.parse("VOICE_SET r1 123 af_bella auto never") is not None
@@ -327,7 +327,7 @@ def test_settings_persistence_control_and_timing_log():
             )
             snap = await control.handle(bot, "VOICE_GET g1")
             assert snap["voice_model_modes"] == ["fast", "main"]
-            assert snap["guilds"][0]["voice_model"] == "fast"
+            assert snap["guilds"][0]["voice_model"] == "main"
 
             res = await control.handle(bot, "VOICE_SET g2 1 - - - main")
             assert res["ok"] and res["guilds"][0]["voice_model"] == "main"
