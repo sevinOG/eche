@@ -1693,9 +1693,12 @@ class Music(commands.Cog):
             stream, mode, fmt = None, "direct", info
         stream_format = format_label(fmt)
         if stream is not None:
-            stream.guild_id = getattr(getattr(ctx, "guild", None), "id", None)
-            stream.title = str(current.get("title") or "").replace(chr(10), " ")[:120]
-            stream.duration = float(current.get("duration") or 0)
+            try:
+                stream.guild_id = getattr(getattr(ctx, "guild", None), "id", None)
+                stream.title = str(current.get("title") or "").replace(chr(10), " ")[:120]
+                stream.duration = float(current.get("duration") or 0)
+            except (AttributeError, TypeError):
+                pass  # a stream without attribute slots only loses resume log labels
 
         # A resume after a mid-song stream failure restarts this same track at
         # the position it reached (ffmpeg -ss), without announcing it again.
