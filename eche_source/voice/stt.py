@@ -68,8 +68,32 @@ def _executor_get() -> concurrent.futures.ThreadPoolExecutor:
         return _executor
 
 
+def _requested_backend() -> str:
+    """STT engine preference: auto | whispercpp | faster_whisper (default auto)."""
+    raw = (os.environ.get("ECHE_VOICE_STT_BACKEND") or "auto").strip().lower()
+    return raw if raw in ("auto", "whispercpp", "faster_whisper") else "auto"
+
+
 def stt_status() -> dict[str, str]:
-    return {"model": _model_name, "device": _device, "compute_type": _compute}
+    try:
+        from voice.whispercpp_stt import get_whispercpp_server
+
+        srv = get_whispercpp_server()
+        if srv.is_ready():
+            return {
+                "backend": "whispercpp",
+                "model": srv.model_key,
+                "device": srv.device,
+                "compute_type": "ggml",
+            }
+    except Exception:
+        pass
+    return {
+        "backend": "faster_whisper",
+        "model": _model_name,
+        "device": _device,
+        "compute_type": _compute,
+    }
 
 
 @dataclass
@@ -85,12 +109,19 @@ class Transcript:
     stt_queue_ms: float = 0.0
     audio_s: float = 0.0
     device: str = ""
+    backend: str = ""
 
 
 def reset_for_tests() -> None:
     """Drop cached backends and any loaded model. Tests only."""
     global _backend_native, _backend_whisper
     _unload_model()
+    try:
+        from voice import whispercpp_stt
+
+        whispercpp_stt.reset_for_tests()
+    except Exception:
+        pass
     _backend_native = None
     _backend_whisper = None
 
@@ -463,6 +494,12 @@ def _get_model(name: str, wait_s: float = LOAD_WAIT_S):
 
 def _unload_model() -> None:
     global _model, _model_name, _load_error, _loading, _device, _compute
+    try:
+        from voice.whispercpp_stt import get_whispercpp_server
+
+        get_whispercpp_server().stop()
+    except Exception:
+        pass
     _device, _compute = "", ""
     with _lock:
         model = _model
@@ -574,7 +611,67 @@ def _merge_transcripts(parts: list[Transcript], duration: float) -> Transcript:
     )
 
 
+def _transcribe_via_whispercpp(
+    srv,
+    mixed: list[float],
+    extras: list[list[float]],
+    duration: float,
+    language: str | None,
+    prompt: str,
+) -> Transcript | None:
+    """Run one segment through the isolated whisper.cpp server; None -> fallback."""
+    first = srv.transcribe_samples(mixed, language=language, prompt=prompt)
+    if first is None:
+        return None
+    dev = srv.device
+    parts = [
+        Transcript(
+            text=first["text"],
+            confidence=first["confidence"],
+            no_speech_prob=first["no_speech_prob"],
+            language=first["language"],
+            duration_s=first["duration_s"],
+            device=dev,
+            backend="whispercpp",
+        )
+    ]
+    if extras and not parts[0].text:
+        for channel in extras:
+            if channel and not _is_silent(channel):
+                ch_res = srv.transcribe_samples(channel, language=language, prompt=prompt)
+                if ch_res is None:
+                    return None
+                parts.append(
+                    Transcript(
+                        text=ch_res["text"],
+                        confidence=ch_res["confidence"],
+                        no_speech_prob=ch_res["no_speech_prob"],
+                        language=ch_res["language"],
+                        duration_s=ch_res["duration_s"],
+                        device=dev,
+                        backend="whispercpp",
+                    )
+                )
+    result = _merge_transcripts(parts, duration)
+    if not result.duration_s:
+        result.duration_s = duration
+    result.audio_s = duration
+    result.backend = "whispercpp"
+    result.device = dev
+    return result
+
+
 class STTBackend:
+    def warm_up(self) -> None:
+        """Lazily start the whisper.cpp GPU STT server in the background."""
+        if _requested_backend() in ("auto", "whispercpp"):
+            try:
+                from voice.whispercpp_stt import get_whispercpp_server
+
+                get_whispercpp_server().ensure_ready_background()
+            except Exception as exc:
+                _log(f"voice stt whispercpp warm-up skipped ({type(exc).__name__})")
+
     async def transcribe(
         self, pcm: bytes, sample_rate: int = 48000, channels: int = 2
     ) -> Transcript:
@@ -590,7 +687,8 @@ class STTBackend:
         result = self._transcribe_inner(pcm, sample_rate, channels)
         result.stt_queue_ms = queue_ms
         result.stt_segment_ms = (time.monotonic() - started) * 1000.0
-        result.device = _device
+        if not result.device:
+            result.device = _device
         return result
 
     def _transcribe_inner(self, pcm: bytes, sample_rate: int, channels: int) -> Transcript:
@@ -602,6 +700,29 @@ class STTBackend:
             out = _empty(duration_s=duration)
             out.audio_s = duration
             return out
+
+        want_backend = _requested_backend()
+        prompt = _name_hint().get("initial_prompt", "")
+        if want_backend in ("auto", "whispercpp"):
+            try:
+                from voice.whispercpp_stt import get_whispercpp_server
+
+                srv = get_whispercpp_server()
+                if want_backend == "whispercpp" and not srv.is_ready():
+                    srv.ensure_ready_sync(wait_s=LOAD_WAIT_S)
+                elif want_backend == "auto" and not srv.is_ready():
+                    srv.ensure_ready_background()
+                if srv.is_ready():
+                    wcpp_lang = _language_for(srv.model_key or "small.en")
+                    wcpp_res = _transcribe_via_whispercpp(
+                        srv, mixed, extras, duration, wcpp_lang, prompt
+                    )
+                    if wcpp_res is not None:
+                        self._loaded = True
+                        return wcpp_res
+            except Exception as exc:
+                _log(f"voice stt whispercpp error ({type(exc).__name__}: {exc}); falling back to faster-whisper")
+
         name = _whisper_name() or "small"
         try:
             model = _get_model(name)
@@ -610,6 +731,7 @@ class STTBackend:
         if model is None:
             out = _empty(duration_s=duration)
             out.audio_s = duration
+            out.backend = "faster_whisper"
             return out
         self._loaded = True
         language = _language_for(name)
@@ -623,6 +745,8 @@ class STTBackend:
             if not result.duration_s:
                 result.duration_s = duration
             result.audio_s = duration
+            result.backend = "faster_whisper"
+            result.device = _device
             return result
         except Exception as exc:
             if _device == "cuda" and _fallback_to_cpu(name, exc):
@@ -632,11 +756,14 @@ class STTBackend:
                         parts = [_transcribe_samples(model, mixed, language)]
                         result = _merge_transcripts(parts, duration)
                         result.audio_s = duration
+                        result.backend = "faster_whisper"
+                        result.device = _device
                         return result
                 except Exception:
                     pass
             out = _empty(duration_s=duration)
             out.audio_s = duration
+            out.backend = "faster_whisper"
             return out
 
 

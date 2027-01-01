@@ -291,8 +291,10 @@ class VoiceSession:
         audio_s = float(getattr(transcript, "audio_s", 0.0) or getattr(segment, "duration_s", 0.0) or 0.0)
         ended = float(getattr(segment, "ended_ts", 0.0) or 0.0)
         lag_ms = max(0.0, (time.monotonic() - ended) * 1000.0) if ended else stt_ms
+        stt_backend = str(getattr(transcript, "backend", "") or "faster_whisper")
         stage_log.event(
             f"stt segment guild={self.guild_id} speaker={segment.speaker_id} "
+            f"backend={stt_backend} "
             f"stt_segment_ms={int(round(seg_ms))} stt_queue_ms={int(round(queue_ms))} "
             f"stt_wall_ms={int(round(stt_ms))} lag_ms={int(round(lag_ms))} "
             f"audio_s={audio_s:.2f} pending={self._stt_pending}"
@@ -304,6 +306,7 @@ class VoiceSession:
             "stt_queue_ms": queue_ms,
             "audio_s": audio_s,
             "lag_ms": lag_ms,
+            "stt_backend": stt_backend,
         }
         for utt in decision.utterances:
             if utt.speaker_id == int(segment.speaker_id):
@@ -387,6 +390,7 @@ class VoiceSession:
             "audio_s": None,
             "stt_lag_ms": None,
         }
+        stt_backend = "faster_whisper"
         base = self._turn_timing_base(utterances)
         if base is not None:
             timing["stt_ms"] = base["stt_ms"]
@@ -394,6 +398,8 @@ class VoiceSession:
             timing["stt_queue_ms"] = base["stt_queue_ms"]
             timing["audio_s"] = base["audio_s"]
             timing["stt_lag_ms"] = base["lag_ms"]
+            if base.get("stt_backend"):
+                stt_backend = str(base["stt_backend"])
         if utterances:
             timing["debounce_ms"] = max(0.0, (t_start - utterances[-1].ts) * 1000.0)
         mode = "stream"
@@ -535,7 +541,7 @@ class VoiceSession:
                 f"debounce_ms={_fmt(timing['debounce_ms'])} first_token_ms={_fmt(timing['first_token_ms'])} "
                 f"first_audio_ms={_fmt(timing['first_audio_ms'])} "
                 f"total_ms={int(round((time.monotonic() - t_start) * 1000.0))} "
-                f"mode={mode} model={model_used} sentences={sentences_spoken} "
+                f"mode={mode} model={model_used} stt_backend={stt_backend} sentences={sentences_spoken} "
                 f"stt_segment_ms={_fmt(timing['stt_segment_ms'])} "
                 f"stt_queue_ms={_fmt(timing['stt_queue_ms'])} "
                 f"stt_lag_ms={_fmt(timing['stt_lag_ms'])} "
@@ -828,6 +834,10 @@ class VoiceManager:
             )
             receiving = session.start_listening()
             self._sessions[gid] = session
+            try:
+                self.ensure_stt(caps).warm_up()
+            except Exception as exc:
+                dprint(f"[voice] STT warm-up skipped: {type(exc).__name__}")
             if settings.voice_model == "fast":
                 self.ensure_fast_model_background()
 
