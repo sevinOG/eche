@@ -37,7 +37,7 @@ BACKGROUND_ALLOWLIST: dict[str, str] = {
     "_persist_settings": "voice.session background pin write for Waerhouse voice settings; the VOICE_SET stdin row and memory-pin row record it",
     "_poll_loop": "voice.session VAD/debounce poller; turns it launches call call_groq_turn which writes its own api audit row",
     "_fast_voice_model_warmup": "voice.fast_model lazy background download and loopback llama-server start for Discord voice replies; voice turns log model=fast/main",
-    "_process_segment": "voice.session speech-segment worker; transcribes audio and feeds TurnCoordinator; replies write api audit rows",
+    "_stt_worker": "voice.session speech-to-text queue worker; transcribes queued segments and feeds TurnCoordinator; replies write api audit rows",
     "_run_turn": "voice.session spoken-reply worker; generates via call_groq_turn (which writes its own api audit row) and plays TTS",
     "_voice_stream_job": "voice.llm_stream managed llama.cpp streaming job for a spoken reply; same local-queue chat job as call_groq_turn",
     "_voice_ollama_stream_job": "voice.llm_stream Ollama streaming job for a spoken reply; same local-queue chat call as call_groq_turn",

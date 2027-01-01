@@ -496,14 +496,19 @@ class TurnCoordinator:
     def _pending_should_respond(self, now: float) -> bool:
         return any(self._passes_addressing(u, now) for u in self._pending)
 
-    def flush_ready(self, *, now: float | None = None) -> TurnDecision:
-        """Check whether buffered utterances are ready to trigger a single generation."""
+    def flush_ready(self, *, now: float | None = None, ignore_debounce: bool = False) -> TurnDecision:
+        """Check whether buffered utterances are ready to trigger a single generation.
+
+        ``ignore_debounce`` is for the addressed fast path: the caller has already
+        waited for the addressed speaker, so other speakers' newer chatter must
+        not keep resetting the debounce.
+        """
         ts = self._clock() if now is None else float(now)
         if self._in_flight:
             return TurnDecision(action="ignore", reason="already_in_flight")
         if not self._pending or self._last_pending_ts is None:
             return TurnDecision(action="ignore", reason="empty")
-        if (ts - self._last_pending_ts) < self.config.debounce_s:
+        if not ignore_debounce and (ts - self._last_pending_ts) < self.config.debounce_s:
             return TurnDecision(action="buffer", reason="debouncing")
         if not self._pending_should_respond(ts):
             # Keep utterances out of pending once debounce settles so old unaddressed
