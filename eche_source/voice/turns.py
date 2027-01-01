@@ -194,6 +194,61 @@ _VOCATIVE_ONLY = frozenset({"eddy", "eddie"})
 _WORD_RE = re.compile(r"[a-z]+(?:'[a-z]+)?|[,.;:!?]")
 
 
+# Further Whisper spellings of "Eche". These count only as a direct address.
+# "echee" and other older plain aliases keep their existing behavior.
+# "ashy" is a common word and is deliberately not an alias.
+NEW_WHISPER_ALIASES: frozenset[str] = frozenset(
+    {
+        "eshii",
+        "eshi",
+        "eshy",
+        "eshie",
+        "eshee",
+        "eechee",
+        "eechi",
+        "etchee",
+        "etchie",
+        "ehchi",
+        "ehchee",
+        "ecchie",
+    }
+)
+# Ordinary words and other people's names retain their stricter existing rules.
+_STRICT_ADDRESS_ALIASES = frozenset(
+    {"edgy", "edgey", "itchy", "eggy", "edgie", "eggie", "eddy", "eddie", "etchy"}
+)
+_ADDRESS_FUZZY_EXCLUDED = frozenset(
+    {
+        "ashy", "ashes", "asher", "ashley",
+        "ache", "aches", "ached", "achy", "aching", "achey",
+        "each", "edge", "edges", "edged", "edger", "edgier",
+        "etch", "etches", "etched", "etching",
+        "echo", "echoes", "echos",
+        "eggs", "aggy", "aggie", "egged", "egger",
+        "echt", "eched", "eches", "elchee",
+        "arches", "archy", "arched",
+    }
+    | _STRICT_ADDRESS_ALIASES
+)
+_ADDRESS_FUZZY_CORE_RE = re.compile(r"tch|ch|sh|dg|gg")
+_ADDRESS_FUZZY_TARGETS = (
+    "echi", "echy", "echee", "ecchi", "eshi", "eshy", "eshii", "eshie", "etchi",
+)
+_ADDRESS_PHONETIC_RE = re.compile(
+    r"(?:e|ee|eh|a)(?:tch|cch|ch|sh|sch|dg|gg)(?:i|ii|y|e|ee|ie|ey|yi)"
+)
+_SENTENCE_ENDS = frozenset(".!?:;")
+_THIRD_PERSON_BEFORE_NAME = frozenset(
+    {
+        "about", "to", "with", "from", "by", "than", "of", "like",
+        "called", "calls", "calling", "named", "names", "naming",
+        "ask", "asked", "asks", "asking", "told", "tells", "telling",
+        "saw", "sees", "seen", "met", "meet", "meets",
+        "is", "was", "it's", "that's", "its",
+    }
+)
+
+
 def _edit_distance(a: str, b: str) -> int:
     if a == b:
         return 0
@@ -243,6 +298,55 @@ def _is_direct_address(tokens: list[str], i: int) -> bool:
     return False
 
 
+def _fuzzy_address_name(word: str) -> bool:
+    """Additional close spellings, accepted only when used as a direct address."""
+    if not 4 <= len(word) <= 6 or word[0] not in "ea":
+        return False
+    if word in _ADDRESS_FUZZY_EXCLUDED or word[-1] not in "eiy":
+        return False
+    if not _ADDRESS_FUZZY_CORE_RE.search(word):
+        return False
+    if _ADDRESS_PHONETIC_RE.fullmatch(word):
+        return True
+    return any(_edit_distance(word, target) <= 1 for target in _ADDRESS_FUZZY_TARGETS)
+
+
+def _third_person_ending(tokens: list[str], i: int) -> bool:
+    """True for statements about the bot ending in its name, e.g. "she called you Eshii"."""
+    begin = i
+    while begin > 0 and tokens[begin - 1] not in _SENTENCE_ENDS:
+        begin -= 1
+    before = tokens[begin:i]
+    prev = before[-1]
+    if prev in _THIRD_PERSON_BEFORE_NAME:
+        return True
+    # "she called you Eshii", "they named him Eshii"
+    if len(before) >= 2 and prev in {"you", "me", "him", "her", "them", "us"}:
+        if before[-2] in {"call", "called", "calls", "calling", "name", "named", "names"}:
+            return True
+    return False
+
+
+def _is_sentence_boundary_address(tokens: list[str], i: int) -> bool:
+    """Additional direct-address positions: the start or end of any sentence."""
+    prev = tokens[i - 1] if i > 0 else None
+    nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+    if prev is None or prev in _SENTENCE_ENDS:
+        return True
+    # "hey, Eshii play some music"
+    if prev == "," and i >= 2 and tokens[i - 2] in _GREETINGS:
+        if i == 2 or tokens[i - 3] in _SENTENCE_ENDS:
+            return True
+    # A greeting inside a sentence: "what the hell hey Eshii"
+    if prev in {"hey", "hi", "hello", "yo"}:
+        return True
+    if nxt is None or nxt in _SENTENCE_ENDS:
+        # A comma or sentence boundary before the name is already handled.
+        if prev not in ",.;:!?":
+            return not _third_person_ending(tokens, i)
+    return False
+
+
 def is_addressed_to_bot(
     text: str, aliases: tuple[str, ...] = DEFAULT_ALIASES
 ) -> bool:
@@ -271,9 +375,14 @@ def is_addressed_to_bot(
             and _sounds_like_eche(tok)
         )
         if not (address_only or fuzzy):
+            if tok in NEW_WHISPER_ALIASES or _fuzzy_address_name(tok):
+                if _is_direct_address(tokens, i) or _is_sentence_boundary_address(tokens, i):
+                    return True
             continue
         if address_only or tok in ADDRESS_ONLY_ALIASES:
             if _is_direct_address(tokens, i):
+                return True
+            if tok not in _STRICT_ADDRESS_ALIASES and _is_sentence_boundary_address(tokens, i):
                 return True
             continue
         # Fuzzy spellings that are not ordinary words still match anywhere,
