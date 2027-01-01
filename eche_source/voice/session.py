@@ -737,7 +737,8 @@ class VoiceSession:
             result = await vm.run_music(self, music.action, member, guild, channel)
             await speak(result.spoken)
             stage_log.event(
-                f"voice music direct guild={self.guild_id} action={music.action} ok={result.ok} "
+                f"voice music direct guild={self.guild_id} action={music.action} "
+                f"result={result.spoken!r} ok={result.ok} "
                 f"music_ms={int(round((time.monotonic() - t_music) * 1000.0))}"
             )
             return "music_" + music.action
