@@ -718,19 +718,48 @@ class VoiceSession:
         """
         from voice import voice_tools as vt
 
+        from voice import voice_music as vm
+
         said = vt.latest_text(utterances)
         g = vt.gate(said)
         if not g.fired:
             return None
         try:
             guild, member = vt.speaker_member(self, utterances[-1].speaker_id)
-            specs = await vt.offered_specs(self, g, member) if g.tools else []
         except Exception as exc:
             stage_log.event(f"voice tools gate failed guild={self.guild_id}: {type(exc).__name__}")
             return None
         channel = vt.text_channel_for(self)
+
+        music = getattr(g, "music", None)
+        if music is not None and music.matched and music.direct:
+            t_music = time.monotonic()
+            result = await vm.run_music(self, music.action, member, guild, channel)
+            await speak(result.spoken)
+            stage_log.event(
+                f"voice music direct guild={self.guild_id} action={music.action} ok={result.ok} "
+                f"music_ms={int(round((time.monotonic() - t_music) * 1000.0))}"
+            )
+            return "music_" + music.action
+
+        if g.tools_question and not g.ranked and not (music is not None and music.matched):
+            # "What tools do you have?" is answered from the capabilities line, no schemas.
+            return None
+
+        music_tool = music is not None and music.matched and not music.direct
+        try:
+            if music_tool:
+                specs = vm.music_specs(music)
+            else:
+                best = vt.best_tools(g)
+                picked = vt.Gate(tools=set(best), image=g.image)
+                specs = await vt.offered_specs(self, picked, member) if best else []
+                specs = vt.compact_specs(specs)
+        except Exception as exc:
+            stage_log.event(f"voice tools gate failed guild={self.guild_id}: {type(exc).__name__}")
+            return None
         images: list = []
-        if g.image and channel is not None:
+        if g.image and channel is not None and not music_tool:
             try:
                 images = await vt.recent_images(channel)
             except Exception as exc:
@@ -763,6 +792,7 @@ class VoiceSession:
             reply = await self.manager.generate_voice_reply(
                 self.guild_id, utterances, caps=self.caps, media_parts=images,
                 tools=specs or None, prompt_override=prompt, turn_out=turns,
+                include_tool_note=False,
             )
             timing["first_token_ms"] = (time.monotonic() - t_start) * 1000.0
             turn = turns[0] if turns else None
@@ -771,7 +801,7 @@ class VoiceSession:
             decided = "done"
         else:
             gen = self.manager.stream_voice_reply(
-                self.guild_id, utterances, caps=self.caps, tools=specs,
+                self.guild_id, utterances, caps=self.caps, tools=specs, include_tool_note=False,
             )
             state = gen[0]
             try:
@@ -800,6 +830,7 @@ class VoiceSession:
                 turns = []
                 held = await self.manager.generate_voice_reply(
                     self.guild_id, utterances, caps=self.caps, tools=specs, turn_out=turns,
+                    include_tool_note=False,
                 )
                 timing["first_token_ms"] = (time.monotonic() - t_start) * 1000.0
                 if turns:
@@ -837,6 +868,16 @@ class VoiceSession:
             return "tools_none"
 
         name = str(chosen.get("name") or "")
+        if name.casefold() in vm.MUSIC_TOOL_NAMES:
+            action = name.casefold().split("_", 1)[1]
+            args = chosen.get("arguments") if isinstance(chosen.get("arguments"), dict) else {}
+            query = str((args or {}).get("query") or "").strip()
+            if action == "play" and not query and music is not None:
+                query = music.query
+            result = await vm.run_music(self, action, member, guild, channel, query)
+            await speak(result.spoken or "Done.")
+            stage_log.event(f"voice music tool guild={self.guild_id} action={action} ok={result.ok}")
+            return "music_" + action
         await speak(vt.filler_for(name))
         message = vt.VoiceTurnMessage(
             channel=channel, author=member, guild=guild, content=said,
@@ -1318,6 +1359,7 @@ class VoiceManager:
         prompt_override: str | None = None,
         extra_system_suffix: str = "",
         turn_out: list | None = None,
+        include_tool_note: bool = True,
     ) -> str:
         from core.client import call_groq_turn
 
@@ -1333,6 +1375,7 @@ class VoiceManager:
             extra_system=_VOICE_SYSTEM_HINT + caps_line + (extra_system_suffix or ""),
             # call_groq_turn takes native media (including input_audio) through images.
             images=media_parts or None,
+            include_tool_note=include_tool_note,
         )
         if turn_out is not None:
             turn_out.append(turn)
@@ -1392,6 +1435,7 @@ class VoiceManager:
         tools: list | None = None,
         prompt_override: str | None = None,
         extra_system_suffix: str = "",
+        include_tool_note: bool = True,
     ):
         """Return (VoiceStream state, async iterator of text deltas) for a live VC turn."""
         from voice.llm_stream import VoiceStream, stream_voice_reply
@@ -1405,6 +1449,7 @@ class VoiceManager:
         extra = {}
         if tools:
             extra["tools"] = tools
+            extra["include_tool_note"] = include_tool_note
         gen = stream_voice_reply(
             prompt,
             user_id=lead_uid,

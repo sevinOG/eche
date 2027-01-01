@@ -87,7 +87,7 @@ class VoiceStream:
         self.reason = reason
 
 
-def _prepare(prompt, user_id, max_completion_tokens, extra_system, tools=None, images=None):
+def _prepare(prompt, user_id, max_completion_tokens, extra_system, tools=None, images=None, include_tool_note=True):
     """Mirror call_groq_turn's budget and message building. Returns (messages, budget, backend, model)."""
     from core import client as c
 
@@ -114,7 +114,7 @@ def _prepare(prompt, user_id, max_completion_tokens, extra_system, tools=None, i
         memory_block="",
         tools=tools or None,
         extra_system=extra_system,
-        include_tool_note=True,
+        include_tool_note=include_tool_note,
         concise=True,
         job=None,
         images=images or None,
@@ -571,6 +571,7 @@ async def stream_voice_reply(
     voice_model: str = "main",
     tools: list | None = None,
     images: list | None = None,
+    include_tool_note: bool = True,
 ) -> AsyncIterator[str]:
     """Yield reply text deltas from the dedicated fast voice model or the main backend.
 
@@ -583,7 +584,8 @@ async def stream_voice_reply(
 
     try:
         messages, budget, visible, backend, model = _prepare(
-            prompt, user_id, max_completion_tokens, extra_system, tools=tools, images=images
+            prompt, user_id, max_completion_tokens, extra_system, tools=tools, images=images,
+            include_tool_note=include_tool_note,
         )
     except MinorsBlocked:
         stream._fail("blocked")

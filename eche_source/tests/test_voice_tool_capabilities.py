@@ -30,7 +30,7 @@ def test_capabilities_line_lists_available_tools_and_is_short():
     from core.ctx_budget import est_tokens
 
     line = vt.capabilities_line(ALL)
-    for word in ("web search", "memory search", "recent images/videos", "making pictures", "owner moderation"):
+    for word in ("web search", "memory", "recent images/videos", "making pictures", "owner moderation"):
         assert word in line
     assert "never say you lack tools" in line.lower()
     assert est_tokens(line) <= 40
@@ -66,7 +66,7 @@ def test_capabilities_cached_per_speaker():
 def test_widened_gate_triggers_tool_questions_and_requests():
     for line in ("can you use tools", "what tools do you have", "do you have any tools"):
         g = vt.gate(line)
-        assert g.fired and {"web_search", "watch_video", "mem_search"} <= g.tools, line
+        assert g.fired and g.tools_question and vt.best_tools(g) == set(), line
     for line in ("search for cats", "google the weather", "look up Boston", "check the score", "can you check"):
         assert "web_search" in vt.gate(line).tools, line
     for line in ("ban bob", "kick bob", "mute bob", "timeout sam", "timeout Sam for five minutes"):

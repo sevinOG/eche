@@ -194,7 +194,8 @@ def test_no_tool_reply_streams_without_tools():
 
 def test_gated_turn_without_call_speaks_streamed_reply():
     spoken, calls, _ = _run("Eche, search your feelings", deltas=["Ha, ", "I feel great."], specs=[SPEC_SEARCH])
-    assert calls["stream"][0].get("tools") == [SPEC_SEARCH]
+    assert calls["stream"][0].get("tools") == vt.compact_specs([SPEC_SEARCH])
+    assert calls["stream"][0].get("include_tool_note") is False
     assert spoken == ["Ha, I feel great."]
     assert calls["run"] == []
 
