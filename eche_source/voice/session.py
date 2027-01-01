@@ -313,6 +313,7 @@ class VoiceSession:
         if utterances:
             timing["debounce_ms"] = max(0.0, (t_start - utterances[-1].ts) * 1000.0)
         mode = "stream"
+        model_used = "main"
         sentences_spoken = 0
         spoken_parts: list[str] = []
         play_futs: list = []
@@ -380,8 +381,11 @@ class VoiceSession:
                     except Exception:
                         pass
 
+            if streamed_any:
+                model_used = getattr(state, "model_mode", "main") or "main"
             if state.fallback and not streamed_any:
                 mode = "fallback"
+                model_used = "main"
                 reply_text = await self.manager.generate_voice_reply(
                     self.guild_id, utterances, caps=self.caps
                 )
@@ -447,7 +451,7 @@ class VoiceSession:
                 f"debounce_ms={_fmt(timing['debounce_ms'])} first_token_ms={_fmt(timing['first_token_ms'])} "
                 f"first_audio_ms={_fmt(timing['first_audio_ms'])} "
                 f"total_ms={int(round((time.monotonic() - t_start) * 1000.0))} "
-                f"mode={mode} sentences={sentences_spoken} "
+                f"mode={mode} model={model_used} sentences={sentences_spoken} "
                 f"stt_segment_ms={_fmt(timing['stt_segment_ms'])} "
                 f"stt_queue_ms={_fmt(timing['stt_queue_ms'])} "
                 f"stt_lag_ms={_fmt(timing['stt_lag_ms'])} "
@@ -671,6 +675,10 @@ class VoiceManager:
         sess = self._sessions.get(gid)
         if sess is not None:
             sess.apply_settings(settings)
+            if settings.voice_model == "fast":
+                self.ensure_fast_model_background(force_retry=True)
+            else:
+                await self._unload_fast_model_if_unused()
         if callable(getattr(self.context_store, "set_settings_memory", None)):
             task = asyncio.create_task(self._persist_settings(gid), name=f"eche-voice-settings-save-{gid}")
             _SETTINGS_SAVES.add(task)
@@ -713,6 +721,7 @@ class VoiceManager:
                     voice_id=self.resolve_default_voice_id(),
                     addressing=settings.addressing,
                     barge_in=settings.barge_in,
+                    voice_model=settings.voice_model,
                 )
 
             mixer: MixingAudioSource | None = None
@@ -735,6 +744,8 @@ class VoiceManager:
             )
             receiving = session.start_listening()
             self._sessions[gid] = session
+            if settings.voice_model == "fast":
+                self.ensure_fast_model_background()
 
             notes = ""
             if not receiving and not voice_recv_available():
@@ -841,7 +852,36 @@ class VoiceManager:
                 unloaded = True
             except Exception as exc:
                 dprint(f"[voice] TTS unload failed: {type(exc).__name__}")
+        try:
+            from voice.fast_model import get_fast_voice_server
+
+            if await get_fast_voice_server().astop():
+                unloaded = True
+        except Exception as exc:
+            dprint(f"[voice] fast voice model unload failed: {type(exc).__name__}")
         return unloaded
+
+    def ensure_fast_model_background(self, *, force_retry: bool = False) -> None:
+        try:
+            from voice.fast_model import get_fast_voice_server
+
+            get_fast_voice_server().ensure_ready_background(force_retry=force_retry)
+        except Exception as exc:
+            dprint(f"[voice] fast voice model warm-up failed: {type(exc).__name__}")
+
+    async def _unload_fast_model_if_unused(self) -> None:
+        if any(
+            getattr(s, "active", False)
+            and getattr(getattr(s, "settings", None), "voice_model", "fast") == "fast"
+            for s in self._sessions.values()
+        ):
+            return
+        try:
+            from voice.fast_model import get_fast_voice_server
+
+            await get_fast_voice_server().astop()
+        except Exception as exc:
+            dprint(f"[voice] fast voice model unload failed: {type(exc).__name__}")
 
     async def generate_voice_reply(
         self,
@@ -875,6 +915,15 @@ class VoiceManager:
         lead_uid = utterances[-1].speaker_id if utterances else None
         return prompt, lead_uid
 
+    def _guild_voice_model(self, guild_id: int) -> str:
+        sess = self._sessions.get(int(guild_id))
+        if sess is not None and getattr(sess, "settings", None) is not None:
+            return str(getattr(sess.settings, "voice_model", "fast") or "fast")
+        try:
+            return str(self.context_store.get_settings(guild_id).voice_model or "fast")
+        except Exception:
+            return "fast"
+
     def stream_voice_reply(
         self,
         guild_id: int,
@@ -886,6 +935,7 @@ class VoiceManager:
         from voice.llm_stream import VoiceStream, stream_voice_reply
 
         prompt, lead_uid = self._voice_prompt(guild_id, utterances)
+        voice_model = self._guild_voice_model(guild_id)
         state = VoiceStream()
         gen = stream_voice_reply(
             prompt,
@@ -893,6 +943,7 @@ class VoiceManager:
             max_completion_tokens=_VOICE_MAX_TOKENS,
             extra_system=_VOICE_SYSTEM_HINT,
             state=state,
+            voice_model=voice_model,
         )
         return state, gen
 

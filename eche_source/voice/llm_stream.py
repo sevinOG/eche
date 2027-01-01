@@ -16,6 +16,7 @@ import json
 from typing import AsyncIterator
 
 STREAM_TIMEOUT_S = 90.0
+FAST_STREAM_TIMEOUT_S = 30.0
 
 
 class VoiceStream:
@@ -26,6 +27,9 @@ class VoiceStream:
         self.reason = ""
         self.backend = ""
         self.emitted = False
+        self.model_mode = "main"
+        self.model_name = ""
+        self.fast_fallback_reason = ""
 
     def _fail(self, reason: str) -> None:
         if not self.emitted:
@@ -392,6 +396,103 @@ async def _drain(queue: asyncio.Queue, fails: list[str] | None = None):
         yield value
 
 
+def _fast_stream_sync(
+    messages: list[dict],
+    max_tokens: int,
+    timeout: float,
+    loop,
+    queue: asyncio.Queue,
+    target: tuple,
+) -> None:
+    """Worker thread: POST stream=true to the dedicated fast voice llama-server."""
+    def put(item):
+        loop.call_soon_threadsafe(queue.put_nowait, item)
+
+    url, headers, session, alias = target
+    body = {
+        "model": alias,
+        "messages": messages,
+        "max_tokens": int(max_tokens),
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "stream": True,
+    }
+    try:
+        resp = session.post(
+            url, json=body, headers=headers, timeout=timeout, allow_redirects=False, stream=True
+        )
+        status = int(getattr(resp, "status_code", 0) or 0)
+        if status != 200:
+            put(("fail", f"fast_http_{status}"))
+            return
+        for raw in resp.iter_lines():
+            if not raw:
+                continue
+            line = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else str(raw).strip()
+            if line.startswith("data:"):
+                line = line[5:].strip()
+            elif not line.startswith("{"):
+                continue
+            if line == "[DONE]":
+                break
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            text = _delta_from_openai_obj(obj)
+            if text:
+                put(("delta", text))
+    except Exception as exc:
+        put(("fail", f"fast_{type(exc).__name__}"))
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+        put(("done", None))
+
+
+async def _try_stream_fast(messages: list[dict], max_tokens: int, stream: VoiceStream):
+    """Try streaming from the dedicated fast voice model. Yields deltas on success."""
+    from voice import stage_log
+    from voice.fast_model import get_fast_voice_server
+
+    server = get_fast_voice_server()
+    target = server.get_target()
+    if isinstance(target, str):
+        # Kick off background load if idle (or cooldown elapsed) and fall back for this turn.
+        server.ensure_ready_background()
+        stream.fast_fallback_reason = target
+        stage_log.event(f"fast voice model unavailable ({target}); falling back to main model")
+        return
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    worker = asyncio.ensure_future(
+        asyncio.to_thread(_fast_stream_sync, messages, max_tokens, FAST_STREAM_TIMEOUT_S, loop, queue, target)
+    )
+    fails: list[str] = []
+    emitted_local = False
+    try:
+        async for item in _drain(queue, fails):
+            emitted_local = True
+            stream.emitted = True
+            stream.model_mode = "fast"
+            stream.model_name = target[3]
+            stream.backend = "fast_llamacpp"
+            yield item
+    finally:
+        try:
+            await worker
+        except Exception:
+            pass
+
+    if not emitted_local:
+        reason = fails[0] if fails else "fast_no_tokens"
+        stream.fast_fallback_reason = reason
+        stage_log.event(f"fast voice model stream failed ({reason}); falling back to main model")
+
+
 async def stream_voice_reply(
     prompt: str,
     *,
@@ -399,8 +500,9 @@ async def stream_voice_reply(
     max_completion_tokens: int | None = None,
     extra_system: str | None = None,
     state: VoiceStream | None = None,
+    voice_model: str = "main",
 ) -> AsyncIterator[str]:
-    """Yield reply text deltas from the configured backend."""
+    """Yield reply text deltas from the dedicated fast voice model or the main backend."""
     stream = state if state is not None else VoiceStream()
     from core import client as c
     from core.safety import MinorsBlocked
@@ -415,6 +517,16 @@ async def stream_voice_reply(
     except Exception as exc:
         stream._fail(f"prepare_{type(exc).__name__}")
         return
+
+    if str(voice_model or "").strip().lower() == "fast":
+        fast_messages = await c._outgoing_messages_async(messages)
+        async for d in _try_stream_fast(fast_messages, visible, stream):
+            yield d
+        if stream.emitted:
+            return
+
+    stream.model_mode = "main"
+    stream.model_name = str(model or "")
     stream.backend = backend
     try:
         async for d in _dispatch(prompt, messages, budget, backend, model, stream):

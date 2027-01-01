@@ -4,7 +4,7 @@ Waerhouse writes one line to Eche's stdin; Eche answers with one ``voice_control
 stdout event carrying the same request id:
 
     VOICE_GET <req>
-    VOICE_SET <req> <guild_id> <voice_id|-> <addressing|-> <barge_in|->
+    VOICE_SET <req> <guild_id> <voice_id|-> <addressing|-> <barge_in|-> [<voice_model|->]
     VOICE_LEAVE <req> <guild_id>
 
 ``-`` leaves that field unchanged. Changes go through ``VoiceManager`` and the same
@@ -23,6 +23,7 @@ from voice.voices import default_voice_id, list_voices
 HEADS = ("VOICE_GET", "VOICE_SET", "VOICE_LEAVE")
 ADDRESSING = ("name", "auto", "always")
 BARGE_IN = ("addressed_clear", "never", "always")
+VOICE_MODELS = ("fast", "main")
 KEEP = "-"
 
 _REQ = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
@@ -50,14 +51,17 @@ def parse(line: str) -> tuple[str, str, list[str]] | None:
     if action == "leave" and (len(args) != 1 or not _GID.match(args[0])):
         return None
     if action == "set":
-        if len(args) != 4 or not _GID.match(args[0]):
+        if len(args) not in (4, 5) or not _GID.match(args[0]):
             return None
-        voice_id, addressing, barge_in = args[1:]
+        voice_id, addressing, barge_in = args[1:4]
+        voice_model = args[4] if len(args) == 5 else KEEP
         if voice_id != KEEP and not _VOICE.match(voice_id):
             return None
         if addressing != KEEP and addressing not in ADDRESSING:
             return None
         if barge_in != KEEP and barge_in not in BARGE_IN:
+            return None
+        if voice_model != KEEP and voice_model not in VOICE_MODELS:
             return None
     return action, parts[1], args
 
@@ -78,6 +82,15 @@ def _catalog() -> list[dict[str, str]]:
         ]
     except Exception:
         return []
+
+
+def _fast_model_status() -> str:
+    try:
+        from voice.fast_model import get_fast_voice_server
+
+        return get_fast_voice_server().status_summary()
+    except Exception:
+        return "idle"
 
 
 def _default_voice() -> str:
@@ -103,6 +116,7 @@ async def _guild_row(manager, guild) -> dict[str, Any]:
         "voice_id": settings.voice_id or _default_voice(),
         "addressing": settings.addressing or "name",
         "barge_in": settings.barge_in or "addressed_clear",
+        "voice_model": settings.voice_model or "fast",
     }
 
 
@@ -123,6 +137,8 @@ async def snapshot(bot) -> dict[str, Any]:
         "default_voice": _default_voice(),
         "addressing_modes": list(ADDRESSING),
         "barge_in_modes": list(BARGE_IN),
+        "voice_model_modes": list(VOICE_MODELS),
+        "fast_model_status": _fast_model_status(),
     }
 
 
@@ -158,7 +174,8 @@ async def handle(bot, line: str) -> dict[str, Any]:
             else:
                 note = "Voice chat off. Eche left the voice channel."
         else:
-            voice_id, addressing, barge_in = args[1:]
+            voice_id, addressing, barge_in = args[1:4]
+            voice_model = args[4] if len(args) == 5 else KEEP
             if voice_id != KEEP and voice_id not in {v["id"] for v in _catalog()}:
                 error = f"Unknown voice {voice_id}."
             else:
@@ -167,6 +184,7 @@ async def handle(bot, line: str) -> dict[str, Any]:
                     voice_id=current.voice_id if voice_id == KEEP else voice_id,
                     addressing=current.addressing if addressing == KEEP else addressing,
                     barge_in=current.barge_in if barge_in == KEEP else barge_in,
+                    voice_model=current.voice_model if voice_model == KEEP else voice_model,
                 )
                 await manager.update_guild_settings(gid, updated)
                 note = "Voice settings saved."

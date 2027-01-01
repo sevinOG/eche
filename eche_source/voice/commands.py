@@ -1,4 +1,4 @@
-"""Owner/admin ?voice commands: on, off, list, set, addressing, bargein."""
+"""Owner/admin ?voice commands: on, off, list, set, addressing, bargein, model."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from voice.voices import Voice, default_voice_id, list_voices
 
 VALID_ADDRESSING = ("name", "auto", "always")
 VALID_BARGE_IN = ("addressed_clear", "never", "always")
+VALID_VOICE_MODELS = ("fast", "main")
 
 
 def match_voice(query: str, catalog: list[Voice]) -> Voice | None:
@@ -81,12 +82,14 @@ class VoiceChat(commands.Cog):
             await ctx.send(
                 f"Voice chat is **ON** in **{ch_name}** "
                 f"(voice: `{vid}`, in: {in_mode}, out: {out_mode}, "
-                f"addressing: `{settings.addressing}`, barge-in: `{settings.barge_in}`)."
+                f"addressing: `{settings.addressing}`, barge-in: `{settings.barge_in}`, "
+                f"model: `{settings.voice_model}`)."
             )
         else:
             await ctx.send(
                 f"Voice chat is **OFF** (voice: `{vid}`, "
-                f"addressing: `{settings.addressing}`, barge-in: `{settings.barge_in}`). "
+                f"addressing: `{settings.addressing}`, barge-in: `{settings.barge_in}`, "
+                f"model: `{settings.voice_model}`). "
                 "Use `?voice on`, `?voice list`, or `?voice set <id>`."
             )
 
@@ -191,6 +194,7 @@ class VoiceChat(commands.Cog):
             voice_id=chosen.id,
             addressing=current.addressing,
             barge_in=current.barge_in,
+            voice_model=current.voice_model,
         )
         await self.manager.update_guild_settings(ctx.guild.id, updated)
         await ctx.send(f"Server voice set to `{chosen.id}` ({chosen.name}).")
@@ -211,6 +215,7 @@ class VoiceChat(commands.Cog):
             voice_id=current.voice_id,
             addressing=clean,
             barge_in=current.barge_in,
+            voice_model=current.voice_model,
         )
         await self.manager.update_guild_settings(ctx.guild.id, updated)
         await ctx.send(f"Voice addressing policy set to `{clean}`.")
@@ -231,9 +236,52 @@ class VoiceChat(commands.Cog):
             voice_id=current.voice_id,
             addressing=current.addressing,
             barge_in=clean,
+            voice_model=current.voice_model,
         )
         await self.manager.update_guild_settings(ctx.guild.id, updated)
         await ctx.send(f"Voice barge-in policy set to `{clean}`.")
+
+    @voice_group.command(name="model")
+    @is_owner_or_guild_admin()
+    async def voice_model(self, ctx: commands.Context, mode: str = "") -> None:
+        """Set voice reply LLM mode: fast (dedicated Gemma 3 4B) or main."""
+        if ctx.guild is None:
+            await ctx.send("Voice chat only works in a server.")
+            return
+        current = await self.manager.get_guild_settings(ctx.guild.id)
+        clean = (mode or "").strip().lower()
+        if not clean:
+            status = ""
+            try:
+                from voice.fast_model import get_fast_voice_server
+
+                status = f" (fast model status: `{get_fast_voice_server().status_summary()}`)"
+            except Exception:
+                pass
+            await ctx.send(
+                f"Voice model is `{current.voice_model}`{status}. "
+                f"Valid modes: {', '.join(f'`{m}`' for m in VALID_VOICE_MODELS)}."
+            )
+            return
+        if clean not in VALID_VOICE_MODELS:
+            await ctx.send(
+                f"Valid voice model modes: {', '.join(f'`{m}`' for m in VALID_VOICE_MODELS)}."
+            )
+            return
+        updated = VoiceSettings(
+            voice_id=current.voice_id,
+            addressing=current.addressing,
+            barge_in=current.barge_in,
+            voice_model=clean,
+        )
+        await self.manager.update_guild_settings(ctx.guild.id, updated)
+        if clean == "fast":
+            await ctx.send(
+                "Voice model set to `fast` (dedicated abliterated Gemma 3 4B on GPU; "
+                "falls back to main model automatically while downloading or if unavailable)."
+            )
+        else:
+            await ctx.send("Voice model set to `main` (uses Eche's main chat model).")
 
 
 async def setup(bot) -> None:
