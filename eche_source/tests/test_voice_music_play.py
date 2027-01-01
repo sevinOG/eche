@@ -115,7 +115,7 @@ def _patches():
     return (
         mock.patch.object(M, "yt_dlp", object()),
         mock.patch("core.announce.announce_tool_use", mock.AsyncMock()),
-        mock.patch.object(M, "open_track", lambda info: ("pipe", object(), info)),
+        mock.patch.object(M, "open_track", lambda info: ("pipe", SimpleNamespace(), info)),
         mock.patch.object(discord, "FFmpegPCMAudio", Frames),
     )
 
