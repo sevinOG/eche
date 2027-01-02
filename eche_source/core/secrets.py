@@ -40,10 +40,11 @@ PUBLIC_KEYS = (
     "cloud_model",         # Cloud (Groq) model id
     "ollama_model",        # Local Ollama model id
     "openrouter_model",    # OpenRouter model id (author/slug)
-    "provider_backend",    # cloud | openrouter | ollama | xai | meta | llamacpp
+    "provider_backend",    # cloud | openrouter | ollama | xai | meta | gemini | llamacpp
     "llamacpp_model",      # built-in llama.cpp runtime: GGUF alias
     "xai_model",           # xAI chat model id (key: the Imagine xai_api_key)
     "meta_model",          # Meta Llama API model id
+    "gemini_model",        # Google Gemini chat model id (key: gemini_api_key)
     "summarizer_model",
     "summarizer_prompt_path",
     "project_path",
@@ -136,7 +137,7 @@ else:
     RETIRED_PUBLIC_KEYS = RETIRED_PUBLIC_KEYS + MEMORY_CAP_KEYS
 
 # Chat backends. "cloud" is Groq.
-BACKENDS = ("cloud", "ollama", "openrouter", "xai", "meta", "llamacpp")
+BACKENDS = ("cloud", "ollama", "openrouter", "xai", "meta", "gemini", "llamacpp")
 # Per-backend model key and default. A blank default means "no model saved":
 # the chat client lists /models (or the GGUF folder) instead of guessing.
 BACKEND_MODEL_KEYS = {
@@ -145,6 +146,7 @@ BACKEND_MODEL_KEYS = {
     "openrouter": ("openrouter_model", "openrouter/free"),
     "xai": ("xai_model", ""),
     "meta": ("meta_model", ""),
+    "gemini": ("gemini_model", "gemini-helium"),
     "llamacpp": ("llamacpp_model", ""),
 }
 
@@ -930,7 +932,7 @@ def load_all(root: str | None = None) -> dict[str, str]:
             else _CLOUD_DEFAULT
         )
 
-    if backend in ("xai", "meta", "llamacpp"):
+    if backend in ("xai", "meta", "gemini", "llamacpp"):
         key, default = BACKEND_MODEL_KEYS[backend]
         out[key] = reject_image_model(out.get(key), default)
         out["groq_model"] = out[key]

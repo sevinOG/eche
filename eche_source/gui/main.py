@@ -213,6 +213,9 @@ def apply_provider_env(env: dict, settings: dict) -> dict:
     elif backend == "meta":
         env["ECHE_PROVIDER"] = "meta"
         env["GROQ_MODEL"] = (settings.get("meta_model") or "").strip()
+    elif backend == "gemini":
+        env["ECHE_PROVIDER"] = "gemini"
+        env["GROQ_MODEL"] = (settings.get("gemini_model") or "gemini-helium").strip()
     elif backend == "llamacpp":
         env["ECHE_PROVIDER"] = "llamacpp"
         env["GROQ_MODEL"] = (settings.get("llamacpp_model") or "").strip()
@@ -625,6 +628,13 @@ class _EcheControlMixin:
                 "2. Paste the Meta API key\n"
                 "3. Save"
             )
+        elif backend == "gemini":
+            setup = (
+                "Gemini is selected.\n"
+                "1. Open Settings → Provider & Model\n"
+                "2. Get a key at aistudio.google.com/apikey\n"
+                "3. Paste it under Gemini API Key → Save"
+            )
         else:
             setup = (
                 "Default free setup:\n"
@@ -1034,6 +1044,9 @@ class _EcheControlMixin:
         elif backend == "meta":
             from core.providers.registry import key_for
             provider_key = (settings.get("meta_api_key") or "").strip() or key_for("meta")
+        elif backend == "gemini":
+            from core.providers.registry import key_for
+            provider_key = (settings.get("gemini_api_key") or "").strip() or key_for("gemini")
         elif backend == "openrouter":
             provider_key = (settings.get("openrouter_api_key") or "").strip() or (
                 os.environ.get("OPENROUTER_API_KEY") or ""
@@ -1777,6 +1790,7 @@ class _EcheControlMixin:
                 "openrouter": "openrouter_reasoning",
                 "xai": "xai_reasoning",
                 "meta": "meta_reasoning",
+                "gemini": "cloud_reasoning",
                 "llamacpp": "ollama_reasoning",
             }
             key = key_map.get(backend, "cloud_reasoning")

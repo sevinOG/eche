@@ -122,7 +122,7 @@ def test_settings_window_round_trip():
     finally:
         sw.load_settings = original
     ids = [window.provider_combo.itemData(i) for i in range(window.provider_combo.count())]
-    assert ids == ["cloud", "openrouter", "xai", "meta", "llamacpp", "ollama"]
+    assert ids == ["cloud", "openrouter", "xai", "meta", "gemini", "llamacpp", "ollama"]
     assert "meta_api_key" in window._secret_edits
     # Imagine keeps its one key field. Chat does not add a second one.
     assert "xai_api_key" in window._secret_edits

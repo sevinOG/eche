@@ -40,7 +40,7 @@ def user_root(monkeypatch, tmp_path):
 
 
 def test_slot_table():
-    assert SLOT_ORDER == ("xai", "meta", "groq", "openrouter", "llamacpp", "ollama")
+    assert SLOT_ORDER == ("xai", "meta", "groq", "openrouter", "gemini", "llamacpp", "ollama")
     assert tuple(slot.id for slot in SLOTS) == SLOT_ORDER
     by_id = {slot.id: slot for slot in SLOTS}
     assert by_id["xai"].base == "https://api.x.ai/v1"
@@ -67,6 +67,7 @@ def test_slot_table():
     assert is_openai_rest("xai")
     assert is_openai_rest("meta")
     assert is_openai_rest("openrouter")
+    assert is_openai_rest("gemini")
     assert is_openai_rest("llamacpp")
     assert not is_openai_rest("cloud")
     assert not is_openai_rest("ollama")

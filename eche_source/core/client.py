@@ -102,6 +102,7 @@ DEFAULT_MODEL = "qwen/qwen3.8-27b"
 DEFAULT_OLLAMA_MODEL = "llama3"
 # Free router. A paid model id from openrouter.ai/models can replace it.
 DEFAULT_OPENROUTER_MODEL = "openrouter/free"
+DEFAULT_GEMINI_MODEL = "gemini-helium"
 # A Discord turn fits here. The Modelfile window is much larger and slow to load.
 # Settings → Provider & Model can move it (chat_ctx). Error-path fallback
 # only; the live default is core.ollama_thinking.DEFAULT_NUM_CTX.
@@ -464,6 +465,8 @@ def _provider_backend() -> str:
         return "xai"
     if raw == "meta":
         return "meta"
+    if raw in ("gemini", "google", "google-gemini"):
+        return "gemini"
     if raw in ("llamacpp", "llama.cpp", "llama-cpp"):
         return "llamacpp"
     return "cloud"
@@ -479,6 +482,8 @@ def _provider_label() -> str:
         return "xAI"
     if backend == "meta":
         return "Meta"
+    if backend == "gemini":
+        return "Gemini"
     if backend == "llamacpp":
         return "llama.cpp (local)"
     return "Groq (cloud)"
@@ -499,6 +504,9 @@ def _api_url() -> str:
         from core.providers.registry import base_for
         base = base_for("meta", os.getenv("META_API_URL") or "")
         return (base or "https://api.meta.ai/v1").rstrip("/") + "/chat/completions"
+    if backend == "gemini":
+        from core.providers.registry import base_for
+        return base_for("gemini").rstrip("/") + "/chat/completions"
     if backend == "llamacpp":
         from core.providers.llamacpp import host_chat_url
         return host_chat_url()
@@ -510,7 +518,7 @@ def _api_key() -> str:
     backend = _provider_backend()
     if backend == "openrouter":
         return (os.getenv("OPENROUTER_API_KEY") or "").strip()
-    if backend in ("xai", "meta", "llamacpp"):
+    if backend in ("xai", "meta", "gemini", "llamacpp"):
         from core.providers.registry import key_for
         return key_for(backend)
     key = (os.getenv("GROQ_API_KEY") or "").strip()
@@ -555,7 +563,7 @@ def _redact_secrets(text: str) -> str:
         key = ""
     if key and key != "ollama":
         secrets.append(key)
-    for env_name in ("GROQ_API_KEY", "OPENROUTER_API_KEY", "META_API_KEY", "ECHE_RUNTIME_KEY"):
+    for env_name in ("GROQ_API_KEY", "OPENROUTER_API_KEY", "META_API_KEY", "GEMINI_API_KEY", "ECHE_RUNTIME_KEY"):
         val = (os.environ.get(env_name) or "").strip()
         if val:
             secrets.append(val)
@@ -581,6 +589,8 @@ def _model() -> str:
         fallback = DEFAULT_OLLAMA_MODEL
     elif backend == "openrouter":
         fallback = DEFAULT_OPENROUTER_MODEL
+    elif backend == "gemini":
+        fallback = DEFAULT_GEMINI_MODEL
     elif _model_must_be_saved(backend):
         # Blank means nothing is saved. Do not invent a Groq, OpenRouter, or Ollama id.
         fallback = ""
@@ -602,6 +612,8 @@ def _chat_fallback() -> str:
         return DEFAULT_OLLAMA_MODEL
     if backend == "openrouter":
         return DEFAULT_OPENROUTER_MODEL
+    if backend == "gemini":
+        return DEFAULT_GEMINI_MODEL
     if _model_must_be_saved(backend):
         return ""
     return DEFAULT_MODEL
@@ -676,6 +688,8 @@ def is_quota_error(msg: str) -> bool:
             "tokens per minute",
             "tokens per day",
             "too many requests",
+            "resource_exhausted",
+            "exceeded your current quota",
         )
     )
 
@@ -738,7 +752,8 @@ def _format_http_error(status: int, body: str, model: str, url: str) -> str:
     snippet = body[:400] if body else "(empty body)"
 
     def _is_rate_limit() -> bool:
-        return status == 429 or "rate limit" in body.lower() or "rate_limit" in body.lower()
+        low = body.lower()
+        return status == 429 or "rate limit" in low or "rate_limit" in low or "resource_exhausted" in low or "exceeded your current quota" in low
 
     if status == 401:
         if backend == "ollama":
@@ -763,6 +778,12 @@ def _format_http_error(status: int, body: str, model: str, url: str) -> str:
             return (
                 f"{label} auth failed (HTTP 401). "
                 f"Check the Meta API Key in Settings → Provider & Model. "
+                f"model=`{model}`. Body: {snippet}"
+            )
+        if backend == "gemini":
+            return (
+                f"{label} auth failed (HTTP 401). "
+                f"Check the Gemini API Key in Settings → Provider & Model. "
                 f"model=`{model}`. Body: {snippet}"
             )
         if backend == "llamacpp":
@@ -802,6 +823,11 @@ def _format_http_error(status: int, body: str, model: str, url: str) -> str:
                     f"{label} model not found: `{model}`. "
                     f"Pick a model in Settings → Provider & Model. Body: {snippet}"
                 )
+            if backend == "gemini":
+                return (
+                    f"{label} model not found: `{model}`. "
+                    f"Pick a Gemini model in Settings → Provider & Model (e.g. {DEFAULT_GEMINI_MODEL}). Body: {snippet}"
+                )
             if backend == "llamacpp":
                 return (
                     f"{label} model not found: `{model}`. "
@@ -835,6 +861,11 @@ def _format_http_error(status: int, body: str, model: str, url: str) -> str:
             return f"{label} rate limit (HTTP 429). model=`{model}`. Body: {snippet}"
         if backend == "meta":
             return f"{label} rate limit (HTTP 429). model=`{model}`. Body: {snippet}"
+        if backend == "gemini":
+            return (
+                f"{label} rate limit or quota exceeded (HTTP 429). "
+                f"Check Gemini billing/quota or try again shortly. model=`{model}`."
+            )
         return f"{label} rate limit (HTTP 429). model=`{model}`. Body: {snippet}"
 
     if status >= 500:
@@ -905,6 +936,12 @@ def _format_transport_error(exc: BaseException, url: str) -> str:
             f"[{_config_snapshot()}]"
         )
 
+    if backend == "gemini":
+        return (
+            f"{label} connection failed → {url}\n{msg}\n"
+            f"Check the network.\n[{_config_snapshot()}]"
+        )
+
     if backend == "llamacpp":
         return (
             f"{label} connection failed → {url}\n{msg}\n"
@@ -926,6 +963,11 @@ def _missing_key_error() -> str:
         )
     if backend == "meta":
         return "Meta key needed. Add it in Settings -> Provider & Model."
+    if backend == "gemini":
+        return (
+            "Gemini API key needed. Add it in Settings -> Provider & Model -> Gemini API Key "
+            "(or set GEMINI_API_KEY)."
+        )
     if backend == "openrouter":
         return (
             "OPENROUTER_API_KEY is missing (required for OpenRouter). "
@@ -1428,7 +1470,7 @@ async def _build_payload(
         payload["chat_template_kwargs"] = llama_template_kwargs(bool(thinking))
     elif backend == "meta":
         _meta_reasoning(payload, thinking)
-    elif backend == "xai":
+    elif backend in ("xai", "gemini"):
         payload.pop("reasoning_effort", None)
         payload.pop("reasoning", None)
     elif not thinking:
@@ -1581,7 +1623,7 @@ def _swallowed_answer(data: dict) -> bool:
 def _quiet_reasoning(payload: dict) -> None:
     """Ask again for the reply only. Do not turn a long trace on."""
     backend = _provider_backend()
-    if backend in ("xai", "meta"):
+    if backend in ("xai", "meta", "gemini"):
         payload.pop("reasoning_effort", None)
         payload.pop("reasoning", None)
         return
@@ -1758,7 +1800,7 @@ def _request_body(payload: dict) -> dict:
         body.pop("reasoning", None)
         if body.get("reasoning_effort") not in _META_EFFORTS:
             body.pop("reasoning_effort", None)
-    elif backend in ("xai", "llamacpp"):
+    elif backend in ("xai", "gemini", "llamacpp"):
         body.pop("reasoning_effort", None)
         body.pop("reasoning", None)
     return body
@@ -3832,7 +3874,7 @@ def _prefill_no_think(payload: dict) -> None:
 # Cloud backends whose models may reason and bill the reasoning against
 # max_tokens. The visible target stays the channel cap (prompt and trim);
 # the API gets headroom so a short reasoning pass cannot eat the reply.
-CLOUD_REPLY_BACKENDS = frozenset({"cloud", "openrouter", "xai", "meta"})
+CLOUD_REPLY_BACKENDS = frozenset({"cloud", "openrouter", "xai", "meta", "gemini"})
 CLOUD_REPLY_HEADROOM = 512
 
 

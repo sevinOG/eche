@@ -23,7 +23,7 @@ CTX_DEFAULT = 4096
 # 2048..8192 local window does not apply to them. Live 2026-11-30 Grok got a
 # 4096-token prompt and history was clipped without a word. Their budget is
 # CLOUD_CTX_DEFAULT unless ECHE_CLOUD_CTX moves it (kept inside the edges).
-CLOUD_BACKENDS = frozenset({"cloud", "groq", "xai", "grok", "openrouter", "open-router", "meta"})
+CLOUD_BACKENDS = frozenset({"cloud", "groq", "xai", "grok", "openrouter", "open-router", "meta", "gemini", "google", "google-gemini"})
 CLOUD_CTX_DEFAULT = 16384
 CLOUD_CTX_MIN = 8192
 CLOUD_CTX_MAX = 131072
