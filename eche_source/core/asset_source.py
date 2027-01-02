@@ -90,14 +90,14 @@ def _host_ok(url: str) -> bool:
     return parsed.scheme == "https" and (parsed.hostname or "").lower() in ALLOWED_HOSTS
 
 
-def _candidates(message) -> list[_Candidate]:
+def _candidates_from_part(source) -> list[_Candidate]:
     out: list[_Candidate] = []
-    for item in list(getattr(message, "attachments", None) or []):
+    for item in list(getattr(source, "attachments", None) or []):
         name = str(getattr(item, "filename", "") or "")
         mime = _type_of(name, str(getattr(item, "content_type", "") or ""))
         if _is_media(mime):
             out.append(_Candidate(name, mime, int(getattr(item, "size", 0) or 0), attachment=item))
-    for embed in list(getattr(message, "embeds", None) or []):
+    for embed in list(getattr(source, "embeds", None) or []):
         for attr in ("video", "image", "thumbnail"):
             part = getattr(embed, attr, None)
             url = str(getattr(part, "proxy_url", "") or getattr(part, "url", "") or "")
@@ -108,6 +108,13 @@ def _candidates(message) -> list[_Candidate]:
                 mime = "video/mp4" if attr == "video" else "image/jpeg"
             out.append(_Candidate(os.path.basename(urlparse(url).path), mime, 0, url=url))
             break
+    return out
+
+
+def _candidates(message) -> list[_Candidate]:
+    out = _candidates_from_part(message)
+    for snap in list(getattr(message, "message_snapshots", None) or []):
+        out.extend(_candidates_from_part(snap))
     return out
 
 
@@ -185,15 +192,20 @@ def video_seconds(data: bytes) -> float | None:
 
 
 async def source_from_reply(message) -> AssetSource | None:
-    """The edit source from the replied-to message.
+    """Return the first media file attached to this message or its replied-to message, or None.
 
-    None when the message is not a reply or the reply has no picture or
-    video. Raises ImagineError when there is media but it cannot be used.
+    Own attachments/embeds/forwards take priority (e.g. posting ?asset with an
+    image attached, or replying to a text message with a reference image);
+    otherwise falls back to the replied-to message. None means neither message
+    has a picture or video. Raises ImagineError when there is media but it
+    cannot be used.
     """
-    replied = await replied_message(message)
-    if replied is None:
-        return None
-    found = _candidates(replied)
+    found = _candidates(message) if message is not None else []
+    if not found:
+        replied = await replied_message(message)
+        if replied is None:
+            return None
+        found = _candidates(replied)
     if not found:
         return None
     pick = found[0]

@@ -3270,6 +3270,64 @@ async def condense_turn_prompt(prompt: str, **room_args) -> str:
         return prompt
 
 
+_PROACTIVE_IMAGE_EDGES = (768, 512, 384, 256)
+
+
+def _fit_images_to_budget(
+    images: list,
+    *,
+    fixed_text_tokens: int,
+    prompt: str,
+    reply_tokens: int | None = None,
+) -> list:
+    """Shrink attached pictures proactively when they would starve the user turn.
+
+    Live 2027-01-02 00:24 ET: with owner/full tool schemas (~3,000-3,500 tokens)
+    on a 4096-token window, a 1024 px photo (~1,056 vision tokens) pushed
+    fixed_tokens past the window, clipping the 4,353-char prompt down to 204
+    chars ("Attachment: FB_IMG_17988669000 …[clipped]"). Downscaling the picture
+    before fit_user_turn keeps both the picture and the user message intact.
+    """
+    if not images:
+        return []
+    from core.ctx_budget import (
+        DEFAULT_REPLY_TOKENS,
+        MARGIN,
+        _MIN_PROMPT_TOKENS,
+        chat_ctx,
+        est_tokens,
+    )
+
+    ctx = chat_ctx()
+    min_reply = DEFAULT_REPLY_TOKENS
+    if reply_tokens is not None:
+        try:
+            min_reply = max(0, min(int(reply_tokens), DEFAULT_REPLY_TOKENS))
+        except (TypeError, ValueError):
+            min_reply = DEFAULT_REPLY_TOKENS
+    need_prompt = min(est_tokens(prompt), _MIN_PROMPT_TOKENS) if prompt else 0
+    limit = ctx - MARGIN
+    current = list(images)
+    img_tok = image_parts_tokens(current)
+    if fixed_text_tokens + img_tok + need_prompt + min_reply <= limit:
+        return current
+    for edge in _PROACTIVE_IMAGE_EDGES:
+        shrunk = _shrink_parts_for_overflow(current, edge=edge)
+        if shrunk is None:
+            continue
+        new_tok = image_parts_tokens(shrunk)
+        # Keep a smaller copy when it lowers the estimated vision budget, or
+        # when the request would still overflow the window outright.
+        if new_tok < img_tok or (fixed_text_tokens + img_tok + min_reply >= limit):
+            current = shrunk
+            img_tok = new_tok
+            if fixed_text_tokens + img_tok + need_prompt + min_reply <= limit:
+                break
+        else:
+            break
+    return current
+
+
 def chat_messages(
     prompt: str,
     *,
@@ -3294,11 +3352,14 @@ def chat_messages(
     )
     from core.ctx_budget import bind_fixed, fit_user_turn, overhead_tokens, reset_fixed
 
-    fixed = (
-        overhead_tokens(system_prompt)
-        + tool_schema_tokens(tools)
-        + image_parts_tokens(images)
+    text_fixed = overhead_tokens(system_prompt) + tool_schema_tokens(tools)
+    fitted_images = _fit_images_to_budget(
+        list(images or []),
+        fixed_text_tokens=text_fixed,
+        prompt=prompt,
+        reply_tokens=reply_tokens,
     )
+    fixed = text_fixed + image_parts_tokens(fitted_images)
     token = bind_fixed(fixed)
     try:
         user = fit_user_turn(prompt, reply_tokens=reply_tokens)
@@ -3306,7 +3367,7 @@ def chat_messages(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user},
         ]
-        return _attach_images(messages, list(images or []))
+        return _attach_images(messages, fitted_images)
     finally:
         reset_fixed(token)
 
