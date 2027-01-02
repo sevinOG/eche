@@ -10,6 +10,7 @@ import sys
 from PySide6.QtCore import Qt, QUrl, QTimer, QProcess, QThread, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QProgressBar,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
@@ -1306,6 +1307,19 @@ class SettingsWindow(QWidget):
             btn_row.addWidget(self.rollback_btn)
             btn_row.addStretch(1)
             body.addLayout(btn_row)
+            # Install/update progress, driven by the host (Waerhouse) through set_install_status.
+            self.install_progress = QProgressBar()
+            self.install_progress.setObjectName("echeInstallProgress")
+            self.install_progress.setTextVisible(False)
+            self.install_progress.setFixedHeight(8)
+            self.install_progress.setVisible(False)
+            body.addWidget(self.install_progress)
+            self.install_status = QLabel("")
+            self.install_status.setObjectName("echeInstallStatus")
+            self.install_status.setWordWrap(True)
+            self.install_status.setVisible(False)
+            body.addWidget(self.install_status)
+            self._install_busy = False
             layout.addWidget(self._card(
                 "Managed backend",
                 "Waerhouse manages Eche's backend install, updates, and rollback.",
@@ -2692,6 +2706,44 @@ class SettingsWindow(QWidget):
         if hasattr(self, "notice"):
             self.notice.setText(str(text or "").strip())
 
+    def set_install_status(self, row: dict | None = None) -> None:
+        """Show host install/update progress on the Managed backend card.
+
+        row: {phase: idle|running|finished|failed, line, percent (0-100 or None), outcome}.
+        While running the Install/Update/Roll back buttons are disabled.
+        """
+        if not hasattr(self, "install_progress"):
+            return
+        row = dict(row or {})
+        phase = str(row.get("phase") or "")
+        line = str(row.get("line") or row.get("error") or "")
+        if phase == "failed" and row.get("error"):
+            line = str(row.get("error"))
+        percent = row.get("percent")
+        running = phase == "running"
+        self._install_busy = running
+        for name in ("install_btn", "update_btn"):
+            btn = getattr(self, name, None)
+            if btn is not None:
+                btn.setEnabled(not running)
+        rollback = getattr(self, "rollback_btn", None)
+        if rollback is not None:
+            if running:
+                rollback.setEnabled(False)
+            else:
+                rollback.setEnabled(bool(getattr(self, "_rollback_available", False)))
+        self.install_progress.setVisible(running)
+        if running:
+            if isinstance(percent, (int, float)) and not isinstance(percent, bool):
+                self.install_progress.setRange(0, 100)
+                self.install_progress.setValue(int(percent))
+            else:
+                self.install_progress.setRange(0, 0)
+        self.install_status.setVisible(bool(line))
+        self.install_status.setText(line)
+        color = {"failed": "#f87171", "finished": "#4ade80"}.get(phase, "")
+        self.install_status.setStyleSheet(f"color: {color};" if color else "")
+
     def set_version_info(self, active: str = "", rollback: str = "", installed: bool = False) -> None:
         if hasattr(self, "version_label"):
             self.version_label.setText(f"Installed: {active}" if active else "Installed: not installed")
@@ -2701,8 +2753,9 @@ class SettingsWindow(QWidget):
             self.install_btn.setVisible(not installed)
         if hasattr(self, "update_btn"):
             self.update_btn.setVisible(bool(installed))
+        self._rollback_available = bool(rollback)
         if hasattr(self, "rollback_btn"):
-            self.rollback_btn.setEnabled(bool(rollback))
+            self.rollback_btn.setEnabled(bool(rollback) and not getattr(self, "_install_busy", False))
 
     def apply_runtime_state(self, state: dict | None) -> None:
         state = dict(state or {})
