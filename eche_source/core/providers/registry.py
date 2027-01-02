@@ -50,6 +50,7 @@ class Slot:
 _META_BASE = "https://api.meta.ai/v1"
 _META_ALT = "https://api.llama.com/compat/v1"
 _XAI_BASE = "https://api.x.ai/v1"
+_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
 
 SLOTS: tuple[Slot, ...] = (
     Slot(
@@ -90,6 +91,15 @@ SLOTS: tuple[Slot, ...] = (
         key_label="OPENROUTER_API_KEY",
     ),
     Slot(
+        "gemini",
+        "Gemini",
+        _GEMINI_BASE,
+        family="openai",
+        backend="gemini",
+        needs_key=True,
+        key_label="GEMINI_API_KEY",
+    ),
+    Slot(
         "llamacpp",
         "llama.cpp",
         "",
@@ -122,6 +132,8 @@ def slot_for_backend(backend: str) -> Slot | None:
     name = (backend or "").strip().lower()
     if name == "groq":
         name = "cloud"
+    elif name in ("google", "google-gemini"):
+        name = "gemini"
     return _BY_BACKEND.get(name)
 
 
@@ -182,6 +194,16 @@ def key_for(slot_id: str) -> str:
             from core.secrets import xai_key
 
             return xai_key()
+        except Exception:
+            return ""
+    if name in ("gemini", "google", "google-gemini"):
+        env_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+        if env_key:
+            return env_key
+        try:
+            from core.secrets import load_all
+
+            return str(load_all().get("gemini_api_key") or "").strip()
         except Exception:
             return ""
     return ""
@@ -277,6 +299,8 @@ def fetch_models(slot, key: str, session, *, base_url: str = "") -> list[str]:
         if not isinstance(row, dict):
             continue
         model_id = str(row.get("id") or "").strip()
+        if found.id == "gemini" and model_id.startswith("models/"):
+            model_id = model_id[len("models/"):]
         if not is_chat_id(model_id) or model_id in seen:
             continue
         seen.add(model_id)

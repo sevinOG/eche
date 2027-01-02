@@ -44,24 +44,36 @@ UNSPLASH_DEV_URL = "https://unsplash.com/developers"
 UNSPLASH_APPS_URL = "https://unsplash.com/oauth/applications"
 OPENROUTER_KEYS_URL = "https://openrouter.ai/keys"
 OPENROUTER_MODELS_URL = "https://openrouter.ai/models"
+GEMINI_KEYS_URL = "https://aistudio.google.com/apikey"
 
 _CLOUD_DEFAULT = "qwen/qwen3.8-27b"
 _OLLAMA_DEFAULT = "llama3"
 _OPENROUTER_DEFAULT = "openrouter/free"
+_GEMINI_DEFAULT = "gemini-helium"
+_GEMINI_PRESETS = (
+    "gemini-helium",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+)
 _REASONING_KEYS = {
     "cloud": "reasoning_cloud",
     "openrouter": "reasoning_openrouter",
     "ollama": "reasoning_ollama",
     "xai": "reasoning_cloud",
     "meta": "reasoning_cloud",
+    "gemini": "reasoning_cloud",
     "llamacpp": "reasoning_ollama",
 }
-_PROVIDER_IDS = ("cloud", "openrouter", "xai", "meta", "llamacpp", "ollama")
+_PROVIDER_IDS = ("cloud", "openrouter", "xai", "meta", "gemini", "llamacpp", "ollama")
 _MODEL_SLOT = {
     "cloud": "groq",
     "openrouter": "openrouter",
     "xai": "xai",
     "meta": "meta",
+    "gemini": "gemini",
 }
 _PLACEHOLDER_MODELS = (
     "No local models found.",
@@ -183,6 +195,7 @@ class SettingsWindow(QWidget):
         self._openrouter_only: list = []
         self._xai_only: list = []
         self._meta_only: list = []
+        self._gemini_only: list = []
         self._llamacpp_only: list = []
         self._model_worker = None
         self._model_combos: dict[str, QComboBox] = {}
@@ -354,6 +367,7 @@ class SettingsWindow(QWidget):
         self._openrouter_only = []
         self._xai_only = []
         self._meta_only = []
+        self._gemini_only = []
         self._llamacpp_only = []
 
         be_block = QVBoxLayout()
@@ -366,7 +380,7 @@ class SettingsWindow(QWidget):
         be_top.addWidget(self._info_button("provider_backend"))
         be_block.addLayout(be_top)
         be_hint = QLabel(
-            "Groq is the default cloud. OpenRouter, xAI, and Meta each keep a key and a model. "
+            "Groq is the default cloud. OpenRouter, xAI, Meta, and Gemini each keep a key and a model. "
             "llama.cpp and Ollama run on this PC. Only fields for the selected mode are shown."
         )
         be_hint.setObjectName("FieldHint")
@@ -378,6 +392,7 @@ class SettingsWindow(QWidget):
         self.provider_combo.addItem("OpenRouter", "openrouter")
         self.provider_combo.addItem("xAI", "xai")
         self.provider_combo.addItem("Meta", "meta")
+        self.provider_combo.addItem("Gemini", "gemini")
         self.provider_combo.addItem("llama.cpp", "llamacpp")
         self.provider_combo.addItem("Local — Ollama", "ollama")
         self.provider_combo.currentIndexChanged.connect(self._on_provider_backend_changed)
@@ -510,6 +525,42 @@ class SettingsWindow(QWidget):
         ))
         self._meta_only.append(meta_wrap)
         body.addWidget(meta_wrap)
+
+        gem_wrap = QWidget()
+        gem_l = QVBoxLayout(gem_wrap)
+        gem_l.setContentsMargins(0, 0, 0, 0)
+        gem_l.setSpacing(12)
+        gem_key_lab = QLabel("Gemini API Key")
+        gem_key_lab.setObjectName("FieldLabel")
+        gem_l.addWidget(gem_key_lab)
+        gem_note = QLabel(
+            "From aistudio.google.com — shared with Gemini web search. Stored securely."
+        )
+        gem_note.setObjectName("FieldHint")
+        gem_note.setWordWrap(True)
+        gem_l.addWidget(gem_note)
+        # Mirror of the Web Search "gemini_api_key" field. Only that field is in _secret_edits,
+        # so the key is saved once; _link_gemini_key_edits keeps the two in step both ways.
+        self.gemini_chat_key_edit = _make_secret_edit()
+        self.gemini_chat_key_edit.setObjectName("gemini_api_key_mirror")
+        gem_l.addWidget(self.gemini_chat_key_edit)
+        gem_l.addWidget(self._install_model_combo(
+            "Model ID (Gemini)",
+            f"Default: {_GEMINI_DEFAULT}. Pick a preset, type an id, or refresh the list.",
+            "gemini_model",
+            "gemini",
+            "provider_backend",
+        ))
+        gem_links = QHBoxLayout()
+        gem_links.setSpacing(8)
+        gem_keys = QPushButton("Google AI Studio keys")
+        gem_keys.setObjectName("link")
+        gem_keys.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(GEMINI_KEYS_URL)))
+        gem_links.addWidget(gem_keys)
+        gem_links.addStretch()
+        gem_l.addLayout(gem_links)
+        self._gemini_only.append(gem_wrap)
+        body.addWidget(gem_wrap)
 
         lc_wrap = QWidget()
         lc_l = QVBoxLayout(lc_wrap)
@@ -648,7 +699,7 @@ class SettingsWindow(QWidget):
 
         layout.addWidget(self._card(
             "Provider & model",
-            "Provider = who runs the SI. Groq, OpenRouter, xAI, Meta, llama.cpp, and Ollama each keep their own fields.",
+            "Provider = who runs the SI. Groq, OpenRouter, xAI, Meta, Gemini, llama.cpp, and Ollama each keep their own fields.",
             body,
         ))
         token_body = QVBoxLayout()
@@ -772,6 +823,7 @@ class SettingsWindow(QWidget):
             "Blank leaves Gemini search off.",
             secret=True, key="gemini_api_key", help_key="gemini_api_key",
         ))
+        self._link_gemini_key_edits()
         layout.addWidget(self._card(
             "Web search",
             "Lookups in chat and threads. The key is stored encrypted and never logged.",
@@ -1599,6 +1651,26 @@ class SettingsWindow(QWidget):
         block.addWidget(edit)
         return block
 
+    def _link_gemini_key_edits(self) -> None:
+        """Keep the Gemini chat key field and the Web Search Gemini key field in step."""
+        main = self._secret_edits.get("gemini_api_key")
+        mirror = getattr(self, "gemini_chat_key_edit", None)
+        if main is None or mirror is None:
+            return
+
+        def copy(source, target):
+            def apply(text: str) -> None:
+                if target.text() != text:
+                    target.blockSignals(True)
+                    target.setText(text)
+                    target.blockSignals(False)
+            return apply
+
+        main.textChanged.connect(copy(main, mirror))
+        mirror.textChanged.connect(copy(mirror, main))
+        if main.text() and mirror.text() != main.text():
+            mirror.setText(main.text())
+
     def _link_xai_key_edits(self) -> None:
         """Keep the Grok key field and the Imagine key field showing the same stored xAI key."""
         main = self._secret_edits.get("xai_api_key")
@@ -1876,6 +1948,8 @@ class SettingsWindow(QWidget):
             models = list(view.get("models") or [])
         except Exception:
             models = []
+        if slot_id == "gemini" and not models:
+            models = list(_GEMINI_PRESETS)
         self._apply_model_list(slot_id, models, "")
 
     def _fill_llamacpp_models(self) -> None:
@@ -1918,7 +1992,7 @@ class SettingsWindow(QWidget):
         combo.blockSignals(False)
 
     def _typed_slot_key(self, slot_id: str) -> str:
-        field = {"groq": "inf_api_key", "openrouter": "openrouter_api_key", "meta": "meta_api_key"}.get(slot_id, "")
+        field = {"groq": "inf_api_key", "openrouter": "openrouter_api_key", "meta": "meta_api_key", "gemini": "gemini_api_key"}.get(slot_id, "")
         typed = ""
         if field:
             edit = self._secret_edits.get(field)
@@ -1992,6 +2066,7 @@ class SettingsWindow(QWidget):
             (self._openrouter_only, "openrouter"),
             (getattr(self, "_xai_only", []), "xai"),
             (getattr(self, "_meta_only", []), "meta"),
+            (getattr(self, "_gemini_only", []), "gemini"),
             (getattr(self, "_llamacpp_only", []), "llamacpp"),
         )
         for widgets, name in groups:
@@ -2067,7 +2142,7 @@ class SettingsWindow(QWidget):
             else:
                 edit.clear()
         for key, edit in self._public_edits.items():
-            if key in ("cloud_model", "openrouter_model", "bot_extra_names"):
+            if key in ("cloud_model", "openrouter_model", "gemini_model", "bot_extra_names"):
                 continue
             edit.setText(str(self.data.get(key) or ""))
         if "bot_extra_names" in self._public_edits:
@@ -2091,6 +2166,10 @@ class SettingsWindow(QWidget):
         openrouter_m = (self.data.get("openrouter_model") or _OPENROUTER_DEFAULT).strip()
         if "openrouter_model" in self._public_edits:
             self._public_edits["openrouter_model"].setText(openrouter_m or _OPENROUTER_DEFAULT)
+
+        gemini_m = (self.data.get("gemini_model") or _GEMINI_DEFAULT).strip()
+        if "gemini_model" in self._public_edits:
+            self._public_edits["gemini_model"].setText(gemini_m or _GEMINI_DEFAULT)
 
         self._pending_ollama_model = (
             self.data.get("ollama_model") or _OLLAMA_DEFAULT
@@ -2232,9 +2311,10 @@ class SettingsWindow(QWidget):
         mode = QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
         for edit in self._secret_edits.values():
             edit.setEchoMode(mode)
-        mirror = getattr(self, "grok_key_edit", None)
-        if mirror is not None:
-            mirror.setEchoMode(mode)
+        for attr in ("grok_key_edit", "gemini_chat_key_edit"):
+            mirror = getattr(self, attr, None)
+            if mirror is not None:
+                mirror.setEchoMode(mode)
 
     def open_provider_window(self):
         self.provider_window = ProviderWindow(settings_window=self)
@@ -2365,7 +2445,7 @@ class SettingsWindow(QWidget):
         for key, edit in self._public_edits.items():
             if key in (
                 "cloud_model", "groq_model", "ollama_model", "openrouter_model",
-                "xai_model", "meta_model", "llamacpp_model",
+                "xai_model", "meta_model", "gemini_model", "llamacpp_model",
             ):
                 continue
             if key == "bot_extra_names":
@@ -2411,6 +2491,7 @@ class SettingsWindow(QWidget):
         payload["openrouter_model"] = openrouter_m or _OPENROUTER_DEFAULT
         payload["xai_model"] = self._model_text("xai_model")
         payload["meta_model"] = self._model_text("meta_model")
+        payload["gemini_model"] = self._model_text("gemini_model") or _GEMINI_DEFAULT
         payload["llamacpp_model"] = self._model_text("llamacpp_model")
 
         try:
@@ -2420,6 +2501,7 @@ class SettingsWindow(QWidget):
             payload["openrouter_model"] = reject_image_model(payload["openrouter_model"], _OPENROUTER_DEFAULT)
             payload["xai_model"] = reject_image_model(payload["xai_model"], "")
             payload["meta_model"] = reject_image_model(payload["meta_model"], "")
+            payload["gemini_model"] = reject_image_model(payload["gemini_model"], _GEMINI_DEFAULT)
             payload["llamacpp_model"] = reject_image_model(payload["llamacpp_model"], "")
         except Exception:
             pass
@@ -2431,6 +2513,8 @@ class SettingsWindow(QWidget):
             payload["groq_model"] = payload.get("xai_model") or ""
         elif backend == "meta":
             payload["groq_model"] = payload.get("meta_model") or ""
+        elif backend == "gemini":
+            payload["groq_model"] = payload.get("gemini_model") or _GEMINI_DEFAULT
         elif backend == "llamacpp":
             payload["groq_model"] = payload.get("llamacpp_model") or ""
         else:

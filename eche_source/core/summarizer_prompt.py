@@ -328,7 +328,7 @@ def get_summarizer_model() -> str:
         chosen = raw
     else:
         chosen = DEFAULT_SUMMARIZER_MODEL
-        if _backend() in ("ollama", "llamacpp", "xai", "meta"):
+        if _backend() in ("ollama", "llamacpp", "xai", "meta", "gemini"):
             chat = (os.getenv("GROQ_MODEL") or "").strip()
             if chat and not _is_deprecated_model(chat) and not is_router_model(chat):
                 chosen = chat

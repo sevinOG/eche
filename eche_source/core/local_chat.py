@@ -51,6 +51,10 @@ def apply_local_provider(cfg: dict | None) -> str:
         if or_key:
             os.environ["OPENROUTER_API_KEY"] = or_key
         return "openrouter"
+    if backend == "gemini":
+        os.environ["ECHE_PROVIDER"] = "gemini"
+        os.environ["GROQ_MODEL"] = (data.get("gemini_model") or "gemini-helium").strip()
+        return "gemini"
     if backend in ("xai", "meta", "llamacpp"):
         os.environ["ECHE_PROVIDER"] = backend
         model_key = {
