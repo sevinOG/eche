@@ -525,13 +525,20 @@ def _calls_from_data(data, folded: dict[str, str]) -> list[dict]:
     for item in items:
         if not isinstance(item, dict):
             continue
+        # OpenAI shape written as text: {"type": "function", "function": {"name": ...}}.
+        if isinstance(item.get("function"), dict) and not (item.get("name") or item.get("tool")):
+            item = item["function"]
+        # A wrapper written as text: {"tool_calls": [...]}.
+        if isinstance(item.get("tool_calls"), list) and not (item.get("name") or item.get("tool")):
+            out.extend(_calls_from_data(item["tool_calls"], folded))
+            continue
         name = item.get("name") or item.get("tool")
         if not isinstance(name, str):
             continue
         canon = folded.get(name.casefold())
         if not canon:
             continue
-        args = item.get("arguments", item.get("args", {}))
+        args = item.get("arguments", item.get("args", item.get("parameters", {})))
         if isinstance(args, str):
             try:
                 args = json.loads(args)
@@ -590,3 +597,74 @@ def _calls_in_blob(blob: str, folded: dict[str, str]) -> list[dict]:
     if out:
         return out
     return _json_calls_in_text(blob or "", folded)
+
+
+_LEFTOVER_MARKS = re.compile(
+    r"```(?:json|JSON)?|<\/?tool_call>|<\|tool_call\|>|\[TOOL_CALLS\]",
+    re.IGNORECASE,
+)
+
+
+def strip_typed_tool_calls(text: str, names: set[str] | None = None) -> str:
+    """Remove typed tool calls for known tools, plus the fences or <tool_call>
+    tags that wrapped them. Prose around them stays. Text with no known typed
+    call is returned unchanged."""
+    raw = text or ""
+    known = names if names is not None else registered_names()
+    if not raw or not known or not calls_from_model_text(raw, known):
+        return raw
+    folded = {n.casefold(): n for n in known}
+    spans = _tool_json_spans(raw, folded)
+    # Arrays of calls: drop the brackets around a removed call too.
+    widened = []
+    for start, end in spans:
+        left = raw[:start].rstrip()
+        right = raw[end:].lstrip()
+        if left.endswith("[") and right.startswith("]"):
+            start = raw.rfind("[", 0, start)
+            end = raw.find("]", end) + 1
+        widened.append((start, end))
+    kept = []
+    cursor = 0
+    for start, end in widened:
+        kept.append(raw[cursor:start])
+        cursor = max(cursor, end)
+    kept.append(raw[cursor:])
+    rest = "".join(kept)
+    rest = _LEFTOVER_MARKS.sub("", rest)
+    rest = re.sub(r"[ \t]+\n", "\n", rest)
+    rest = re.sub(r"\n{3,}", "\n\n", rest)
+    return rest.strip()
+
+
+def looks_like_tool_call_blob(text: str) -> bool:
+    """True when the whole reply is only JSON shaped like a tool call
+    (an object or list with a name/tool/function and arguments/parameters),
+    whatever the name is. Used as a last guard before posting."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    raw = _LEFTOVER_MARKS.sub("", raw).strip()
+    if not raw or raw[0] not in "{[":
+        return False
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return False
+    items = data if isinstance(data, list) else [data]
+    if not items:
+        return False
+    for item in items:
+        if not isinstance(item, dict):
+            return False
+        if isinstance(item.get("tool_calls"), list):
+            if not looks_like_tool_call_blob(json.dumps(item["tool_calls"])):
+                return False
+            continue
+        inner = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = inner.get("name") or inner.get("tool")
+        if not isinstance(name, str) or not name.strip():
+            return False
+        if not any(k in inner for k in ("arguments", "args", "parameters")):
+            return False
+    return True
