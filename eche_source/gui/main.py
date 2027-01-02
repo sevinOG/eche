@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QThread, Signal, QTimer
 from PySide6.QtGui import QFont
 
-from gui.theme import APP_TITLE, APP_VERSION, BG, BG_ELEVATED, apply_theme
+from gui.theme import APP_STYLESHEET, APP_TITLE, APP_VERSION, BG, BG_ELEVATED, apply_theme
 from gui.widgets.settingswindow import SettingsWindow
 from gui.widgets.unifierpanel import UnifierPanel
 from gui.widgets.cogmanager import CogManagerWindow
@@ -255,21 +255,15 @@ class _EcheControlMixin:
         self._tb_active = False
         self._local_worker = None
 
-        self._hosted_cogs_dialog = None
-        self._feed_pop = None
-        self._feed_entries: list[dict] = []
-        self._feed_chips: dict[str, QPushButton] = {}
-        self._hosted_status = None
-        self.settings_form = None
-        self.view_stack = None
+        self._hosted_install_status: dict | None = None
+        self._hosted_version_info: dict | None = None
+
+        if self.host is not None:
+            container.setStyleSheet(APP_STYLESHEET)
 
         outer_layout = QVBoxLayout(container)
-        if self.host is not None:
-            outer_layout.setContentsMargins(8, 8, 8, 8)
-            outer_layout.setSpacing(8)
-        else:
-            outer_layout.setContentsMargins(16, 16, 16, 16)
-            outer_layout.setSpacing(12)
+        outer_layout.setContentsMargins(16, 16, 16, 16)
+        outer_layout.setSpacing(12)
 
         toolbar = QFrame()
         toolbar.setObjectName("Toolbar")
@@ -278,13 +272,6 @@ class _EcheControlMixin:
         tb.setSpacing(8)
 
         self.loading = LoadingIndicator()
-
-        if self.host is not None:
-            self.dot = QLabel("")
-            self.dot.setObjectName("StatusDot")
-            self.dot.setFixedSize(8, 8)
-            self.title_dot = self.dot
-            tb.addWidget(self.dot)
 
         self.update_button = self._bar_button("Update", "ghost", self.on_update_clicked)
         self.context_button = self._bar_button(
@@ -298,17 +285,6 @@ class _EcheControlMixin:
         self.stop_button = self._bar_button("Stop", "danger", self.on_stop_clicked)
         self.settings_button = self._bar_button("Settings", "primary", self.on_settings_clicked)
 
-        if self.host is not None:
-            self.view_control_btn = self._bar_button("Control", "ghost", lambda: self.show_view("control"))
-            self.view_control_btn.setObjectName("echeViewControl")
-            self.view_control_btn.setCheckable(True)
-            self.view_control_btn.setChecked(True)
-            self.settings_button.setCheckable(True)
-            self.settings_button.setObjectName("echeViewSettings")
-            tb.addWidget(self.view_control_btn)
-            tb.addWidget(self.settings_button)
-            tb.addWidget(self._toolbar_divider())
-
         for btn in (
             self.update_button,
             self.context_button,
@@ -317,33 +293,12 @@ class _EcheControlMixin:
         ):
             tb.addWidget(btn)
 
-        if self.host is not None:
-            self.backend_label = QLabel("Groq")
-            self.backend_label.setObjectName("echeBackend")
-            self.reasoning_toggle = QCheckBox("Reasoning")
-            self.reasoning_toggle.setObjectName("echeQuickReasoning")
-            self.reasoning_toggle.setToolTip(
-                "Turn Eche's model thinking on or off. Applies on the next reply without restarting Eche."
-            )
-            self.reasoning_toggle.toggled.connect(self._on_hosted_quick_reasoning)
-            self.dm_btn = self._bar_button("DM Eche", "ghost", self._on_hosted_dm)
-            self.dm_btn.setObjectName("echeDm")
-            self.dm_btn.setToolTip("Open a direct message with Eche.")
-            tb.addStretch(1)
-            tb.addWidget(self.backend_label)
-            tb.addWidget(self.reasoning_toggle)
-            tb.addWidget(self.dm_btn)
-            tb.addWidget(self._toolbar_divider())
-            tb.addWidget(self.run_button)
-            tb.addWidget(self.stop_button)
-            tb.addWidget(self.loading)
-        else:
-            tb.addStretch(1)
-            tb.addWidget(self._toolbar_divider())
-            tb.addWidget(self.run_button)
-            tb.addWidget(self.stop_button)
-            tb.addWidget(self.loading)
-            tb.addWidget(self.settings_button)
+        tb.addStretch(1)
+        tb.addWidget(self._toolbar_divider())
+        tb.addWidget(self.run_button)
+        tb.addWidget(self.stop_button)
+        tb.addWidget(self.loading)
+        tb.addWidget(self.settings_button)
 
         outer_layout.addWidget(toolbar)
 
@@ -356,15 +311,6 @@ class _EcheControlMixin:
         main_layout = QVBoxLayout(control_page)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(10)
-
-        if self.host is not None:
-            from gui.hosted import HostedStatusStrip
-
-            self._hosted_status = HostedStatusStrip()
-            self._hosted_status.announce_btn.clicked.connect(self._on_hosted_announce)
-            self._hosted_status.unlock_btn.clicked.connect(self._on_hosted_unlock)
-            self._hosted_status.reset_btn.clicked.connect(self._on_hosted_reset)
-            main_layout.addWidget(self._hosted_status)
 
         # Chat (Discord mirror) | Local | Logs
         splitter_vertical = QSplitter(Qt.Orientation.Vertical)
@@ -382,10 +328,7 @@ class _EcheControlMixin:
         self._soften_splitter(splitter_top)
 
         splitter_vertical.addWidget(splitter_top)
-        if self.host is not None:
-            splitter_vertical.addWidget(self._build_hosted_feed_panel())
-        else:
-            splitter_vertical.addWidget(self._panel("Logs", self.log_output))
+        splitter_vertical.addWidget(self._panel("Logs", self.log_output))
         splitter_vertical.setStretchFactor(0, 3)
         splitter_vertical.setStretchFactor(1, 1)
         splitter_vertical.setSizes([520, 200])
@@ -425,16 +368,7 @@ class _EcheControlMixin:
         footer.addWidget(self.donate_button)
         main_layout.addLayout(footer)
 
-        if self.host is not None:
-            self.view_stack = QStackedWidget()
-            self.view_stack.setObjectName("echeViewStack")
-            self.view_stack.addWidget(control_page)
-            self.settings_window = SettingsWindow(main_window=self, host=self.host)
-            self.settings_form = self.settings_window
-            self.view_stack.addWidget(self.settings_window)
-            outer_layout.addWidget(self.view_stack, stretch=1)
-        else:
-            outer_layout.addWidget(control_page, stretch=1)
+        outer_layout.addWidget(control_page, stretch=1)
 
         try:
             from core.admin_tools import ensure_admin_tools_file
@@ -1478,29 +1412,61 @@ class _EcheControlMixin:
             self.append_log("[INFO] Bot output reader finished.")
             self.set_loading(False)
 
-    def show_view(self, view: str = "control", page: str | None = None) -> None:
-        if self.view_stack is None:
+    def _load_hosted_settings(self, sw: SettingsWindow) -> None:
+        if self.host is None:
             return
-        is_settings = (view == "settings")
-        self.view_stack.setCurrentIndex(1 if is_settings else 0)
-        if hasattr(self, "view_control_btn"):
-            self.view_control_btn.setChecked(not is_settings)
-        if hasattr(self, "settings_button") and self.settings_button.isCheckable():
-            self.settings_button.setChecked(is_settings)
-        if is_settings and page is not None and self.settings_window is not None:
-            self.settings_window.show_page(page)
+        if self._hosted_version_info is not None:
+            info = self._hosted_version_info
+            sw.set_version_info(
+                active=info.get("active", ""),
+                rollback=info.get("rollback", ""),
+                installed=bool(info.get("installed")),
+            )
+        elif callable(getattr(self.host, "refresh_versions", None)):
+            try:
+                info = dict(self.host.refresh_versions() or {})
+                self._hosted_version_info = info
+                sw.set_version_info(
+                    active=info.get("active", ""),
+                    rollback=info.get("rollback", ""),
+                    installed=bool(info.get("installed")),
+                )
+            except Exception:
+                pass
+        if self._hosted_install_status is not None:
+            sw.set_install_status(self._hosted_install_status)
+        reader = getattr(self.host, "read_settings", None)
+        if not callable(reader):
+            return
+
+        def _apply(row):
+            if not isinstance(row, dict) or self.settings_window is not sw:
+                return
+            sw.load_from_host(
+                dict(row.get("values") or {}),
+                dict(row.get("secrets_set") or {}),
+                row.get("runtime"),
+            )
+
+        runner = getattr(self.host, "run_async", None)
+        if callable(runner):
+            runner(reader, _apply)
+        else:
+            try:
+                _apply(reader())
+            except Exception:
+                pass
 
     def on_settings_clicked(self, page=None):
         # A normal click passes False. Only a page name changes the opening tab.
         if not isinstance(page, str):
             page = None
-        if getattr(self, "host", None) is not None and self.view_stack is not None:
-            if page is None and self.view_stack.currentIndex() == 1:
-                self.show_view("control")
-                return
-            self.show_view("settings", page=page)
-            return
-        self.settings_window = SettingsWindow(main_window=self)
+        if getattr(self, "host", None) is not None:
+            if self.settings_window is None:
+                self.settings_window = SettingsWindow(main_window=self, host=self.host)
+            self._load_hosted_settings(self.settings_window)
+        else:
+            self.settings_window = SettingsWindow(main_window=self)
         if page:
             self.settings_window.show_page(page)
         self.settings_window.show()
@@ -1508,9 +1474,6 @@ class _EcheControlMixin:
         self.settings_window.activateWindow()
 
     def on_update_clicked(self):
-        if getattr(self, "host", None) is not None and callable(getattr(self.host, "update_backend", None)):
-            self.host.update_backend()
-            return
         self.on_settings_clicked("updates")
 
     def open_economy_window(self):
@@ -1539,29 +1502,26 @@ class _EcheControlMixin:
             self._present_failure(error_msg, log_fn=None)
 
     def on_cog_manager_clicked(self):
-        if getattr(self, "host", None) is not None and callable(getattr(self.host, "send_command", None)):
-            from gui.hosted import HostedCogsDialog
-
-            if self._hosted_cogs_dialog is None:
-                self._hosted_cogs_dialog = HostedCogsDialog(
-                    self.host.send_command,
-                    self._hosted_known_cogs,
-                    parent=self,
-                )
-            self._hosted_cogs_dialog.show()
-            self._hosted_cogs_dialog.raise_()
-            self._hosted_cogs_dialog.activateWindow()
-            self.host.send_command("LIST_COGS")
-            return
+        host_send = (
+            self.host.send_command
+            if getattr(self, "host", None) is not None
+            and callable(getattr(self.host, "send_command", None))
+            else None
+        )
         if not self.cog_manager_window:
             self.cog_manager_window = CogManagerWindow(
                 bot_process=self.bot_process,
                 main_window=self,
+                send_command=host_send,
             )
+        elif host_send is not None:
+            self.cog_manager_window._send_command = host_send
         else:
             self.cog_manager_window.set_bot_process(self.bot_process)
 
-        if not self.bot_process or self.bot_process.poll() is not None:
+        if host_send is not None:
+            self.cog_manager_window.request_refresh()
+        elif not self.bot_process or self.bot_process.poll() is not None:
             self.append_log(
                 "[INFO] Cog browser opened (bot offline — toggles disabled until Run)."
             )
@@ -1661,181 +1621,20 @@ class _EcheControlMixin:
             print(f"FATAL ERROR: Could not save GUI logs to {LOG_FILE_PATH}: {e}")
 
     # ---- Hosted (Waerhouse) helpers ----------------------------------
-    def _build_hosted_feed_panel(self) -> QFrame:
-        from gui.hosted import FEED_CHIPS
+    def set_hosted_install_status(self, row: dict | None) -> None:
+        self._hosted_install_status = dict(row or {}) if row is not None else None
+        if self.settings_window is not None and hasattr(self.settings_window, "set_install_status"):
+            self.settings_window.set_install_status(self._hosted_install_status)
 
-        frame = QFrame()
-        frame.setObjectName("Panel")
-        layout = QVBoxLayout(frame)
-        layout.setContentsMargins(12, 10, 12, 12)
-        layout.setSpacing(6)
-
-        bar = QHBoxLayout()
-        bar.setContentsMargins(0, 0, 0, 0)
-        bar.setSpacing(6)
-        lbl = QLabel("LOGS / FEED")
-        lbl.setObjectName("PanelTitle")
-        bar.addWidget(lbl)
-        for name in FEED_CHIPS:
-            chip = QPushButton(name)
-            chip.setObjectName("echeChip" + name[:1].upper() + name[1:])
-            chip.setCheckable(True)
-            chip.setChecked(True)
-            chip.toggled.connect(lambda _checked: self._render_hosted_feed())
-            self._feed_chips[name] = chip
-            bar.addWidget(chip)
-        bar.addStretch(1)
-        self.float_btn = QPushButton("Pop out")
-        self.float_btn.setObjectName("echePopOut")
-        self.float_btn.setToolTip("Open the live feed in its own window.")
-        self.float_btn.clicked.connect(self._pop_feed)
-        bar.addWidget(self.float_btn)
-        layout.addLayout(bar)
-
-        self._feed_home = QVBoxLayout()
-        self._feed_home.setContentsMargins(0, 0, 0, 0)
-        self._feed_home.addWidget(self.log_output)
-        layout.addLayout(self._feed_home, 1)
-        return frame
-
-    def _pop_feed(self) -> None:
-        from gui.hosted import FeedPopDialog
-
-        if self._feed_pop is not None:
-            self._feed_pop.raise_()
-            self._feed_pop.activateWindow()
-            return
-        self._feed_home.removeWidget(self.log_output)
-        pop = FeedPopDialog(self._return_feed, parent=self)
-        pop.box.addWidget(self.log_output)
-        self._feed_pop = pop
-        self.float_btn.setText("Docked in window")
-        self.float_btn.setEnabled(False)
-        pop.show()
-
-    def _return_feed(self) -> None:
-        pop = self._feed_pop
-        self._feed_pop = None
-        if pop is not None:
-            pop.box.removeWidget(self.log_output)
-        self._feed_home.addWidget(self.log_output)
-        self.log_output.show()
-        if hasattr(self, "float_btn"):
-            self.float_btn.setText("Pop out")
-            self.float_btn.setEnabled(True)
-
-    def _render_hosted_feed(self) -> None:
-        active = {name for name, chip in self._feed_chips.items() if chip.isChecked()}
-        lines = [entry["text"] for entry in self._feed_entries if entry["chip"] in active]
-        self.log_output.clear()
-        for line in lines[-2000:]:
-            self.log_output.append_line(line)
-
-    def _append_hosted_feed(self, text: str, chip: str = "log") -> None:
-        self._feed_entries.append({"chip": chip, "text": text})
-        if len(self._feed_entries) > 2000:
-            self._feed_entries = self._feed_entries[-2000:]
-        btn = self._feed_chips.get(chip)
-        if btn is None or btn.isChecked():
-            self.log_output.append_line(text)
-
-    def _hosted_known_cogs(self) -> list[str]:
-        root_fn = getattr(self.host, "backend_root", None) if self.host is not None else None
-        root = root_fn() if callable(root_fn) else None
-        if not root:
-            return []
-        folder = os.path.join(str(root), "cogs")
-        if not os.path.isdir(folder):
-            return []
-        found = []
-        for dirpath, _dirnames, filenames in os.walk(folder):
-            for fname in sorted(filenames):
-                if not fname.endswith(".py") or fname == "__init__.py":
-                    continue
-                rel = os.path.relpath(os.path.join(dirpath, fname), folder)
-                mod = "cogs." + os.path.splitext(rel)[0].replace(os.sep, ".")
-                low = mod.lower()
-                if "relay" in low or "launcher" in low:
-                    continue
-                try:
-                    from core.media_scan import module_is_blocked
-                    from core.denied_modules import is_denied_module
-                    if module_is_blocked(mod) or is_denied_module(mod):
-                        continue
-                except Exception:
-                    pass
-                if False:
-                    continue
-                found.append(mod)
-        return sorted(set(found))
-
-    def _on_hosted_dm(self) -> None:
-        if self.host is not None and callable(getattr(self.host, "open_dm", None)):
-            self.host.open_dm()
-
-    def _on_hosted_quick_reasoning(self, checked: bool) -> None:
-        if self.settings_window is not None and hasattr(self.settings_window, "reasoning_box"):
-            box = self.settings_window.reasoning_box
-            if box.isChecked() != checked:
-                box.blockSignals(True)
-                box.setChecked(checked)
-                box.blockSignals(False)
-        if self.host is not None and callable(getattr(self.host, "save_settings", None)):
-            backend = "cloud"
-            if self.settings_window is not None and hasattr(self.settings_window, "provider_combo"):
-                backend = self.settings_window.provider_combo.currentData() or "cloud"
-            key_map = {
-                "cloud": "cloud_reasoning",
-                "ollama": "ollama_reasoning",
-                "openrouter": "openrouter_reasoning",
-                "xai": "xai_reasoning",
-                "meta": "meta_reasoning",
-                "gemini": "cloud_reasoning",
-                "llamacpp": "ollama_reasoning",
-            }
-            key = key_map.get(backend, "cloud_reasoning")
-            try:
-                self.host.save_settings({key: "1" if checked else "0"}, {})
-            except Exception as exc:
-                self._append_hosted_feed(f"[WARN] Could not save reasoning toggle: {exc}", "errors")
-
-    def _on_hosted_announce(self) -> None:
-        if self.host is None or not callable(getattr(self.host, "send_command", None)):
-            return
-        text, ok = QInputDialog.getText(self, "Announce", "Message to announce through Eche:")
-        if ok and text.strip():
-            self.host.send_command("ANNOUNCE " + text.strip())
-
-    def _on_hosted_unlock(self) -> None:
-        if self.host is None or not callable(getattr(self.host, "send_command", None)):
-            return
-        reply = QMessageBox.question(
-            self,
-            "Unlock memory",
-            "Unlock Eche's memory?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            self.host.send_command("UNLOCK_MEMORY")
-
-    def _on_hosted_reset(self) -> None:
-        if self.host is None or not callable(getattr(self.host, "send_command", None)):
-            return
-        text, ok = QInputDialog.getText(
-            self,
-            "Reset memory",
-            "This wipes Eche's conversation memory and cannot be undone.\nType RESET to confirm:",
-        )
-        if ok and text.strip() == "RESET":
-            self.host.send_command("RESET_MEMORY")
-
-    def set_hosted_backend_label(self, text: str) -> None:
-        if hasattr(self, "backend_label"):
-            self.backend_label.setText(str(text or ""))
-
-    def set_hosted_gpu_holder(self, text: str) -> None:
-        if self._hosted_status is not None:
-            self._hosted_status.gpu_holder_label.setText(str(text or "GPU: —"))
+    def set_hosted_version_info(self, info: dict | None) -> None:
+        info = dict(info or {})
+        self._hosted_version_info = info
+        if self.settings_window is not None and hasattr(self.settings_window, "set_version_info"):
+            self.settings_window.set_version_info(
+                active=info.get("active", ""),
+                rollback=info.get("rollback", ""),
+                installed=bool(info.get("installed")),
+            )
 
     def take_event(self, event: dict) -> None:
         """Accept a structured event dict from Waerhouse's EcheProcess stream."""
@@ -1843,52 +1642,26 @@ class _EcheControlMixin:
             return
         kind = str(event.get("event") or "log")
         data = event.get("data")
-        st = self._hosted_status
 
         if kind == "ready" and isinstance(data, dict):
             guilds = data.get("guilds", "—")
             latency = data.get("latency_ms", "—")
-            if st is not None:
-                st.ready_label.setText("Ready: online")
-                st.guilds_label.setText(f"Guilds: {guilds}")
-                st.latency_label.setText(f"Latency: {latency} ms")
-                st.set_card_value("discord", "Online")
-                st.set_card_value("guilds", f"{guilds} guilds")
-                st.set_card_value("latency", f"{latency} ms")
             self.set_status("online")
-            self._append_hosted_feed(f"[READY] {guilds} guilds, {latency} ms", "log")
+            self.append_log(f"[READY] {guilds} guilds, {latency} ms")
             return
 
         if kind == "music" and isinstance(data, dict):
             title = str(data.get("title") or data.get("state") or "—")
-            if st is not None:
-                st.music_label.setText(f"Music: {title}")
-                st.set_card_value("music", title)
-            self._append_hosted_feed(f"[MUSIC] {title}", "log")
+            self.append_log(f"[MUSIC] {title}")
             return
 
-        if kind == "gpu_queue" and isinstance(data, dict):
-            running = data.get("running")
-            run = str(running.get("label") or running.get("model") or "running") if isinstance(running, dict) else (str(running) if running else "idle")
-            waiting = data.get("waiting", 0)
-            loaded = data.get("loaded") or []
-            count = len(loaded) if isinstance(loaded, list) else loaded
-            notice = " ".join(str(data.get("notice") or "").split())
-            summary = f"{run}, waiting {waiting}, loaded {count}" + (f". {notice}" if notice else "")
-            if st is not None:
-                st.gpu_label.setText(f"GPU queue: {summary}")
-            return
-
-        if kind == "unifier" and isinstance(data, dict):
-            msg = str(data.get("text") or data.get("status") or "").strip()
-            if st is not None:
-                st.unifier_label.setText(msg)
+        if kind in ("gpu_queue", "unifier"):
             return
 
         if kind == "cogs" and isinstance(data, dict):
             loaded = list(data.get("loaded") or [])
-            if self._hosted_cogs_dialog is not None:
-                self._hosted_cogs_dialog.render_cogs(loaded)
+            if self.cog_manager_window is not None and hasattr(self.cog_manager_window, "apply_cog_list"):
+                self.cog_manager_window.apply_cog_list(loaded)
             return
 
         if kind == "chat":
@@ -1900,7 +1673,6 @@ class _EcheControlMixin:
                 line = str(data or "")
             if line:
                 self._append_panel(self.chat_output, line)
-                self._append_hosted_feed(line, "chat")
             return
 
         if kind == "tool":
@@ -1910,30 +1682,34 @@ class _EcheControlMixin:
                 line = f"[TOOL] {name}" + (f" — {detail}" if detail else "")
             else:
                 line = f"[TOOL] {data}"
-            self._append_hosted_feed(line, "tool")
+            self.append_log(line)
             return
 
         if kind == "reasoning":
             text = str(data.get("text") or data.get("message") or "") if isinstance(data, dict) else str(data or "")
             if text:
-                self._append_hosted_feed(f"[REASONING] {text}", "reasoning")
+                self.append_log(f"[REASONING] {text}")
             return
 
         if kind in ("error", "errors"):
             text = str(data.get("message") or data.get("text") or "") if isinstance(data, dict) else str(data or "")
             if text:
-                self._append_hosted_feed(f"[ERROR] {text}", "errors")
+                self.append_log(f"[ERROR] {text}")
             self.set_status("error")
             return
 
         text = str(data.get("text") or data.get("message") or "") if isinstance(data, dict) else str(data or "")
         if text:
-            self._append_hosted_feed(text, "log")
+            self.append_log(text)
 
     def closeEvent(self, event):
         if getattr(self, "host", None) is not None:
-            if self._feed_pop is not None:
-                self._feed_pop.close()
+            for win in (self.settings_window, self.cog_manager_window):
+                if win is not None:
+                    try:
+                        win.close()
+                    except Exception:
+                        pass
             event.accept()
             return
         try:

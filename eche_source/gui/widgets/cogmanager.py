@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 
-from gui.theme import APP_NAME
+from gui.theme import APP_NAME, APP_STYLESHEET
 
 try:
     from core.paths import user_dir, bundle_dir, is_frozen as _is_frozen, ensure_user_layout
@@ -295,13 +295,16 @@ class CogDropList(QListWidget):
 
 
 class CogManagerWindow(QMainWindow):
-    def __init__(self, bot_process=None, main_window=None):
+    def __init__(self, bot_process=None, main_window=None, send_command=None):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} — Cog Browser")
         self.resize(560, 680)
         self.setMinimumSize(420, 480)
         self.bot_process = bot_process
         self.main_window = main_window
+        self._send_command = send_command
+        if self._send_command is not None:
+            self.setStyleSheet(APP_STYLESHEET)
         self._loaded: set[str] = set()
         self._rows: dict[str, QCheckBox] = {}
         self._badges: dict[str, QLabel] = {}
@@ -485,7 +488,7 @@ class CogManagerWindow(QMainWindow):
         self.request_refresh()
 
     def _on_toggle(self, display_module, checked):
-        if not self.bot_process or self.bot_process.poll() is not None:
+        if self._send_command is None and (not self.bot_process or self.bot_process.poll() is not None):
             self.status_label.setText("Bot not running — toggle ignored")
             cb = self._rows.get(display_module)
             if cb:
@@ -522,6 +525,14 @@ class CogManagerWindow(QMainWindow):
             badge.setText("ON" if checked else "off")
 
     def _send(self, line):
+        if callable(self._send_command):
+            try:
+                self._send_command(line)
+            except Exception as e:
+                print("Failed to send bridge command:", e)
+                if self.main_window:
+                    self.main_window.append_log(f"[cogs] send failed: {e}")
+            return
         if not self.bot_process or self.bot_process.poll() is not None:
             return
         try:

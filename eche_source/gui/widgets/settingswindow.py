@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
 )
 
-from gui.theme import APP_NAME, APP_VERSION
+from gui.theme import APP_NAME, APP_STYLESHEET, APP_VERSION
 from gui.widgets.providerwindow import ProviderWindow
 from gui.widgets.personalitywindow import PersonalityWindow
 from gui.widgets.loading import LoadingIndicator
@@ -188,6 +188,8 @@ class SettingsWindow(QWidget):
         self.setWindowTitle(f"{APP_NAME} — Settings")
         self.resize(780, 640)
         self.setMinimumSize(640, 480)
+        if self.host is not None:
+            self.setStyleSheet(APP_STYLESHEET)
         self._update_worker = None
         self._save_worker = None
         self._save_spin_token = 0
@@ -1345,6 +1347,10 @@ class SettingsWindow(QWidget):
             self.update_btn = QPushButton("Update")
             self.update_btn.setObjectName("primary")
             self.update_btn.setMinimumHeight(36)
+            self.stop_and_update_btn = QPushButton("Stop and update")
+            self.stop_and_update_btn.setObjectName("primary")
+            self.stop_and_update_btn.setMinimumHeight(36)
+            self.stop_and_update_btn.setVisible(False)
             self.rollback_btn = QPushButton("Roll back")
             self.rollback_btn.setObjectName("ghost")
             self.rollback_btn.setMinimumHeight(36)
@@ -1352,10 +1358,13 @@ class SettingsWindow(QWidget):
                 self.install_btn.clicked.connect(self.host.install_backend)
             if callable(getattr(self.host, "update_backend", None)):
                 self.update_btn.clicked.connect(self.host.update_backend)
+            if callable(getattr(self.host, "stop_and_update_backend", None)):
+                self.stop_and_update_btn.clicked.connect(self.host.stop_and_update_backend)
             if callable(getattr(self.host, "rollback_backend", None)):
                 self.rollback_btn.clicked.connect(self.host.rollback_backend)
             btn_row.addWidget(self.install_btn)
             btn_row.addWidget(self.update_btn)
+            btn_row.addWidget(self.stop_and_update_btn)
             btn_row.addWidget(self.rollback_btn)
             btn_row.addStretch(1)
             body.addLayout(btn_row)
@@ -2806,10 +2815,18 @@ class SettingsWindow(QWidget):
         percent = row.get("percent")
         running = phase == "running"
         self._install_busy = running
-        for name in ("install_btn", "update_btn"):
+        for name in ("install_btn", "update_btn", "stop_and_update_btn"):
             btn = getattr(self, name, None)
             if btn is not None:
                 btn.setEnabled(not running)
+        stop_upd = getattr(self, "stop_and_update_btn", None)
+        if stop_upd is not None:
+            can_stop_upd = (
+                phase == "failed"
+                and "stop eche" in line.lower()
+                and callable(getattr(self.host, "stop_and_update_backend", None))
+            )
+            stop_upd.setVisible(can_stop_upd)
         rollback = getattr(self, "rollback_btn", None)
         if rollback is not None:
             if running:
@@ -2830,7 +2847,12 @@ class SettingsWindow(QWidget):
 
     def set_version_info(self, active: str = "", rollback: str = "", installed: bool = False) -> None:
         if hasattr(self, "version_label"):
-            self.version_label.setText(f"Installed: {active}" if active else "Installed: not installed")
+            if active:
+                self.version_label.setText(f"Installed: {active}")
+            elif installed:
+                self.version_label.setText("Installed")
+            else:
+                self.version_label.setText("Installed: not installed")
         if hasattr(self, "rollback_label"):
             self.rollback_label.setText(f"Previous version: {rollback}" if rollback else "")
         if hasattr(self, "install_btn"):
