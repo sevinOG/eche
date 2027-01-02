@@ -1908,6 +1908,11 @@ class Music(commands.Cog):
     # ---------------------------------------------------------
     @commands.command()
     async def play(self, ctx, *, query=None):
+        from core.vc_gate import vc_refusal
+
+        refusal = vc_refusal(ctx)
+        if refusal:
+            return await ctx.send(refusal)
         if yt_dlp is None:
             return await ctx.send(
                 "Music needs `yt-dlp` in this portable build. "
@@ -2004,6 +2009,11 @@ class Music(commands.Cog):
 
     @commands.command()
     async def skip(self, ctx):
+        from core.vc_gate import vc_refusal
+
+        refusal = vc_refusal(ctx)
+        if refusal:
+            return await ctx.send(refusal)
         vc = self.vc
         paused = bool(vc and getattr(vc, "is_paused", lambda: False)())
         playing = bool(vc and getattr(vc, "is_playing", lambda: False)())
@@ -2029,6 +2039,11 @@ class Music(commands.Cog):
 
     @commands.command()
     async def stop(self, ctx):
+        from core.vc_gate import vc_refusal
+
+        refusal = vc_refusal(ctx)
+        if refusal:
+            return await ctx.send(refusal)
         async with self._queue_lock:
             await self._load_queue_once()
             self.queue.clear()
