@@ -19,6 +19,7 @@ import math
 import os
 import struct
 import subprocess
+import sys
 import threading
 import time
 import wave
@@ -31,8 +32,61 @@ _np_checked = False
 _np_lock = threading.Lock()
 _warmup_lock = threading.Lock()
 _warmup_thread: threading.Thread | None = None
+_warmup_started = False
+_subprocess_prewarm_done = threading.Event()
 _warmup_done = threading.Event()
 _WARMUP_MODULES = ("numpy", "onnxruntime", "kokoro_onnx")
+_SUBPROCESS_PREWARM_MODULES = ("numpy", "onnxruntime", "kokoro_onnx", "ctranslate2", "faster_whisper")
+_SUBPROCESS_PREWARM_TIMEOUT_S = 600.0
+_SUBPROCESS_PREWARM_CODE = (
+    "import importlib, time\n"
+    "out = []\n"
+    f"for name in {_SUBPROCESS_PREWARM_MODULES!r}:\n"
+    "    t0 = time.monotonic()\n"
+    "    try:\n"
+    "        importlib.import_module(name)\n"
+    "        out.append(f'{name}:{time.monotonic() - t0:.2f}s')\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "print(', '.join(out))\n"
+)
+
+
+def _hidden_subprocess_kwargs() -> dict:
+    """Suppress console window popup on Windows when spawning helper processes."""
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        return {"creationflags": flags}
+    return {}
+
+
+def _prewarm_in_subprocess(timeout: float = _SUBPROCESS_PREWARM_TIMEOUT_S) -> bool:
+    """Import heavy native voice modules in a child process so LoadLibrary/AV scans do not hold our GIL."""
+    if (os.environ.get("ECHE_SKIP_SUBPROCESS_PREWARM") or "").strip() == "1":
+        return True
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _SUBPROCESS_PREWARM_CODE],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            **_hidden_subprocess_kwargs(),
+        )
+        elapsed = time.monotonic() - t0
+        detail = (proc.stdout or "").strip() or "none"
+        _log_warmup(
+            f"[voice] subprocess pre-warm exited {proc.returncode} in {elapsed:.2f}s (loaded: {detail})"
+        )
+        return proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        elapsed = time.monotonic() - t0
+        _log_warmup(f"[voice] subprocess pre-warm timed out after {elapsed:.2f}s")
+        return False
+    except Exception as exc:
+        elapsed = time.monotonic() - t0
+        _log_warmup(f"[voice] subprocess pre-warm failed after {elapsed:.2f}s: {exc}")
+        return False
 
 
 def _get_np():
@@ -40,6 +94,10 @@ def _get_np():
     global _np, _np_checked
     if _np is not None or _np_checked:
         return _np
+    # If startup warm-up is running its out-of-process pre-warm, wait for it so a voice
+    # turn does not race it and trigger a GIL-holding cold DLL load in-process.
+    if _warmup_started and not _subprocess_prewarm_done.is_set():
+        _subprocess_prewarm_done.wait(timeout=LOAD_WAIT_S)
     with _np_lock:
         if _np is not None or _np_checked:
             return _np
@@ -66,6 +124,10 @@ def _run_startup_warmup() -> None:
     _log_warmup("[voice] startup warm-up started")
     loaded: list[str] = []
     try:
+        try:
+            _prewarm_in_subprocess()
+        finally:
+            _subprocess_prewarm_done.set()
         t_np = time.monotonic()
         if _get_np() is not None:
             loaded.append(f"numpy:{time.monotonic() - t_np:.2f}s")
@@ -77,6 +139,7 @@ def _run_startup_warmup() -> None:
             except Exception:
                 pass
     finally:
+        _subprocess_prewarm_done.set()
         _warmup_done.set()
         total = time.monotonic() - t0
         summary = ", ".join(loaded) if loaded else "none"
@@ -84,12 +147,13 @@ def _run_startup_warmup() -> None:
 
 
 def start_startup_warmup() -> threading.Thread | None:
-    """Warm up voice native deps (numpy/onnxruntime/kokoro) in a daemon thread at boot.
+    """Warm up voice native deps in a child process first, then in-process on a daemon thread.
 
-    Keeps Discord setup_hook non-blocking while ensuring voice turns do not pay
-    a cold-import penalty later. Single-flight: repeated calls return the same thread.
+    Running LoadLibrary in a child process releases our GIL while Windows Defender scans
+    fresh venv DLLs, so Discord setup_hook and gateway connect never stall. Single-flight:
+    repeated calls return the same thread.
     """
-    global _warmup_thread
+    global _warmup_thread, _warmup_started
     if _warmup_done.is_set():
         return _warmup_thread
     with _warmup_lock:
@@ -97,6 +161,7 @@ def start_startup_warmup() -> threading.Thread | None:
             return _warmup_thread
         if _warmup_thread is not None and _warmup_thread.is_alive():
             return _warmup_thread
+        _warmup_started = True
         t = threading.Thread(
             target=_run_startup_warmup,
             name="voice-startup-warmup",
