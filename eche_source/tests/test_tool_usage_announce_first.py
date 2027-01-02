@@ -450,7 +450,8 @@ def test_play_command_announces_before_lookup():
     channel = Recorder(channel_id=96)
     ctx = SimpleNamespace(
         channel=channel,
-        author=SimpleNamespace(id=4),
+        # ?play needs the author in a voice channel (2027-01-01).
+        author=SimpleNamespace(id=4, voice=SimpleNamespace(channel=SimpleNamespace(id=77, name="General"))),
         guild=SimpleNamespace(id=5),
         send=mock.AsyncMock(),
     )

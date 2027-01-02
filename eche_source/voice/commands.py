@@ -96,6 +96,12 @@ class VoiceChat(commands.Cog):
     @voice_group.command(name="on")
     @is_owner_or_guild_admin()
     async def voice_on(self, ctx: commands.Context) -> None:
+        from core.vc_gate import vc_refusal
+
+        refusal = vc_refusal(ctx)
+        if refusal:
+            await ctx.send(refusal)
+            return
         """Join the caller's voice channel and enable voice chat for this server."""
         if ctx.guild is None:
             await ctx.send("Voice chat only works in a server.")
@@ -121,6 +127,12 @@ class VoiceChat(commands.Cog):
     @voice_group.command(name="off")
     @is_owner_or_guild_admin()
     async def voice_off(self, ctx: commands.Context) -> None:
+        from core.vc_gate import vc_refusal
+
+        refusal = vc_refusal(ctx)
+        if refusal:
+            await ctx.send(refusal)
+            return
         """Leave voice chat and unload lazy voice models if no server is active."""
         if ctx.guild is None:
             await ctx.send("Voice chat only works in a server.")
