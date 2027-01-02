@@ -488,6 +488,11 @@ def _writer_main() -> None:
                 _alert_write_failure(failed, safety=safety)
 
 
+def start_writer() -> None:
+    """Start the audit writer thread now (at boot, before the loop runs)."""
+    _ensure_writer()
+
+
 def _ensure_writer() -> None:
     global _writer_thread
     with _writer_lock:

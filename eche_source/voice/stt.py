@@ -171,6 +171,13 @@ def _run_startup_warmup() -> None:
     t0 = time.monotonic()
     _log_warmup("[voice] startup warm-up started")
     loaded: list[str] = []
+    if "numpy" in sys.modules:
+        # Loaded on the main thread before bot.run() (core/native_preload). Nothing
+        # to import here, so no native DLL load races a thread start on the loop.
+        _subprocess_prewarm_done.set()
+        _warmup_done.set()
+        _log_warmup("[voice] startup warm-up skipped: native modules already loaded")
+        return
     try:
         try:
             _prewarm_in_subprocess()

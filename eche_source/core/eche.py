@@ -151,6 +151,16 @@ def main() -> None:
     enable()
     log("Starting Eche process...", channel="bot")
 
+    # Before the loop and Eche's threads: start lazy threads, then load native
+    # voice libraries on this thread (core/native_preload).
+    try:
+        from core import native_preload
+
+        native_preload.start_boot_threads()
+        native_preload.preload_native_modules()
+    except Exception as exc:
+        print(f">>> native preload skipped: {type(exc).__name__}", flush=True)
+
     bot = Eche()
     try:
         bot.run(token)
