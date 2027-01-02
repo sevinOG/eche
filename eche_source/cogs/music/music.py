@@ -2004,8 +2004,7 @@ class Music(commands.Cog):
             await self.play_next(ctx)
         elif label:
             await ctx.send(f"Added: **{label}**")
-        else:
-            await ctx.send("Added to the queue. I'll show the title when it plays.")
+        # No resolved label: say nothing extra. The queue thread already lists it.
 
     @commands.command()
     async def skip(self, ctx):
