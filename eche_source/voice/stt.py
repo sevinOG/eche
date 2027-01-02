@@ -37,7 +37,7 @@ _subprocess_prewarm_done = threading.Event()
 _warmup_done = threading.Event()
 _WARMUP_MODULES = ("numpy", "onnxruntime", "kokoro_onnx")
 _SUBPROCESS_PREWARM_MODULES = ("numpy", "onnxruntime", "kokoro_onnx", "ctranslate2", "faster_whisper")
-_SUBPROCESS_PREWARM_TIMEOUT_S = 600.0
+_SUBPROCESS_PREWARM_TIMEOUT_S = 180.0
 _SUBPROCESS_PREWARM_CODE = (
     "import importlib, time\n"
     "out = []\n"
@@ -60,17 +60,44 @@ def _hidden_subprocess_kwargs() -> dict:
     return {}
 
 
+def _prewarm_command_and_env() -> tuple[list[str], dict | None]:
+    """Child command and environment for the pre-warm.
+
+    On Windows a venv Scripts python.exe is a redirector that starts the base
+    interpreter as a second process. Launch the base interpreter directly and
+    point it at this venv with __PYVENV_LAUNCHER__ (what multiprocessing does),
+    so there is one child, it sees the venv's packages, and a timeout kills it.
+    """
+    exe = sys.executable
+    env = None
+    base = getattr(sys, "_base_executable", None)
+    if (
+        os.name == "nt"
+        and base
+        and sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+        and not getattr(sys, "frozen", False)
+        and os.path.normcase(os.path.abspath(base)) != os.path.normcase(os.path.abspath(exe))
+    ):
+        exe = base
+        env = dict(os.environ)
+        env["__PYVENV_LAUNCHER__"] = sys.executable
+    return [exe, "-c", _SUBPROCESS_PREWARM_CODE], env
+
+
 def _prewarm_in_subprocess(timeout: float = _SUBPROCESS_PREWARM_TIMEOUT_S) -> bool:
     """Import heavy native voice modules in a child process so LoadLibrary/AV scans do not hold our GIL."""
     if (os.environ.get("ECHE_SKIP_SUBPROCESS_PREWARM") or "").strip() == "1":
         return True
     t0 = time.monotonic()
     try:
+        cmd, env = _prewarm_command_and_env()
         proc = subprocess.run(
-            [sys.executable, "-c", _SUBPROCESS_PREWARM_CODE],
+            cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=env,
             **_hidden_subprocess_kwargs(),
         )
         elapsed = time.monotonic() - t0
@@ -98,6 +125,27 @@ def _get_np():
     # turn does not race it and trigger a GIL-holding cold DLL load in-process.
     if _warmup_started and not _subprocess_prewarm_done.is_set():
         _subprocess_prewarm_done.wait(timeout=LOAD_WAIT_S)
+    # A cold numpy DLL load on the event loop thread can stall the loop (and hold
+    # the Windows loader lock). If we are on the loop and the pool exists, load it
+    # on a pre-started worker instead.
+    pool = None
+    try:
+        from core import worker_pool
+
+        if worker_pool.on_event_loop_thread():
+            pool = worker_pool.get_pool()
+    except Exception:
+        pool = None
+    if pool is not None:
+        try:
+            return pool.submit(_import_np_locked).result()
+        except RuntimeError:
+            pass
+    return _import_np_locked()
+
+
+def _import_np_locked():
+    global _np, _np_checked
     with _np_lock:
         if _np is not None or _np_checked:
             return _np
@@ -146,7 +194,52 @@ def _run_startup_warmup() -> None:
         _log_warmup(f"[voice] startup warm-up finished in {total:.2f}s (loaded: {summary})")
 
 
-def start_startup_warmup() -> threading.Thread | None:
+class _PoolWarmupHandle:
+    """Looks like the warm-up thread to callers (join / is_alive), but runs on a pool worker."""
+
+    name = "voice-startup-warmup"
+
+    def __init__(self, future: "concurrent.futures.Future") -> None:
+        self._future = future
+
+    def join(self, timeout: float | None = None) -> None:
+        try:
+            self._future.result(timeout=timeout)
+        except Exception:
+            pass
+
+    def is_alive(self) -> bool:
+        return not self._future.done()
+
+
+def _start_warmup_runner():
+    """Run the warm-up on a pre-started pool worker when the pool exists.
+
+    Starting a new thread here runs on the event loop (voice cog setup), and the
+    warm-up is exactly the code that loads native DLLs. Without a pool (tests,
+    standalone tools) fall back to a dedicated thread.
+    """
+    try:
+        from core import worker_pool
+
+        pool = worker_pool.get_pool()
+    except Exception:
+        pool = None
+    if pool is not None:
+        try:
+            return _PoolWarmupHandle(pool.submit(_run_startup_warmup))
+        except RuntimeError:
+            pass
+    t = threading.Thread(
+        target=_run_startup_warmup,
+        name="voice-startup-warmup",
+        daemon=True,
+    )
+    t.start()
+    return t
+
+
+def start_startup_warmup():
     """Warm up voice native deps in a child process first, then in-process on a daemon thread.
 
     Running LoadLibrary in a child process releases our GIL while Windows Defender scans
@@ -162,13 +255,8 @@ def start_startup_warmup() -> threading.Thread | None:
         if _warmup_thread is not None and _warmup_thread.is_alive():
             return _warmup_thread
         _warmup_started = True
-        t = threading.Thread(
-            target=_run_startup_warmup,
-            name="voice-startup-warmup",
-            daemon=True,
-        )
+        t = _start_warmup_runner()
         _warmup_thread = t
-        t.start()
         return t
 
 WHISPER_RATE = 16000

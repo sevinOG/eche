@@ -544,6 +544,20 @@ class Eche(commands.Bot):
         except Exception as e:
             print(f">>> loop watchdog skipped: {type(e).__name__}")
         try:
+            # Start every worker thread now and route asyncio.to_thread / the default
+            # executor through them, so the loop never starts a thread later
+            # (core/worker_pool).
+            import asyncio
+
+            from core import worker_pool
+
+            pool = worker_pool.install(asyncio.get_running_loop())
+            worker_pool.prestart_known_executors()
+            worker_pool.install_ffmpeg_cleanup_offload()
+            print(f">>> worker pool: {pool.alive_workers()} threads started")
+        except Exception as e:
+            print(f">>> worker pool skipped: {type(e).__name__}")
+        try:
             self.tree.error(self.on_app_command_error)
         except Exception as e:
             print(f">>> app command error hook skipped: {e}")

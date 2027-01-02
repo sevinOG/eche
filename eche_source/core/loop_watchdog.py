@@ -44,6 +44,21 @@ def dump_path() -> str:
     return os.path.join(folder, DUMP_NAME)
 
 
+def _dump_current_frames(handle) -> None:
+    import sys
+    import traceback
+
+    names = {t.ident: t.name for t in threading.enumerate()}
+    frames = sys._current_frames()
+    handle.write("--- sys._current_frames() ---\n")
+    for ident, frame in frames.items():
+        handle.write(f"Thread 0x{ident:016x} [{names.get(ident, '?')}] (most recent call last):\n")
+        stack = traceback.extract_stack(frame)
+        for fs in reversed(stack[-60:]):
+            handle.write(f'  File "{fs.filename}", line {fs.lineno} in {fs.name}\n')
+        handle.write("\n")
+
+
 class Watchdog:
     def __init__(self, loop, *, stall_s: float = STALL_S, check_s: float = CHECK_S,
                  max_dumps: int = MAX_DUMPS, path_fn=dump_path, log=_say):
@@ -92,6 +107,13 @@ class Watchdog:
                 handle.write(f"\n=== loop stalled {lag:.1f}s at {time.strftime('%Y-%m-%d %H:%M:%S %z')} ===\n")
                 handle.flush()
                 faulthandler.dump_traceback(file=handle, all_threads=True)
+                # Live 2027-01-02: faulthandler stopped at "<freed thread state>" and wrote
+                # no stacks. sys._current_frames() gives the Python stacks anyway
+                # (it needs the GIL, which this thread holds while running here).
+                try:
+                    _dump_current_frames(handle)
+                except Exception as exc:
+                    handle.write(f"sys._current_frames dump failed: {type(exc).__name__}\n")
                 # faulthandler shows ids only; names say which is which (eche-whisper-load, ...).
                 for thread in threading.enumerate():
                     handle.write(f"thread 0x{(thread.ident or 0):016x} = {thread.name}\n")
