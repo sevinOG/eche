@@ -41,6 +41,9 @@ from core.tools import (
     ToolContext,
     calls_from_model_text,
     execute,
+    looks_like_tool_call_blob,
+    strip_typed_tool_calls,
+    registered_names,
     format_tool_messages,
     specs_for,
     visible_names,
@@ -339,6 +342,7 @@ EMPTY_REASONING_LEAK = "reasoning-leak"
 EMPTY_RULES_QUOTE = "rules-quote"
 EMPTY_DECLINED_TOOLCALL = "declined-retry-toolcall"
 EMPTY_DECLINED_EMPTY = "declined-retry-empty"
+EMPTY_TOOL_CALL_BLOB = "tool-call-blob"
 
 # Specific replies instead of the catch-all above (owner 2026-12-24: the catch-all
 # was "just an incorrect error"). Safety withholdings (rules quote, reasoning
@@ -1389,6 +1393,10 @@ class OnMessage(commands.Cog):
                 reply = AUTO_WATCH_FAILED_REPLY
             if not reply.strip() and not quota_reply:
                 reply = AUTO_WATCH_FAILED_REPLY
+        if not ran_tools and not quota_reply and reply.strip() and calls_from_model_text(reply, names):
+            # A typed tool call that was recovered above is not a chat reply.
+            # Drop it now so a declined tool still gets its chat retry below.
+            reply = strip_typed_tool_calls(reply, names)
         if not ran_tools and not quota_reply and placeholder_reply(reply):
             # No words to post. Empty, so a declined tool gets its chat retry
             # and anything else gets the logged fallback instead of "...".
@@ -1497,6 +1505,12 @@ class OnMessage(commands.Cog):
             except Exception as e:
                 dprint(f"[on_message] tool-error final no-tools reply failed: {type(e).__name__}")
 
+        if not ran_tools and not quota_reply and reply.strip() and calls_from_model_text(reply, names):
+            # The model typed a tool call as text (live 2027-01-01 21:35 ET,
+            # OpenRouter: '{"name": "asset", "arguments": {...}}' was posted).
+            # The call was recovered and run above; its JSON must never be the
+            # reply, whichever retry produced it. Prose around it stays.
+            reply = strip_typed_tool_calls(reply, names)
         if not ran_tools and reply.strip() and not quota_reply:
             # No typed "[Watched ...]" records, no "watching it now" when
             # nothing ran, no "I don't have eyes" while watching is on.
@@ -1524,12 +1538,17 @@ class OnMessage(commands.Cog):
             reply = ""
             empty_reason = EMPTY_REASONING_LEAK
 
+        if not ran_tools and reply.strip() and looks_like_tool_call_blob(reply)                 and calls_from_model_text(reply, registered_names()):
+            # Last guard: a reply that is only a known tool's call JSON is
+            # never posted. The logged fallback goes out instead.
+            dprint("[on_message] dropped a reply that was only a tool-call JSON blob")
+            reply = ""
+            empty_reason = empty_reason or EMPTY_TOOL_CALL_BLOB
         if ran_tools:
             if getattr(self.bot, "next_reply_override", False):
                 self.bot.next_reply_override = False
                 self.bot.override_waiting_for = None
         elif reply.strip():
-            # Mirror reply into GUI panels
             try:
                 from core.gui_bridge import chat as gui_chat, log as gui_log
                 gui_chat(f"Bot: {reply}")
