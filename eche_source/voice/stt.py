@@ -26,10 +26,85 @@ from dataclasses import dataclass
 
 from voice.capabilities import VoiceCaps
 
-try:
-    import numpy as _np
-except Exception:  # optional until faster-whisper is installed
-    _np = None
+_np = None
+_np_checked = False
+_np_lock = threading.Lock()
+_warmup_lock = threading.Lock()
+_warmup_thread: threading.Thread | None = None
+_warmup_done = threading.Event()
+_WARMUP_MODULES = ("numpy", "onnxruntime", "kokoro_onnx")
+
+
+def _get_np():
+    """Return numpy, sharing the single-flight import with startup warm-up."""
+    global _np, _np_checked
+    if _np is not None or _np_checked:
+        return _np
+    with _np_lock:
+        if _np is not None or _np_checked:
+            return _np
+        try:
+            import numpy as _mod
+            _np = _mod
+        except Exception:  # optional until faster-whisper is installed
+            _np = None
+        finally:
+            _np_checked = True
+    return _np
+
+
+def _log_warmup(message: str) -> None:
+    try:
+        from core.debuglog import dprint
+        dprint(message)
+    except Exception:
+        pass
+
+
+def _run_startup_warmup() -> None:
+    t0 = time.monotonic()
+    _log_warmup("[voice] startup warm-up started")
+    loaded: list[str] = []
+    try:
+        t_np = time.monotonic()
+        if _get_np() is not None:
+            loaded.append(f"numpy:{time.monotonic() - t_np:.2f}s")
+        for mod_name in _WARMUP_MODULES[1:]:
+            tm = time.monotonic()
+            try:
+                __import__(mod_name)
+                loaded.append(f"{mod_name}:{time.monotonic() - tm:.2f}s")
+            except Exception:
+                pass
+    finally:
+        _warmup_done.set()
+        total = time.monotonic() - t0
+        summary = ", ".join(loaded) if loaded else "none"
+        _log_warmup(f"[voice] startup warm-up finished in {total:.2f}s (loaded: {summary})")
+
+
+def start_startup_warmup() -> threading.Thread | None:
+    """Warm up voice native deps (numpy/onnxruntime/kokoro) in a daemon thread at boot.
+
+    Keeps Discord setup_hook non-blocking while ensuring voice turns do not pay
+    a cold-import penalty later. Single-flight: repeated calls return the same thread.
+    """
+    global _warmup_thread
+    if _warmup_done.is_set():
+        return _warmup_thread
+    with _warmup_lock:
+        if _warmup_done.is_set():
+            return _warmup_thread
+        if _warmup_thread is not None and _warmup_thread.is_alive():
+            return _warmup_thread
+        t = threading.Thread(
+            target=_run_startup_warmup,
+            name="voice-startup-warmup",
+            daemon=True,
+        )
+        _warmup_thread = t
+        t.start()
+        return t
 
 WHISPER_RATE = 16000
 MIN_SECONDS = 0.12
@@ -430,8 +505,9 @@ def _build_model(name: str, device: str, compute: str):
     if device == "cuda":
         # Loading can succeed while the CUDA runtime DLLs are missing; the failure
         # then shows up on the first inference. Probe with a short silent clip.
-        if _np is not None:
-            list(model.transcribe(_np.zeros(WHISPER_RATE // 2, dtype=_np.float32), beam_size=1, language="en")[0])
+        np_mod = _get_np()
+        if np_mod is not None:
+            list(model.transcribe(np_mod.zeros(WHISPER_RATE // 2, dtype=np_mod.float32), beam_size=1, language="en")[0])
     return model
 
 
@@ -543,8 +619,9 @@ def _transcribe_samples(model, samples: list[float], language: str | None = None
     if not samples:
         return _empty()
     audio = samples
-    if _np is not None:
-        audio = _np.asarray(samples, dtype=_np.float32)
+    np_mod = _get_np()
+    if np_mod is not None:
+        audio = np_mod.asarray(samples, dtype=np_mod.float32)
     segments, info = model.transcribe(
         audio,
         beam_size=1,

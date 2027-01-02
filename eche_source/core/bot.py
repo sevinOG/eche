@@ -76,7 +76,11 @@ if FFMPEG_PATH:
 # NORMAL IMPORTS
 # ---------------------------------------------------------
 from discord.ext import commands
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*_args, **_kwargs):
+        return False
 
 # ⭐ NEW IMPORT — entertainer background loop
 from cogs.hire.entertainers.entertainer_manager import entertainer_background_loop

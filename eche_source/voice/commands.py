@@ -287,3 +287,8 @@ class VoiceChat(commands.Cog):
 
 async def setup(bot) -> None:
     await bot.add_cog(VoiceChat(bot))
+    try:
+        from voice import stt
+        stt.start_startup_warmup()
+    except Exception:
+        pass
