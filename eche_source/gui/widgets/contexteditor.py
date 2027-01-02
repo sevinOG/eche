@@ -104,9 +104,11 @@ class ContextEditorWorker(QThread):
 
     def _run_discord(self):
         import discord
-        from dotenv import load_dotenv
-
-        load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
+        try:
+            from dotenv import load_dotenv
+            load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
+        except ImportError:
+            pass
         settings = load_settings()
         token = (settings.get("discord_token") or "").strip() or os.getenv("DISCORD_TOKEN")
         home_raw = settings.get("home_server_id") or os.getenv("HOME_SERVER_ID")

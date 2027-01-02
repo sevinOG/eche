@@ -15,7 +15,11 @@ import contextvars
 from dataclasses import dataclass, field
 import requests
 import aiohttp
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*_args, **_kwargs):
+        return False
 
 from core.personality import get_personality_prompt
 from core.prompt_text import system_text, tool_catalog
@@ -736,9 +740,15 @@ def current_error_code() -> str:
 
 def _public_error(msg: str, limit: int = 180) -> str:
     """Short error string safe to show in Discord / Local chat."""
-    one = " ".join(str(msg or "").split())
-    if len(one) > limit and not one.startswith((_IDLE_UNLOAD_PREFIX, _MODEL_TOO_BIG_PREFIX)):
+    one = " ".join(_redact_secrets(str(msg or "")).split())
+    if not one:
         one = "the provider returned an error"
+    elif len(one) > limit and not one.startswith((_IDLE_UNLOAD_PREFIX, _MODEL_TOO_BIG_PREFIX)):
+        head = one.split(" Body:", 1)[0].strip()
+        if head and len(head) <= limit:
+            one = head
+        else:
+            one = one[: max(1, limit - 3)].rstrip() + "..."
     return f"Sorry, I hit a backend error: {one[:400]}"
 
 
@@ -1700,7 +1710,7 @@ def _wants_system_first(url: str, payload: dict) -> bool:
 def _after_http_error(payload: dict, visible: int, stage: int, error: str) -> int | None:
     """Next attempt stage, or None when this error should be returned."""
     if (
-        _provider_backend() == "ollama"
+        _provider_backend() in ("ollama", "gemini")
         and not payload.get("_system_first")
         and _system_first_required(error)
     ):
@@ -1803,6 +1813,25 @@ def _request_body(payload: dict) -> dict:
     elif backend in ("xai", "gemini", "llamacpp"):
         body.pop("reasoning_effort", None)
         body.pop("reasoning", None)
+    if backend == "gemini" and isinstance(body.get("tools"), list):
+        cleaned_tools = []
+        for spec in body["tools"]:
+            if not isinstance(spec, dict):
+                cleaned_tools.append(spec)
+                continue
+            fn = spec.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("parameters"), dict):
+                params = fn["parameters"]
+                if (
+                    params.get("type") == "object"
+                    and not params.get("properties")
+                    and not params.get("required")
+                ):
+                    fn_copy = {k: v for k, v in fn.items() if k != "parameters"}
+                    cleaned_tools.append({**spec, "function": fn_copy})
+                    continue
+            cleaned_tools.append(spec)
+        body["tools"] = cleaned_tools
     return body
 
 
@@ -2032,6 +2061,16 @@ def _completion_facts(response=None, data=None, request: dict | None = None) -> 
                 facts["completion_tokens"] = int(used)
         except Exception:
             pass
+    if response is not None:
+        raw_code = getattr(response, "status_code", None)
+        if raw_code is None:
+            raw_code = getattr(response, "status", None)
+        try:
+            code_int = int(raw_code)
+            if code_int != 200:
+                facts["status_code"] = code_int
+        except (TypeError, ValueError):
+            pass
     if isinstance(request, dict):
         cap = request.get("max_tokens") or request.get("max_completion_tokens")
         if cap is not None:
@@ -2042,6 +2081,29 @@ def _completion_facts(response=None, data=None, request: dict | None = None) -> 
         if "model" not in facts and request.get("model"):
             facts["model"] = str(request.get("model"))[:120]
     return facts
+
+
+def _log_provider_error(err: str, *, status: int | None = None, model: str = "") -> None:
+    """Log one concise, redacted line when a provider request fails."""
+    clean = " ".join(_redact_secrets(str(err or "")).split())[:320]
+    if not clean:
+        return
+    prefix = f"[client] {_provider_label()} error"
+    if status is not None:
+        prefix += f" (HTTP {status})"
+    if model:
+        prefix += f" model={model}"
+    line = f"{prefix}: {clean}"
+    try:
+        from core.debuglog import dprint
+        dprint(line)
+    except Exception:
+        pass
+    try:
+        from core.gui_bridge import log as gui_log
+        gui_log(line, channel="errors")
+    except Exception:
+        pass
 
 
 def _audit_http(response=None, payload=None, *, outcome: str = "", request: dict | None = None) -> None:
@@ -2066,8 +2128,10 @@ def _sync_post(url: str, payload: dict, headers: dict, timeout: int = 45) -> dic
                 send_url, json=body, headers=headers, timeout=timeout
             )
         except Exception as e:
-            _audit_http(outcome="error")
-            return {"error": _format_transport_error(e, send_url)}
+            err = _format_transport_error(e, send_url)
+            _audit_http(outcome="error", request=payload)
+            _log_provider_error(err, model=str(payload.get("model") or ""))
+            return {"error": err}
 
         if response.status_code != 200:
             if (
@@ -2087,6 +2151,7 @@ def _sync_post(url: str, payload: dict, headers: dict, timeout: int = 45) -> dic
             nxt = _after_http_error(payload, visible, stage, err)
             if nxt is None:
                 _audit_http(response, outcome="error", request=payload)
+                _log_provider_error(err, status=response.status_code, model=str(payload.get("model") or ""))
                 return {"error": err}
             stage = nxt
             continue
@@ -2209,6 +2274,7 @@ async def _async_post(url: str, payload: dict, headers: dict, timeout: int = 45)
                         nxt = _after_http_error(payload, visible, stage, err)
                         if nxt is None:
                             _audit_http(http_resp, outcome="error", request=payload)
+                            _log_provider_error(err, status=resp.status, model=str(payload.get("model") or ""))
                             return {"error": err}
                         stage = nxt
                         continue
@@ -2222,8 +2288,10 @@ async def _async_post(url: str, payload: dict, headers: dict, timeout: int = 45)
                             )
                         }
         except Exception as e:
-            _audit_http(outcome="error")
-            return {"error": _format_transport_error(e, send_url)}
+            err = _format_transport_error(e, send_url)
+            _audit_http(outcome="error", request=payload)
+            _log_provider_error(err, model=str(payload.get("model") or ""))
+            return {"error": err}
         data = _openai_from_native(data)
         if payload.get("_reasoning") != "off":
             _keep_reasoning(data, payload.get("model", ""))
