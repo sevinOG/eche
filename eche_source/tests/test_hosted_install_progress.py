@@ -1,4 +1,4 @@
-"""Managed backend card shows host install progress (hosted mode)."""
+"""Managed backend card shows host install progress and version info (hosted mode)."""
 
 from __future__ import annotations
 
@@ -14,9 +14,16 @@ def test_managed_backend_card_progress():
     from gui.hosted import HostAdapter
     from gui.widgets.settingswindow import SettingsWindow
 
-    host = HostAdapter(install_backend=lambda: None, update_backend=lambda: None, rollback_backend=lambda: None)
+    calls = []
+    host = HostAdapter(
+        install_backend=lambda: None,
+        update_backend=lambda: None,
+        stop_and_update_backend=lambda: calls.append("stop_and_update"),
+        rollback_backend=lambda: None,
+    )
     win = SettingsWindow(host=host)
     assert win.install_progress.isHidden()
+    assert win.stop_and_update_btn.isHidden()
     win.set_install_status({"phase": "running", "line": "Downloading… 40%", "percent": 40})
     assert not win.install_progress.isHidden()
     assert win.install_progress.value() == 40
@@ -27,10 +34,20 @@ def test_managed_backend_card_progress():
     win.set_install_status({"phase": "failed", "error": "Stop Eche before updating."})
     assert win.update_btn.isEnabled()
     assert win.install_status.text() == "Stop Eche before updating."
-    win.set_version_info(active="81bff26f78e8", rollback="", installed=True)
+    assert not win.stop_and_update_btn.isHidden()
+    win.stop_and_update_btn.click()
+    assert calls == ["stop_and_update"]
+    win.set_version_info(active="81bff26f78e8", rollback="c5764b66e82e", installed=True)
+    assert win.version_label.text() == "Installed: 81bff26f78e8"
+    assert win.rollback_label.text() == "Previous version: c5764b66e82e"
     win.set_install_status({"phase": "running", "line": "Swapping in…"})
+    assert win.stop_and_update_btn.isHidden()
     win.set_version_info(active="81bff26f78e8", rollback="", installed=True)
     assert not win.rollback_btn.isEnabled()
+    win.set_version_info(active="", rollback="", installed=True)
+    assert win.version_label.text() == "Installed"
+    win.set_version_info(active="", rollback="", installed=False)
+    assert win.version_label.text() == "Installed: not installed"
     win.set_install_status({"phase": "finished", "line": "Eche is already up to date (81bff26).", "outcome": "current"})
     assert win.update_btn.isEnabled()
     assert win.install_progress.isHidden()

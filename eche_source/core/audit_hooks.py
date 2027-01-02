@@ -64,6 +64,7 @@ QT_SLOT_ALLOWLIST: dict[str, str] = {
     "rollback_backend": "hosted backend rollback delegated to host adapter",
     "setEnabled": "Qt widget enable/disable UI binding",
     "update_backend": "hosted backend update delegated to host adapter",
+    "stop_and_update_backend": "hosted backend stop-update-restart delegated to host adapter",
     "_done": "Refresh download finished UI callback; downloads are confirmed and hash-checked",
     "_fill_llamacpp_models": "read-only local GGUF list and llama-server status refresh",
     "_remove": "removes a row from the additional model folders list; nothing saved",

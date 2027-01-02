@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import os
-import pytest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -15,9 +14,50 @@ def test_import_gui_main_has_no_watchdog_side_effect():
     assert hasattr(gui_main, "MainWindow")
 
 
+def test_hosted_main_view_matches_standalone_controls():
+    _app = QApplication.instance() or QApplication([])
+    from gui.hosted import HostAdapter, create_embedded_widget
+    from gui.main import MainWindow
+
+    standalone = MainWindow()
+    hosted = create_embedded_widget(HostAdapter())
+    try:
+        def _button_texts(root: QWidget) -> list[str]:
+            return [b.text() for b in root.findChildren(QPushButton)]
+
+        def _panel_titles(root: QWidget) -> list[str]:
+            return [
+                lbl.text()
+                for lbl in root.findChildren(QLabel)
+                if lbl.objectName() == "PanelTitle"
+            ]
+
+        assert _button_texts(hosted) == _button_texts(standalone.centralWidget())
+        assert _panel_titles(hosted) == _panel_titles(standalone.centralWidget())
+
+        # No hosted-only extras on the main view
+        for removed in (
+            "view_stack",
+            "view_control_btn",
+            "backend_label",
+            "reasoning_toggle",
+            "dm_btn",
+            "float_btn",
+            "_hosted_status",
+            "_feed_pop",
+            "_feed_chips",
+            "dot",
+        ):
+            assert not hasattr(hosted, removed), f"unexpected hosted extra: {removed}"
+    finally:
+        standalone.close()
+        hosted.close()
+
+
 def test_create_embedded_widget_hosted_mode():
     _app = QApplication.instance() or QApplication([])
     from gui.hosted import HostAdapter, create_embedded_widget
+    from gui.widgets.cogmanager import CogManagerWindow
 
     calls = []
     saved = []
@@ -27,7 +67,6 @@ def test_create_embedded_widget_hosted_mode():
         start_bot=lambda: calls.append("start"),
         stop_bot=lambda: calls.append("stop"),
         send_command=lambda cmd: calls.append(("cmd", cmd)),
-        open_dm=lambda: calls.append("dm"),
         read_settings=lambda: {
             "values": {
                 "provider_backend": "llamacpp",
@@ -49,76 +88,80 @@ def test_create_embedded_widget_hosted_mode():
         install_backend=lambda: calls.append("install"),
         update_backend=lambda: calls.append("update"),
         rollback_backend=lambda: calls.append("rollback"),
+        refresh_versions=lambda: {"active": "fcf6405", "rollback": "c5764b6", "installed": True},
     )
 
     widget = create_embedded_widget(host)
-    assert isinstance(widget, QWidget)
-    assert widget.view_stack is not None
-    assert widget.settings_window is not None
-    assert widget.settings_form is widget.settings_window
+    try:
+        assert isinstance(widget, QWidget)
+        assert widget.settings_window is None
 
-    # Run / Stop / Update / DM delegate to host
-    widget.run_button.click()
-    widget.stop_button.click()
-    widget.update_button.click()
-    widget.dm_btn.click()
-    assert calls == ["start", "stop", "update", "dm"]
+        # Run and Stop delegate to host
+        widget.run_button.click()
+        widget.stop_button.click()
+        assert calls == ["start", "stop"]
 
-    # Events update hosted status strip, chat, and feed
-    widget.take_event({"event": "ready", "data": {"guilds": 4, "latency_ms": 28}})
-    assert widget._hosted_status.ready_label.text() == "Ready: online"
-    assert widget._hosted_status.guilds_label.text() == "Guilds: 4"
-    assert widget._hosted_status.latency_label.text() == "Latency: 28 ms"
+        # Events route into standalone Chat and Logs panes + status light
+        widget.take_event({"event": "ready", "data": {"guilds": 4, "latency_ms": 28}})
+        assert widget._status_state == "online"
+        assert "[READY] 4 guilds, 28 ms" in widget.log_output.plain_text()
 
-    widget.take_event({"event": "music", "data": {"title": "Googoo Lagoon"}})
-    assert "Googoo Lagoon" in widget._hosted_status.music_label.text()
+        widget.take_event({"event": "music", "data": {"title": "Googoo Lagoon"}})
+        assert "Googoo Lagoon" in widget.log_output.plain_text()
 
-    widget.take_event({"event": "gpu_queue", "data": {"running": {"label": "atomic_qwen4"}, "waiting": 1, "loaded": ["a"]}})
-    assert "atomic_qwen4" in widget._hosted_status.gpu_label.text()
+        widget.take_event({"event": "chat", "data": {"author": "sevin", "text": "hello"}})
+        assert "sevin: hello" in widget.chat_output.toPlainText()
 
-    widget.take_event({"event": "chat", "data": {"author": "sevin", "text": "hello"}})
-    assert "sevin: hello" in widget.chat_output.toPlainText()
+        # Cogs opens standalone CogManagerWindow wired to host.send_command
+        widget.cog_manager_button.click()
+        assert isinstance(widget.cog_manager_window, CogManagerWindow)
+        assert ("cmd", "LIST_COGS") in calls
+        widget.take_event({"event": "cogs", "data": {"loaded": ["cogs.music"]}})
+        assert "cogs.music" in widget.cog_manager_window._loaded
 
-    # Inline Settings view works and includes Bot identity, Voice card, Waerhouse runtime, and Managed backend
-    widget.on_settings_clicked()
-    assert widget.view_stack.currentIndex() == 1
-    sw = widget.settings_window
-    assert hasattr(sw, "voice_card")
-    assert hasattr(sw, "use_runtime")
-    assert hasattr(sw, "runtime_model")
-    assert hasattr(sw, "install_btn")
-    assert hasattr(sw, "update_btn")
-    assert hasattr(sw, "rollback_btn")
-    assert not hasattr(sw, "update_branch_edit")  # hosted mode omits standalone GitHub branch field
+        # Update opens Settings -> Updates as a standalone window with Managed backend card
+        widget.set_hosted_install_status({"phase": "running", "line": "Downloading… 50%", "percent": 50})
+        widget.update_button.click()
+        sw = widget.settings_window
+        assert sw is not None
+        assert sw.parent() is None  # separate top-level window, same as standalone
+        assert sw.nav.currentRow() == len(sw.PAGES) - 1  # Updates page
+        assert hasattr(sw, "voice_card")
+        assert hasattr(sw, "use_runtime")
+        assert hasattr(sw, "runtime_model")
+        assert hasattr(sw, "install_btn")
+        assert hasattr(sw, "update_btn")
+        assert hasattr(sw, "rollback_btn")
+        assert not hasattr(sw, "update_branch_edit")  # hosted mode omits standalone GitHub branch field
+        assert "fcf6405" in sw.version_label.text()
+        assert sw.install_status.text() == "Downloading… 50%"
 
-    # Load from host populates Bot identity + runtime + secret placeholders
-    data = host.read_settings()
-    sw.load_from_host(data["values"], data["secrets_set"], data["runtime"])
-    assert sw._public_edits["bot_name"].text() == "Dave"
-    assert sw._secret_edits["discord_token"].placeholderText() == "Saved — type to replace"
-    assert sw._secret_edits["inf_api_key"].placeholderText() == "Not set"
-    assert sw.use_runtime.isChecked() is True
-    assert sw.runtime_model.currentText() == "qwen4"
+        # Host settings auto-loaded on open
+        assert sw._public_edits["bot_name"].text() == "Dave"
+        assert sw._secret_edits["discord_token"].placeholderText() == "Saved — type to replace"
+        assert sw._secret_edits["inf_api_key"].placeholderText() == "Not set"
+        assert sw.use_runtime.isChecked() is True
+        assert sw.runtime_model.currentText() == "qwen4"
 
-    # Save routes through host.save_settings and does not send blank secrets
-    sw.save()
-    assert len(saved) == 1
-    eche_out, rt_out = saved[0]
-    assert eche_out["bot_name"] == "Dave"
-    assert "discord_token" not in eche_out
-    assert rt_out["enabled"] is True
-    assert rt_out["model"] == "qwen4"
-    assert sw.notice.text() == "applies on the next Eche start"
+        # Save routes through host.save_settings and does not send blank secrets
+        sw.save()
+        assert len(saved) == 1
+        eche_out, rt_out = saved[0]
+        assert eche_out["bot_name"] == "Dave"
+        assert "discord_token" not in eche_out
+        assert rt_out["enabled"] is True
+        assert rt_out["model"] == "qwen4"
+        assert sw.notice.text() == "applies on the next Eche start"
 
-    # Voice card binds and renders server data
-    sw.show_page("voice")
-    sw.voice_card.show_data(host.voice_request("get"))
-    assert sw.voice_card.guild.count() == 1
-    assert sw.voice_card.leave_btn.isEnabled() is True
+        # Managed backend Update button delegates to host
+        sw.set_install_status({"phase": "idle", "line": ""})
+        sw.update_btn.click()
+        assert "update" in calls
 
-    # Pop out feed and return it
-    widget.show_view("control")
-    widget._pop_feed()
-    assert widget._feed_pop is not None
-    widget._feed_pop.close()
-    assert widget._feed_pop is None
+        # Voice card binds and renders server data
+        sw.show_page("voice")
+        sw.voice_card.show_data(host.voice_request("get"))
+        assert sw.voice_card.guild.count() == 1
+        assert sw.voice_card.leave_btn.isEnabled() is True
+    finally:
+        widget.close()
