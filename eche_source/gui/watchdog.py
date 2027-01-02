@@ -1,6 +1,9 @@
 import os
 import sys
-import psutil
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 try:
     from core.paths import user_dir

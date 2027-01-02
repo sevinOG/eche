@@ -6,18 +6,14 @@ import os
 import sys
 import time
 import subprocess
-import psutil
+try:
+    import psutil
+except ImportError:
+    psutil = None
 import atexit
 import traceback
 
 from gui.watchdog import ensure_single_gui_instance, cleanup_lockfile
-
-if not ensure_single_gui_instance():
-    sys.exit(0)
-
-atexit.register(cleanup_lockfile)
-
-os.environ["ECHE_RUNNING"] = "GUI"
 
 BOT_STARTED = False
 
@@ -32,8 +28,12 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QLabel,
     QSplitter,
+    QCheckBox,
     QFrame,
+    QInputDialog,
+    QMessageBox,
     QSizePolicy,
+    QStackedWidget,
 )
 from PySide6.QtCore import Qt, QThread, Signal, QTimer
 from PySide6.QtGui import QFont
@@ -226,25 +226,11 @@ def apply_provider_env(env: dict, settings: dict) -> dict:
     return env
 
 
-class MainWindow(QMainWindow):
-    reasoning_ready = Signal(str, str, str)
+class _EcheControlMixin:
+    """Shared standalone & hosted-in-Waerhouse Eche control panel implementation."""
 
-    def __init__(self):
-        super().__init__()
-
-        self.setWindowTitle(APP_TITLE)
-        self.resize(1200, 780)
-        self.setMinimumSize(900, 560)
-        self.move(80, 60)
-
-        try:
-            from gui.theme import brand_icon
-            icon = brand_icon()
-            if not icon.isNull():
-                self.setWindowIcon(icon)
-        except Exception:
-            pass
-
+    def _init_control_ui(self, container: QWidget, host=None):
+        self.host = host
         self.bot_process: subprocess.Popen | None = None
         self.reader_thread: BotReaderThread | None = None
         self._loading_depth = 0
@@ -266,11 +252,21 @@ class MainWindow(QMainWindow):
         self._tb_active = False
         self._local_worker = None
 
-        central = QWidget()
-        self.setCentralWidget(central)
-        main_layout = QVBoxLayout(central)
-        main_layout.setContentsMargins(16, 16, 16, 16)
-        main_layout.setSpacing(12)
+        self._hosted_cogs_dialog = None
+        self._feed_pop = None
+        self._feed_entries: list[dict] = []
+        self._feed_chips: dict[str, QPushButton] = {}
+        self._hosted_status = None
+        self.settings_form = None
+        self.view_stack = None
+
+        outer_layout = QVBoxLayout(container)
+        if self.host is not None:
+            outer_layout.setContentsMargins(8, 8, 8, 8)
+            outer_layout.setSpacing(8)
+        else:
+            outer_layout.setContentsMargins(16, 16, 16, 16)
+            outer_layout.setSpacing(12)
 
         toolbar = QFrame()
         toolbar.setObjectName("Toolbar")
@@ -279,6 +275,13 @@ class MainWindow(QMainWindow):
         tb.setSpacing(8)
 
         self.loading = LoadingIndicator()
+
+        if self.host is not None:
+            self.dot = QLabel("")
+            self.dot.setObjectName("StatusDot")
+            self.dot.setFixedSize(8, 8)
+            self.title_dot = self.dot
+            tb.addWidget(self.dot)
 
         self.update_button = self._bar_button("Update", "ghost", self.on_update_clicked)
         self.context_button = self._bar_button(
@@ -292,6 +295,17 @@ class MainWindow(QMainWindow):
         self.stop_button = self._bar_button("Stop", "danger", self.on_stop_clicked)
         self.settings_button = self._bar_button("Settings", "primary", self.on_settings_clicked)
 
+        if self.host is not None:
+            self.view_control_btn = self._bar_button("Control", "ghost", lambda: self.show_view("control"))
+            self.view_control_btn.setObjectName("echeViewControl")
+            self.view_control_btn.setCheckable(True)
+            self.view_control_btn.setChecked(True)
+            self.settings_button.setCheckable(True)
+            self.settings_button.setObjectName("echeViewSettings")
+            tb.addWidget(self.view_control_btn)
+            tb.addWidget(self.settings_button)
+            tb.addWidget(self._toolbar_divider())
+
         for btn in (
             self.update_button,
             self.context_button,
@@ -299,19 +313,55 @@ class MainWindow(QMainWindow):
             self.cog_manager_button,
         ):
             tb.addWidget(btn)
-        tb.addStretch(1)
-        tb.addWidget(self._toolbar_divider())
-        tb.addWidget(self.run_button)
-        tb.addWidget(self.stop_button)
-        tb.addWidget(self.loading)
-        tb.addWidget(self.settings_button)
 
-        main_layout.addWidget(toolbar)
+        if self.host is not None:
+            self.backend_label = QLabel("Groq")
+            self.backend_label.setObjectName("echeBackend")
+            self.reasoning_toggle = QCheckBox("Reasoning")
+            self.reasoning_toggle.setObjectName("echeQuickReasoning")
+            self.reasoning_toggle.setToolTip(
+                "Turn Eche's model thinking on or off. Applies on the next reply without restarting Eche."
+            )
+            self.reasoning_toggle.toggled.connect(self._on_hosted_quick_reasoning)
+            self.dm_btn = self._bar_button("DM Eche", "ghost", self._on_hosted_dm)
+            self.dm_btn.setObjectName("echeDm")
+            self.dm_btn.setToolTip("Open a direct message with Eche.")
+            tb.addStretch(1)
+            tb.addWidget(self.backend_label)
+            tb.addWidget(self.reasoning_toggle)
+            tb.addWidget(self.dm_btn)
+            tb.addWidget(self._toolbar_divider())
+            tb.addWidget(self.run_button)
+            tb.addWidget(self.stop_button)
+            tb.addWidget(self.loading)
+        else:
+            tb.addStretch(1)
+            tb.addWidget(self._toolbar_divider())
+            tb.addWidget(self.run_button)
+            tb.addWidget(self.stop_button)
+            tb.addWidget(self.loading)
+            tb.addWidget(self.settings_button)
+
+        outer_layout.addWidget(toolbar)
 
         accent = QFrame()
         accent.setObjectName("AccentBar")
         accent.setFixedHeight(2)
-        main_layout.addWidget(accent)
+        outer_layout.addWidget(accent)
+
+        control_page = QWidget()
+        main_layout = QVBoxLayout(control_page)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(10)
+
+        if self.host is not None:
+            from gui.hosted import HostedStatusStrip
+
+            self._hosted_status = HostedStatusStrip()
+            self._hosted_status.announce_btn.clicked.connect(self._on_hosted_announce)
+            self._hosted_status.unlock_btn.clicked.connect(self._on_hosted_unlock)
+            self._hosted_status.reset_btn.clicked.connect(self._on_hosted_reset)
+            main_layout.addWidget(self._hosted_status)
 
         # Chat (Discord mirror) | Local | Logs
         splitter_vertical = QSplitter(Qt.Orientation.Vertical)
@@ -329,7 +379,10 @@ class MainWindow(QMainWindow):
         self._soften_splitter(splitter_top)
 
         splitter_vertical.addWidget(splitter_top)
-        splitter_vertical.addWidget(self._panel("Logs", self.log_output))
+        if self.host is not None:
+            splitter_vertical.addWidget(self._build_hosted_feed_panel())
+        else:
+            splitter_vertical.addWidget(self._panel("Logs", self.log_output))
         splitter_vertical.setStretchFactor(0, 3)
         splitter_vertical.setStretchFactor(1, 1)
         splitter_vertical.setSizes([520, 200])
@@ -368,6 +421,17 @@ class MainWindow(QMainWindow):
         self.donate_button.clicked.connect(self.on_donate_clicked)
         footer.addWidget(self.donate_button)
         main_layout.addLayout(footer)
+
+        if self.host is not None:
+            self.view_stack = QStackedWidget()
+            self.view_stack.setObjectName("echeViewStack")
+            self.view_stack.addWidget(control_page)
+            self.settings_window = SettingsWindow(main_window=self, host=self.host)
+            self.settings_form = self.settings_window
+            self.view_stack.addWidget(self.settings_window)
+            outer_layout.addWidget(self.view_stack, stretch=1)
+        else:
+            outer_layout.addWidget(control_page, stretch=1)
 
         try:
             from core.admin_tools import ensure_admin_tools_file
@@ -438,6 +502,13 @@ class MainWindow(QMainWindow):
             return True
 
     def _on_default_tools_toggled(self, checked: bool):
+        if getattr(self, "host", None) is not None and callable(getattr(self.host, "save_settings", None)):
+            val = "1" if checked else "0"
+            try:
+                self.host.save_settings({"default_tools": val}, {})
+            except Exception as e:
+                self.append_log(f"[WARN] Could not save Default tools toggle: {e}")
+            return
         try:
             settings = load_settings()
             settings["default_tools"] = "1" if checked else "0"
@@ -455,6 +526,13 @@ class MainWindow(QMainWindow):
             self.append_log("[INFO] Default tools off. Thread, lookup, and context are left out.")
 
     def _on_admin_tools_toggled(self, checked: bool):
+        if getattr(self, "host", None) is not None and callable(getattr(self.host, "save_settings", None)):
+            val = "1" if checked else "0"
+            try:
+                self.host.save_settings({"admin_tools": val}, {})
+            except Exception as e:
+                self.append_log(f"[WARN] Could not save Admin tools toggle: {e}")
+            return
         try:
             settings = load_settings()
             settings["admin_tools"] = "1" if checked else "0"
@@ -891,6 +969,9 @@ class MainWindow(QMainWindow):
         self._settle_error_light()
 
     def on_run_clicked(self):
+        if getattr(self, "host", None) is not None and callable(getattr(self.host, "start_bot", None)):
+            self.host.start_bot()
+            return
         global BOT_STARTED
 
         if BOT_STARTED:
@@ -1062,6 +1143,9 @@ class MainWindow(QMainWindow):
             self.cog_manager_window.set_bot_process(self.bot_process)
 
     def on_stop_clicked(self):
+        if getattr(self, "host", None) is not None and callable(getattr(self.host, "stop_bot", None)):
+            self.host.stop_bot()
+            return
         global BOT_STARTED
         self.append_log("[INFO] Stopping bot...")
 
@@ -1102,7 +1186,7 @@ class MainWindow(QMainWindow):
             "-m core.eche", "core\\eche.py", "core/eche.py",
             "run\\run_bot.py", "run/run_bot.py", "--bot", "Eche.exe", "Eche_app.exe"
         )
-        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        for proc in (psutil.process_iter(["pid", "name", "cmdline"]) if psutil is not None else []):
             try:
                 if proc.pid == os.getpid():
                     continue
@@ -1381,10 +1465,28 @@ class MainWindow(QMainWindow):
             self.append_log("[INFO] Bot output reader finished.")
             self.set_loading(False)
 
+    def show_view(self, view: str = "control", page: str | None = None) -> None:
+        if self.view_stack is None:
+            return
+        is_settings = (view == "settings")
+        self.view_stack.setCurrentIndex(1 if is_settings else 0)
+        if hasattr(self, "view_control_btn"):
+            self.view_control_btn.setChecked(not is_settings)
+        if hasattr(self, "settings_button") and self.settings_button.isCheckable():
+            self.settings_button.setChecked(is_settings)
+        if is_settings and page is not None and self.settings_window is not None:
+            self.settings_window.show_page(page)
+
     def on_settings_clicked(self, page=None):
         # A normal click passes False. Only a page name changes the opening tab.
         if not isinstance(page, str):
             page = None
+        if getattr(self, "host", None) is not None and self.view_stack is not None:
+            if page is None and self.view_stack.currentIndex() == 1:
+                self.show_view("control")
+                return
+            self.show_view("settings", page=page)
+            return
         self.settings_window = SettingsWindow(main_window=self)
         if page:
             self.settings_window.show_page(page)
@@ -1393,6 +1495,9 @@ class MainWindow(QMainWindow):
         self.settings_window.activateWindow()
 
     def on_update_clicked(self):
+        if getattr(self, "host", None) is not None and callable(getattr(self.host, "update_backend", None)):
+            self.host.update_backend()
+            return
         self.on_settings_clicked("updates")
 
     def open_economy_window(self):
@@ -1421,6 +1526,20 @@ class MainWindow(QMainWindow):
             self._present_failure(error_msg, log_fn=None)
 
     def on_cog_manager_clicked(self):
+        if getattr(self, "host", None) is not None and callable(getattr(self.host, "send_command", None)):
+            from gui.hosted import HostedCogsDialog
+
+            if self._hosted_cogs_dialog is None:
+                self._hosted_cogs_dialog = HostedCogsDialog(
+                    self.host.send_command,
+                    self._hosted_known_cogs,
+                    parent=self,
+                )
+            self._hosted_cogs_dialog.show()
+            self._hosted_cogs_dialog.raise_()
+            self._hosted_cogs_dialog.activateWindow()
+            self.host.send_command("LIST_COGS")
+            return
         if not self.cog_manager_window:
             self.cog_manager_window = CogManagerWindow(
                 bot_process=self.bot_process,
@@ -1528,7 +1647,281 @@ class MainWindow(QMainWindow):
         except Exception as e:
             print(f"FATAL ERROR: Could not save GUI logs to {LOG_FILE_PATH}: {e}")
 
+    # ---- Hosted (Waerhouse) helpers ----------------------------------
+    def _build_hosted_feed_panel(self) -> QFrame:
+        from gui.hosted import FEED_CHIPS
+
+        frame = QFrame()
+        frame.setObjectName("Panel")
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(12, 10, 12, 12)
+        layout.setSpacing(6)
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(6)
+        lbl = QLabel("LOGS / FEED")
+        lbl.setObjectName("PanelTitle")
+        bar.addWidget(lbl)
+        for name in FEED_CHIPS:
+            chip = QPushButton(name)
+            chip.setObjectName("echeChip" + name[:1].upper() + name[1:])
+            chip.setCheckable(True)
+            chip.setChecked(True)
+            chip.toggled.connect(lambda _checked: self._render_hosted_feed())
+            self._feed_chips[name] = chip
+            bar.addWidget(chip)
+        bar.addStretch(1)
+        self.float_btn = QPushButton("Pop out")
+        self.float_btn.setObjectName("echePopOut")
+        self.float_btn.setToolTip("Open the live feed in its own window.")
+        self.float_btn.clicked.connect(self._pop_feed)
+        bar.addWidget(self.float_btn)
+        layout.addLayout(bar)
+
+        self._feed_home = QVBoxLayout()
+        self._feed_home.setContentsMargins(0, 0, 0, 0)
+        self._feed_home.addWidget(self.log_output)
+        layout.addLayout(self._feed_home, 1)
+        return frame
+
+    def _pop_feed(self) -> None:
+        from gui.hosted import FeedPopDialog
+
+        if self._feed_pop is not None:
+            self._feed_pop.raise_()
+            self._feed_pop.activateWindow()
+            return
+        self._feed_home.removeWidget(self.log_output)
+        pop = FeedPopDialog(self._return_feed, parent=self)
+        pop.box.addWidget(self.log_output)
+        self._feed_pop = pop
+        self.float_btn.setText("Docked in window")
+        self.float_btn.setEnabled(False)
+        pop.show()
+
+    def _return_feed(self) -> None:
+        pop = self._feed_pop
+        self._feed_pop = None
+        if pop is not None:
+            pop.box.removeWidget(self.log_output)
+        self._feed_home.addWidget(self.log_output)
+        self.log_output.show()
+        if hasattr(self, "float_btn"):
+            self.float_btn.setText("Pop out")
+            self.float_btn.setEnabled(True)
+
+    def _render_hosted_feed(self) -> None:
+        active = {name for name, chip in self._feed_chips.items() if chip.isChecked()}
+        lines = [entry["text"] for entry in self._feed_entries if entry["chip"] in active]
+        self.log_output.clear()
+        for line in lines[-2000:]:
+            self.log_output.append_line(line)
+
+    def _append_hosted_feed(self, text: str, chip: str = "log") -> None:
+        self._feed_entries.append({"chip": chip, "text": text})
+        if len(self._feed_entries) > 2000:
+            self._feed_entries = self._feed_entries[-2000:]
+        btn = self._feed_chips.get(chip)
+        if btn is None or btn.isChecked():
+            self.log_output.append_line(text)
+
+    def _hosted_known_cogs(self) -> list[str]:
+        root_fn = getattr(self.host, "backend_root", None) if self.host is not None else None
+        root = root_fn() if callable(root_fn) else None
+        if not root:
+            return []
+        folder = os.path.join(str(root), "cogs")
+        if not os.path.isdir(folder):
+            return []
+        found = []
+        for dirpath, _dirnames, filenames in os.walk(folder):
+            for fname in sorted(filenames):
+                if not fname.endswith(".py") or fname == "__init__.py":
+                    continue
+                rel = os.path.relpath(os.path.join(dirpath, fname), folder)
+                mod = "cogs." + os.path.splitext(rel)[0].replace(os.sep, ".")
+                low = mod.lower()
+                if "relay" in low or "launcher" in low:
+                    continue
+                try:
+                    from core.media_scan import module_is_blocked
+                    from core.denied_modules import is_denied_module
+                    if module_is_blocked(mod) or is_denied_module(mod):
+                        continue
+                except Exception:
+                    pass
+                if False:
+                    continue
+                found.append(mod)
+        return sorted(set(found))
+
+    def _on_hosted_dm(self) -> None:
+        if self.host is not None and callable(getattr(self.host, "open_dm", None)):
+            self.host.open_dm()
+
+    def _on_hosted_quick_reasoning(self, checked: bool) -> None:
+        if self.settings_window is not None and hasattr(self.settings_window, "reasoning_box"):
+            box = self.settings_window.reasoning_box
+            if box.isChecked() != checked:
+                box.blockSignals(True)
+                box.setChecked(checked)
+                box.blockSignals(False)
+        if self.host is not None and callable(getattr(self.host, "save_settings", None)):
+            backend = "cloud"
+            if self.settings_window is not None and hasattr(self.settings_window, "provider_combo"):
+                backend = self.settings_window.provider_combo.currentData() or "cloud"
+            key_map = {
+                "cloud": "cloud_reasoning",
+                "ollama": "ollama_reasoning",
+                "openrouter": "openrouter_reasoning",
+                "xai": "xai_reasoning",
+                "meta": "meta_reasoning",
+                "llamacpp": "ollama_reasoning",
+            }
+            key = key_map.get(backend, "cloud_reasoning")
+            try:
+                self.host.save_settings({key: "1" if checked else "0"}, {})
+            except Exception as exc:
+                self._append_hosted_feed(f"[WARN] Could not save reasoning toggle: {exc}", "errors")
+
+    def _on_hosted_announce(self) -> None:
+        if self.host is None or not callable(getattr(self.host, "send_command", None)):
+            return
+        text, ok = QInputDialog.getText(self, "Announce", "Message to announce through Eche:")
+        if ok and text.strip():
+            self.host.send_command("ANNOUNCE " + text.strip())
+
+    def _on_hosted_unlock(self) -> None:
+        if self.host is None or not callable(getattr(self.host, "send_command", None)):
+            return
+        reply = QMessageBox.question(
+            self,
+            "Unlock memory",
+            "Unlock Eche's memory?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.host.send_command("UNLOCK_MEMORY")
+
+    def _on_hosted_reset(self) -> None:
+        if self.host is None or not callable(getattr(self.host, "send_command", None)):
+            return
+        text, ok = QInputDialog.getText(
+            self,
+            "Reset memory",
+            "This wipes Eche's conversation memory and cannot be undone.\nType RESET to confirm:",
+        )
+        if ok and text.strip() == "RESET":
+            self.host.send_command("RESET_MEMORY")
+
+    def set_hosted_backend_label(self, text: str) -> None:
+        if hasattr(self, "backend_label"):
+            self.backend_label.setText(str(text or ""))
+
+    def set_hosted_gpu_holder(self, text: str) -> None:
+        if self._hosted_status is not None:
+            self._hosted_status.gpu_holder_label.setText(str(text or "GPU: —"))
+
+    def take_event(self, event: dict) -> None:
+        """Accept a structured event dict from Waerhouse's EcheProcess stream."""
+        if not isinstance(event, dict):
+            return
+        kind = str(event.get("event") or "log")
+        data = event.get("data")
+        st = self._hosted_status
+
+        if kind == "ready" and isinstance(data, dict):
+            guilds = data.get("guilds", "—")
+            latency = data.get("latency_ms", "—")
+            if st is not None:
+                st.ready_label.setText("Ready: online")
+                st.guilds_label.setText(f"Guilds: {guilds}")
+                st.latency_label.setText(f"Latency: {latency} ms")
+                st.set_card_value("discord", "Online")
+                st.set_card_value("guilds", f"{guilds} guilds")
+                st.set_card_value("latency", f"{latency} ms")
+            self.set_status("online")
+            self._append_hosted_feed(f"[READY] {guilds} guilds, {latency} ms", "log")
+            return
+
+        if kind == "music" and isinstance(data, dict):
+            title = str(data.get("title") or data.get("state") or "—")
+            if st is not None:
+                st.music_label.setText(f"Music: {title}")
+                st.set_card_value("music", title)
+            self._append_hosted_feed(f"[MUSIC] {title}", "log")
+            return
+
+        if kind == "gpu_queue" and isinstance(data, dict):
+            running = data.get("running")
+            run = str(running.get("label") or running.get("model") or "running") if isinstance(running, dict) else (str(running) if running else "idle")
+            waiting = data.get("waiting", 0)
+            loaded = data.get("loaded") or []
+            count = len(loaded) if isinstance(loaded, list) else loaded
+            notice = " ".join(str(data.get("notice") or "").split())
+            summary = f"{run}, waiting {waiting}, loaded {count}" + (f". {notice}" if notice else "")
+            if st is not None:
+                st.gpu_label.setText(f"GPU queue: {summary}")
+            return
+
+        if kind == "unifier" and isinstance(data, dict):
+            msg = str(data.get("text") or data.get("status") or "").strip()
+            if st is not None:
+                st.unifier_label.setText(msg)
+            return
+
+        if kind == "cogs" and isinstance(data, dict):
+            loaded = list(data.get("loaded") or [])
+            if self._hosted_cogs_dialog is not None:
+                self._hosted_cogs_dialog.render_cogs(loaded)
+            return
+
+        if kind == "chat":
+            if isinstance(data, dict):
+                author = str(data.get("author") or data.get("user") or "").strip()
+                text = str(data.get("text") or data.get("message") or "").strip()
+                line = f"{author}: {text}" if author else text
+            else:
+                line = str(data or "")
+            if line:
+                self._append_panel(self.chat_output, line)
+                self._append_hosted_feed(line, "chat")
+            return
+
+        if kind == "tool":
+            if isinstance(data, dict):
+                name = str(data.get("name") or "tool")
+                detail = str(data.get("detail") or data.get("text") or "").strip()
+                line = f"[TOOL] {name}" + (f" — {detail}" if detail else "")
+            else:
+                line = f"[TOOL] {data}"
+            self._append_hosted_feed(line, "tool")
+            return
+
+        if kind == "reasoning":
+            text = str(data.get("text") or data.get("message") or "") if isinstance(data, dict) else str(data or "")
+            if text:
+                self._append_hosted_feed(f"[REASONING] {text}", "reasoning")
+            return
+
+        if kind in ("error", "errors"):
+            text = str(data.get("message") or data.get("text") or "") if isinstance(data, dict) else str(data or "")
+            if text:
+                self._append_hosted_feed(f"[ERROR] {text}", "errors")
+            self.set_status("error")
+            return
+
+        text = str(data.get("text") or data.get("message") or "") if isinstance(data, dict) else str(data or "")
+        if text:
+            self._append_hosted_feed(text, "log")
+
     def closeEvent(self, event):
+        if getattr(self, "host", None) is not None:
+            if self._feed_pop is not None:
+                self._feed_pop.close()
+            event.accept()
+            return
         try:
             from core.audit import safe_activity, close as close_audit
             safe_activity("shutdown", kind="gui-close", outcome="success")
@@ -1546,8 +1939,49 @@ class MainWindow(QMainWindow):
         event.accept()
 
 
+class EcheControlWidget(_EcheControlMixin, QWidget):
+    """Embeddable standalone Eche control panel QWidget (supports hosted mode)."""
+
+    reasoning_ready = Signal(str, str, str)
+
+    def __init__(self, host=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("echeControlWidget")
+        self._init_control_ui(self, host=host)
+
+
+class MainWindow(_EcheControlMixin, QMainWindow):
+    """Standalone top-level Eche window."""
+
+    reasoning_ready = Signal(str, str, str)
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_TITLE)
+        self.resize(1200, 780)
+        self.setMinimumSize(900, 560)
+        self.move(80, 60)
+
+        try:
+            from gui.theme import brand_icon
+            icon = brand_icon()
+            if not icon.isNull():
+                self.setWindowIcon(icon)
+        except Exception:
+            pass
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        self._init_control_ui(central, host=None)
+
+
 def launch_gui():
     """Initializes and runs the PySide6 application."""
+    if not ensure_single_gui_instance():
+        sys.exit(0)
+    atexit.register(cleanup_lockfile)
+    os.environ["ECHE_RUNNING"] = "GUI"
+
     app = QApplication(sys.argv)
     apply_theme(app)
     from gui.widgets.wheel_guard import install as install_wheel_guard

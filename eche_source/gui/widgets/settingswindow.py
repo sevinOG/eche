@@ -157,6 +157,7 @@ class SettingsWindow(QWidget):
 
     PAGES = (
         ("Discord", "discord"),
+        ("Voice", "voice"),
         ("Provider & Model", "ai"),
         ("Media APIs", "media"),
         ("Memory & Prompts", "memory"),
@@ -165,9 +166,12 @@ class SettingsWindow(QWidget):
         ("Updates", "updates"),
     )
 
-    def __init__(self, main_window=None):
+    def __init__(self, main_window=None, host=None):
         super().__init__()
         self.main_window = main_window
+        self.host = host
+        self._hosted_secrets_set: dict[str, bool] = {}
+        self._runtime_state: dict = {"enabled": False, "aliases": [], "previous": {}, "selected": ""}
         self.setWindowTitle(f"{APP_NAME} — Settings")
         self.resize(780, 640)
         self.setMinimumSize(640, 480)
@@ -189,7 +193,13 @@ class SettingsWindow(QWidget):
         self._reasoning_flags = {name: False for name in _REASONING_KEYS}
         self._reasoning_models: dict[str, str] = {}
 
-        self.data = load_settings()
+        if self.host is not None and callable(getattr(self.host, "read_settings", None)):
+            self.data = {}
+        else:
+            try:
+                self.data = load_settings()
+            except Exception:
+                self.data = {}
         self._secret_edits: dict[str, QLineEdit] = {}
         self._public_edits: dict[str, QLineEdit] = {}
 
@@ -238,6 +248,7 @@ class SettingsWindow(QWidget):
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self._wrap_scroll(self._page_discord()))
+        self.stack.addWidget(self._wrap_scroll(self._page_voice()))
         self.stack.addWidget(self._wrap_scroll(self._page_ai()))
         self.stack.addWidget(self._wrap_scroll(self._page_media()))
         self.stack.addWidget(self._wrap_scroll(self._page_memory()))
@@ -249,12 +260,17 @@ class SettingsWindow(QWidget):
 
         footer = QHBoxLayout()
         footer.setSpacing(10)
-        clear_btn = QPushButton("Clear Secrets")
-        clear_btn.setObjectName("danger")
-        clear_btn.setMinimumHeight(38)
-        clear_btn.clicked.connect(self.clear_secrets)
-        footer.addWidget(clear_btn)
-        footer.addStretch()
+        self.clear_secrets_btn = QPushButton("Clear Secrets")
+        self.clear_secrets_btn.setObjectName("danger")
+        self.clear_secrets_btn.setMinimumHeight(38)
+        self.clear_secrets_btn.clicked.connect(self.clear_secrets)
+        if self.host is not None:
+            self.clear_secrets_btn.setVisible(False)
+        footer.addWidget(self.clear_secrets_btn)
+        self.notice = QLabel("")
+        self.notice.setObjectName("echeSettingsNotice")
+        self.notice.setWordWrap(True)
+        footer.addWidget(self.notice, 1)
         self.save_btn = QPushButton("Save Settings")
         self.save_btn.setObjectName("primary")
         self.save_btn.setMinimumHeight(38)
@@ -305,6 +321,23 @@ class SettingsWindow(QWidget):
             "Platform front-end for the bot. Secrets stay DPAPI-encrypted.",
             body,
         ))
+        layout.addStretch(1)
+        return page
+
+    def _page_voice(self) -> QWidget:
+        from gui.widgets.voicecard import VoiceSettingsCard
+
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(4, 0, 8, 8)
+        layout.setSpacing(12)
+        self.voice_card = VoiceSettingsCard()
+        if self.host is not None and callable(getattr(self.host, "voice_request", None)):
+            self.voice_card.bind(
+                self.host.voice_request,
+                getattr(self.host, "voice_runner", None),
+            )
+        layout.addWidget(self.voice_card)
         layout.addStretch(1)
         return page
 
@@ -653,6 +686,30 @@ class SettingsWindow(QWidget):
             "How long a reply can run. Save applies on the next message.",
             token_body,
         ))
+        if self.host is not None:
+            rt_body = QVBoxLayout()
+            rt_body.setSpacing(8)
+            self.use_runtime = QCheckBox("Use Waerhouse's runtime for Eche's Ollama slot")
+            self.use_runtime.setObjectName("echeUseRuntime")
+            self.use_runtime.setToolTip(
+                "Point Eche's Ollama provider at Waerhouse's local runtime so both share one model slot."
+            )
+            self.runtime_model = QComboBox()
+            self.runtime_model.setObjectName("echeRuntimeModel")
+            self.runtime_model.setMinimumHeight(34)
+            self.runtime_model.setEnabled(False)
+            self.use_runtime.toggled.connect(self.runtime_model.setEnabled)
+            rt_note = QLabel("Eche's image check still uses Ollama on 11434 (or its cloud checker).")
+            rt_note.setObjectName("FieldHint")
+            rt_note.setWordWrap(True)
+            rt_body.addWidget(self.use_runtime)
+            rt_body.addWidget(self.runtime_model)
+            rt_body.addWidget(rt_note)
+            layout.addWidget(self._card(
+                "Waerhouse runtime",
+                "Optional: route Eche's Ollama slot through Waerhouse's managed local runtime.",
+                rt_body,
+            ))
         layout.addStretch(1)
         return page
 
@@ -1216,6 +1273,47 @@ class SettingsWindow(QWidget):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(4, 0, 8, 8)
         layout.setSpacing(12)
+        if self.host is not None:
+            body = QVBoxLayout()
+            body.setSpacing(10)
+            self.version_label = QLabel("Installed: —")
+            self.version_label.setObjectName("echeVersionLabel")
+            self.version_label.setWordWrap(True)
+            self.rollback_label = QLabel("")
+            self.rollback_label.setObjectName("FieldHint")
+            self.rollback_label.setWordWrap(True)
+            body.addWidget(self.version_label)
+            body.addWidget(self.rollback_label)
+            btn_row = QHBoxLayout()
+            btn_row.setSpacing(8)
+            self.install_btn = QPushButton("Install")
+            self.install_btn.setObjectName("echeInstall")
+            self.install_btn.setMinimumHeight(36)
+            self.update_btn = QPushButton("Update")
+            self.update_btn.setObjectName("primary")
+            self.update_btn.setMinimumHeight(36)
+            self.rollback_btn = QPushButton("Roll back")
+            self.rollback_btn.setObjectName("ghost")
+            self.rollback_btn.setMinimumHeight(36)
+            if callable(getattr(self.host, "install_backend", None)):
+                self.install_btn.clicked.connect(self.host.install_backend)
+            if callable(getattr(self.host, "update_backend", None)):
+                self.update_btn.clicked.connect(self.host.update_backend)
+            if callable(getattr(self.host, "rollback_backend", None)):
+                self.rollback_btn.clicked.connect(self.host.rollback_backend)
+            btn_row.addWidget(self.install_btn)
+            btn_row.addWidget(self.update_btn)
+            btn_row.addWidget(self.rollback_btn)
+            btn_row.addStretch(1)
+            body.addLayout(btn_row)
+            layout.addWidget(self._card(
+                "Managed backend",
+                "Waerhouse manages Eche's backend install, updates, and rollback.",
+                body,
+            ))
+            layout.addWidget(self._data_folder_card())
+            layout.addStretch(1)
+            return page
         body = QVBoxLayout()
         body.setSpacing(10)
         row = QHBoxLayout()
@@ -1521,18 +1619,21 @@ class SettingsWindow(QWidget):
         mirror.setText(main.text())
 
     def _token_limits(self) -> tuple[int, int, int, int]:
-        from core.client import (
-            CHAT_COMPLETION_TOKENS,
-            COMPLETION_TOKEN_MAX,
-            COMPLETION_TOKEN_MIN,
-            THREAD_COMPLETION_TOKENS,
-        )
-        return (
-            COMPLETION_TOKEN_MIN,
-            COMPLETION_TOKEN_MAX,
-            CHAT_COMPLETION_TOKENS,
-            THREAD_COMPLETION_TOKENS,
-        )
+        try:
+            from core.client import (
+                CHAT_COMPLETION_TOKENS,
+                COMPLETION_TOKEN_MAX,
+                COMPLETION_TOKEN_MIN,
+                THREAD_COMPLETION_TOKENS,
+            )
+            return (
+                COMPLETION_TOKEN_MIN,
+                COMPLETION_TOKEN_MAX,
+                CHAT_COMPLETION_TOKENS,
+                THREAD_COMPLETION_TOKENS,
+            )
+        except Exception:
+            return (16, 8192, 1024, 316)
 
     def _token_block(self, label: str, hint: str, key: str, help_key: str) -> QVBoxLayout:
         low, high, channel_default, thread_default = self._token_limits()
@@ -1637,7 +1738,18 @@ class SettingsWindow(QWidget):
         return clamp_int(raw, default, low, high)
 
     def _saved_token(self, key: str, default: int) -> int:
-        from core.client import LEGACY_CHAT_COMPLETION_TOKENS, clamp_completion_tokens
+        try:
+            from core.client import LEGACY_CHAT_COMPLETION_TOKENS, clamp_completion_tokens
+        except Exception:
+            LEGACY_CHAT_COMPLETION_TOKENS = 64
+
+            def clamp_completion_tokens(raw_val, fallback: int) -> int:
+                try:
+                    n = int(str(raw_val).strip())
+                except (TypeError, ValueError):
+                    return int(fallback)
+                return max(16, min(8192, n))
+
         raw = (self.data.get(key) or "").strip()
         if not raw:
             return default
@@ -1831,6 +1943,23 @@ class SettingsWindow(QWidget):
         button.setEnabled(False)
         try:
             key = self._typed_slot_key(slot_id)
+            if self.host is not None and callable(getattr(self.host, "list_models", None)):
+                host_list = self.host.list_models
+                runner = getattr(self.host, "run_async", None)
+
+                def _work():
+                    return dict(host_list(slot_id, True, key) or {})
+
+                def _done(row):
+                    models = list((row or {}).get("models") or [])
+                    error = str((row or {}).get("error") or "")
+                    self._on_provider_models(slot_id, models, error)
+
+                if callable(runner):
+                    runner(_work, _done)
+                else:
+                    _done(_work())
+                return
             worker = ProviderModelWorker(slot_id, key)
             worker.done.connect(self._on_provider_models)
             self._model_worker = worker
@@ -2559,9 +2688,130 @@ class SettingsWindow(QWidget):
         worker = getattr(self, "_save_worker", None)
         return worker is not None and worker.isRunning()
 
+    def show_notice(self, text: str) -> None:
+        if hasattr(self, "notice"):
+            self.notice.setText(str(text or "").strip())
+
+    def set_version_info(self, active: str = "", rollback: str = "", installed: bool = False) -> None:
+        if hasattr(self, "version_label"):
+            self.version_label.setText(f"Installed: {active}" if active else "Installed: not installed")
+        if hasattr(self, "rollback_label"):
+            self.rollback_label.setText(f"Previous version: {rollback}" if rollback else "")
+        if hasattr(self, "install_btn"):
+            self.install_btn.setVisible(not installed)
+        if hasattr(self, "update_btn"):
+            self.update_btn.setVisible(bool(installed))
+        if hasattr(self, "rollback_btn"):
+            self.rollback_btn.setEnabled(bool(rollback))
+
+    def apply_runtime_state(self, state: dict | None) -> None:
+        state = dict(state or {})
+        self._runtime_state = state
+        if not hasattr(self, "use_runtime"):
+            return
+        aliases = [str(a).strip() for a in (state.get("aliases") or []) if str(a).strip()]
+        selected = str(state.get("selected") or "").strip()
+        enabled = bool(state.get("enabled"))
+        self.use_runtime.blockSignals(True)
+        self.use_runtime.setChecked(enabled)
+        self.use_runtime.blockSignals(False)
+        self.runtime_model.blockSignals(True)
+        self.runtime_model.clear()
+        for alias in aliases:
+            self.runtime_model.addItem(alias)
+        if selected and self.runtime_model.findText(selected) < 0:
+            self.runtime_model.addItem(selected)
+        if selected:
+            idx = self.runtime_model.findText(selected)
+            if idx >= 0:
+                self.runtime_model.setCurrentIndex(idx)
+        self.runtime_model.setEnabled(enabled)
+        self.runtime_model.blockSignals(False)
+
+    def collect_runtime_changes(self) -> dict:
+        if not hasattr(self, "use_runtime"):
+            return {}
+        return {
+            "enabled": bool(self.use_runtime.isChecked()),
+            "model": self.runtime_model.currentText().strip(),
+            "previous": dict(self._runtime_state.get("previous") or {}),
+        }
+
+    def load_from_host(
+        self,
+        values: dict | None,
+        secrets_set: dict | None = None,
+        runtime: dict | None = None,
+    ) -> None:
+        self.data = dict(values or {})
+        self._hosted_secrets_set = {str(k): bool(v) for k, v in (secrets_set or {}).items()}
+        self._populate_fields()
+        for key, edit in self._secret_edits.items():
+            edit.clear()
+            edit.setPlaceholderText(
+                "Saved — type to replace" if self._hosted_secrets_set.get(key) else "Not set"
+            )
+        if runtime is not None:
+            self.apply_runtime_state(runtime)
+
+    def _collect_hosted_payload(self) -> dict:
+        full = self._collect_payload()
+        out: dict = {}
+        for key, value in full.items():
+            if key in self._secret_edits:
+                # Never overwrite an already-saved secret with a blank edit.
+                if str(value or "").strip():
+                    out[key] = str(value).strip()
+            else:
+                out[key] = value
+        # In hosted mode, keep default_tools out unless explicitly set on the form
+        if "default_tools" in out and not out["default_tools"] and not self.data.get("default_tools"):
+            out.pop("default_tools", None)
+        return out
+
     def save(self):
         if self._save_busy():
             return
+        if self.host is not None and callable(getattr(self.host, "save_settings", None)):
+            self.save_btn.setEnabled(False)
+            self.stack.setEnabled(False)
+            self.begin_save_spinner("Saving…")
+            eche_changes = self._collect_hosted_payload()
+            if not (eche_changes.get("provider_backend") or "").strip():
+                eche_changes["provider_backend"] = "cloud"
+            runtime_changes = self.collect_runtime_changes()
+            host_save = self.host.save_settings
+            runner = getattr(self.host, "run_async", None)
+
+            def _work():
+                return dict(host_save(eche_changes, runtime_changes) or {})
+
+            def _done(res):
+                self.save_btn.setEnabled(True)
+                self.stack.setEnabled(True)
+                if not res or res.get("ok") is False:
+                    self.end_save_spinner(False)
+                    err = str((res or {}).get("error") or "Settings could not be saved.")
+                    self.show_notice(err)
+                    return
+                if "values" in res or "secrets_set" in res:
+                    self.load_from_host(
+                        res.get("values"),
+                        res.get("secrets_set"),
+                        res.get("runtime"),
+                    )
+                self.end_save_spinner(True)
+                self.show_notice(str(res.get("notice") or "Saved."))
+
+            if callable(runner):
+                runner(_work, _done)
+            else:
+                try:
+                    _done(_work())
+                except Exception as exc:
+                    _done({"ok": False, "error": str(exc) or "Settings could not be saved."})
+            return
+
         self.save_btn.setEnabled(False)
         self.stack.setEnabled(False)
         self.begin_save_spinner("Saving…")
