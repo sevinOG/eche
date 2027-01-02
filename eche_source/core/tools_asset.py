@@ -308,6 +308,43 @@ def _strip_added_cues(prompt: str, user_text: str, message) -> str:
     return out or prompt
 
 
+# Follow-up window for rule (a) in core.asset_intent: a refinement counts when
+# an image/asset turn is among the last FOLLOWUP_SCAN messages in the channel,
+# no older than FOLLOWUP_MAX_AGE_S.
+FOLLOWUP_SCAN = 6
+FOLLOWUP_MAX_AGE_S = 15 * 60
+
+
+async def _after_image_turn(message) -> bool:
+    """True when this message replies to, or shortly follows, an image/asset turn here."""
+    from core.asset_intent import is_image_turn
+
+    ref = getattr(message, "reference", None)
+    resolved = getattr(ref, "resolved", None) if ref is not None else None
+    if resolved is not None and is_image_turn(
+        getattr(resolved, "content", "") or "", getattr(resolved, "attachments", None)
+    ):
+        return True
+    channel = getattr(message, "channel", None)
+    if channel is None or not hasattr(channel, "history"):
+        return False
+    created = getattr(message, "created_at", None)
+    try:
+        async for item in channel.history(limit=FOLLOWUP_SCAN, before=message):
+            when = getattr(item, "created_at", None)
+            if created is not None and when is not None:
+                try:
+                    if (created - when).total_seconds() > FOLLOWUP_MAX_AGE_S:
+                        break
+                except Exception:
+                    pass
+            if is_image_turn(getattr(item, "content", "") or "", getattr(item, "attachments", None)):
+                return True
+    except Exception as exc:
+        dprint(f"[asset] follow-up history failed: {type(exc).__name__}")
+    return False
+
+
 async def make_asset(ctx, arguments: dict) -> ToolResult:
     message = getattr(ctx, "message", None)
     user_text = getattr(message, "content", "") or ""
@@ -373,7 +410,18 @@ async def make_asset(ctx, arguments: dict) -> ToolResult:
         if context and not decline_reason(raw_prompt, user_text, context):
             declined = ""
             context_used = "prompt-from-conversation"
-    elif declined == DECLINE_NO_REQUEST and is_short_followup(user_text):
+    if declined == DECLINE_NO_REQUEST and not nested:
+        # (b) A bare visual request with no verb: "logo", "pfp", "wallpaper of ...".
+        from core.asset_intent import is_refinement, is_visual_noun_request
+
+        if is_visual_noun_request(user_text):
+            declined = ""
+            context_used = "visual-noun-request"
+        # (a) A refinement that replies to, or shortly follows, an image turn.
+        elif is_refinement(user_text) and await _after_image_turn(message):
+            declined = ""
+            context_used = "refinement-after-image-turn"
+    if declined == DECLINE_NO_REQUEST and is_short_followup(user_text):
         # "yes it is" / "try a safer prompt" right after Eche's own offer or a
         # refused try (owner 2026-11-19). Eche must have spoken in the recent
         # conversation and the tool prompt must come from it.
@@ -386,7 +434,8 @@ async def make_asset(ctx, arguments: dict) -> ToolResult:
             from core.audit import record
 
             record("asset-request", source="chat",
-                   outcome="followup" if context_used == "follow-up-to-eche" else "context-overlap",
+                   outcome="followup" if context_used in ("follow-up-to-eche", "refinement-after-image-turn") else (
+                       "request" if context_used == "visual-noun-request" else "context-overlap"),
                    reason=context_used, **_ids(message))
         except Exception:
             pass
