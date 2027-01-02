@@ -418,3 +418,100 @@ def strip_model_exclusions_logged(text: str, *, where: str, ids: dict | None = N
         except Exception:
             pass
     return out
+
+# ---------------------------------------------------------------------------
+# Loosened gate for follow-ups and bare visual requests (owner request
+# 2027-01-01, after live 21:35 ET: "Less monkey more logo", a reply to
+# "Generate a logo/avatar for an agent named chimpbot", was declined as
+# no-request-wording although the model chose the asset tool).
+#
+# (a) A refinement ("less X more Y", "make it blue", "again", "redo",
+#     "another one", "more like ...") is a request when this message replies
+#     to, or comes shortly after, an image/asset turn in the same channel.
+#     The "shortly after" check is done by the asset tool, which can read
+#     the channel history.
+# (b) A short message that is only a visual noun, with no verb ("logo",
+#     "avatar", "pfp", "wallpaper of mountains", "a logo for chimpbot"),
+#     is a request.
+# Anything else keeps the old gate.
+
+_REFINEMENT_RE = re.compile(
+    r"(?i)(?:"
+    r"\bless\b[^.?!]*\bmore\b|\bmore\b[^.?!]*\bless\b|"
+    r"\bmore\s+like\b|\bsame\s+(?:but|thing\s+but)\b|"
+    r"\b(?:again|redo|re-do|retry)\b|\banother\s+(?:one|try|go|version)\b|\bone\s+more\b|"
+    r"\b(?:make|change|turn|colou?r)\s+(?:it|that|this|them)\b|"
+    r"\b(?:it|that|this)\s+(?:but|in|with|without)\b|"
+    r"\b(?:bigger|smaller|larger|darker|brighter|longer|shorter)\b"
+    r")"
+)
+REFINEMENT_MAX_WORDS = 16
+
+
+def is_refinement(text: str) -> bool:
+    """True for a short change to an earlier picture: "less X more Y", "make it blue", "redo"."""
+    clean = " ".join(_clean(text).split())
+    if not clean or len(clean.split()) > REFINEMENT_MAX_WORDS:
+        return False
+    if asks_about_media(clean):
+        return False
+    return bool(_REFINEMENT_RE.search(clean))
+
+
+_VISUAL_NOUN = (
+    r"(?:logos?|avatars?|wallpapers?|pfps?|profile\s+(?:pic|pics|picture|pictures)|"
+    r"icons?|banners?)"
+)
+_VISUAL_REQUEST_RE = re.compile(
+    r"(?i)^\s*(?:(?:please|pls|plz|ok|okay|now|just)\s+)*"
+    r"(?:(?:a|an|the|my|some)\s+)?"
+    r"(?:[\w'-]+\s+){0,2}?"
+    + _VISUAL_NOUN
+    + r"(?:\s+(?:of|for|with|featuring)\b.*)?"
+    r"(?:[\s,]+(?:please|pls|plz|now|thanks|thx))*[\s.!?]*$"
+)
+# Words before the noun that make it a comment, not a request ("nice logo").
+_NOT_IMPERATIVE = frozenset(
+    "nice cool good great bad ugly awesome amazing cute lovely sweet sick dope fire best worst "
+    "funny weird old new your his her their its our my this that these those some any no not "
+    "is was are were be like likes loved love hate hates saw see seen got has have had".split()
+)
+VISUAL_REQUEST_MAX_WORDS = 12
+_QUESTION_START_RE = re.compile(
+    r"(?i)^\s*(?:what|what's|whats|why|how|who|when|where|which|is|are|was|were|do|does|did|can|could)\b"
+)
+
+
+def is_visual_noun_request(text: str) -> bool:
+    """True for a short bare visual request with no verb: "logo", "pfp", "wallpaper of mountains"."""
+    clean = " ".join(_clean(text).split())
+    if not clean or len(clean.split()) > VISUAL_REQUEST_MAX_WORDS:
+        return False
+    if _QUESTION_START_RE.search(clean) or asks_about_media(clean):
+        return False
+    if not _VISUAL_REQUEST_RE.match(clean):
+        return False
+    words = re.findall(r"[\w'-]+", clean.casefold())
+    noun_at = next((i for i, w in enumerate(words) if re.fullmatch(_VISUAL_NOUN, w) or w in ("profile",)), len(words))
+    return not any(w in _NOT_IMPERATIVE and w not in ("a", "an", "the", "my") for w in words[:noun_at])
+
+
+# A channel message that is an image/asset turn: a request to make media, a
+# bare visual request, Eche's "used asset" line, or a posted picture/video.
+_ASSET_USED_RE = re.compile(r"(?i)\bused\s+\*?(?:asset|imagine)\*?")
+_MEDIA_FILE_RE = re.compile(r"(?i)\.(?:png|jpe?g|webp|gif|mp4|webm|mov)$")
+
+
+def is_image_turn(text: str, attachments=None) -> bool:
+    """True when a channel message asked for, or carried, a generated picture or video."""
+    for att in attachments or []:
+        ctype = str(getattr(att, "content_type", "") or "")
+        name = str(getattr(att, "filename", "") or "")
+        if ctype.startswith(("image/", "video/")) or _MEDIA_FILE_RE.search(name):
+            return True
+    clean = _clean(text)
+    if _ASSET_USED_RE.search(clean):
+        return True
+    if is_visual_noun_request(clean):
+        return True
+    return has_request_wording(clean) and not asks_about_media(clean)

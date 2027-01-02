@@ -5,10 +5,10 @@
 # owned by Administrators, the bot running as a standard account,
 # and the updater running elevated. Signing the manifest with a key
 # kept outside eche_source is the planned real anchor.
-# manifest-sha256: e72c3d5f77367efc7e386cacd1eeeaf0165d47440bfe6605b12846c9a9b21eae
+# manifest-sha256: 0202e03051999aa844d7f4003bb5ee61cbf78b1e457bc11bd68deada971918f4
 fa8158524b497ba5112e127d007400652430d3e3a6924f72f56bdc52c45e8b27  cogs/asset.py
 eb135ac086ca8e9499626f09bc7f33db062b5b6bdddc25bc55442e57568896fe  core/imagine.py
-28c12e27960e0c3c2fc66ba4aae38869458b5e60102704fb34ba845edeab8481  core/tools_asset.py
+3b70500827133a20183b6041b372767f00256a1ccde00c6231288db21e628a69  core/tools_asset.py
 df188be5c9e44ad11c151d1f580cf5772e4ac33581f521d64296c650aa71287c  core/asset_safety.py
 ba5399d4ddefdb45fa087d8bee21de18ed5d5db79642f7f8053b1f3aa83cba63  core/asset_filter.py
 42fda4092afd8117d9ef21bf060eef771babb4665918b9a3ab554f37e24c078d  core/burn.py
